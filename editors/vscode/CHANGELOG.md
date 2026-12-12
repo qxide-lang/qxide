@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 - Unreleased
+## 0.2.0 - 2026-12-12
 
 - **Server version check**: After the language server starts, the extension logs the `qxide lsp` version and language level to the Qxide output channel and shows a warning with a button that opens the `qxide.path` setting when the server is older than 0.9.0 and reports no `qxideLanguageLevel` (for example `qxide` 0.8.0, which has no `while`, causing valid code to show errors).
 - **String escape highlighting**: Added syntax highlighting for the new `\r` and `\uXXXX` string escape sequences.

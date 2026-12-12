@@ -121,7 +121,7 @@ gh secret set OVSX_PAT
 - **Manual dispatch**: After adding credentials, publish the extension for an existing release without creating a new tag:
 
 ```bash
-gh workflow run vscode.yml -f tag=v0.8.0
+gh workflow run vscode.yml -f tag=v0.9.0
 ```
 
 ## Credential hygiene

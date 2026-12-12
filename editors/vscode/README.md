@@ -54,10 +54,10 @@ pip install qxide
 
 ## Installing from a .vsix
 
-Download `qxide-vscode-0.1.0.vsix` from [GitHub Releases](https://github.com/qxide-lang/qxide/releases) and install it with:
+Download `qxide-vscode-0.2.0.vsix` from [GitHub Releases](https://github.com/qxide-lang/qxide/releases) and install it with:
 
 ```sh
-code --install-extension qxide-vscode-0.1.0.vsix
+code --install-extension qxide-vscode-0.2.0.vsix
 ```
 
 ## Links

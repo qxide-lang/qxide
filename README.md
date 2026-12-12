@@ -11,7 +11,7 @@
 
 Qxide is a programming language for classical and quantum computers with Java/C-style syntax and compile-time qubit safety that compiles quantum code to OpenQASM 3.
 
-The `qxide` command-line tool simulates `.qx` programs with built-in state-vector and stabilizer simulators (`qxide run`), checks them (`qxide check`), and exports them to OpenQASM 3 (`qxide qasm`). The same `qxide` crate can also be used directly as a Rust library. Version 0.8.0 is still an early experiment adding a typed IR engine and optional Cranelift JIT (`--engine ir|jit`), submission to IBM Quantum devices (`qxide run --backend ibm:<device>`), `String` and the `std` library, desktop apps, and a language server with a VS Code extension; both the language and APIs may still change.
+The `qxide` command-line tool simulates `.qx` programs with built-in state-vector and stabilizer simulators (`qxide run`), checks them (`qxide check`), and exports them to OpenQASM 3 (`qxide qasm`). The same `qxide` crate can also be used directly as a Rust library. Version 0.9.0 is still an early experiment. It adds general-purpose features for the classical part of a program (`while`, arrays, structs, enums and `match`, generics, `Result`/`Option` with `?`, interfaces, collections, command-line arguments and `std.io`), the `build`, `test`, `doc` and `bench` commands, and ships the Cranelift JIT (`--engine jit`) in the prebuilt binaries; both the language and APIs may still change.
 
 ## Install
 
@@ -49,7 +49,7 @@ qxide --version
 
 ### Checking a download
 
-From the release after 0.8.0 on, every file of a GitHub Release is listed in `SHA256SUMS` and has a build provenance attestation from this repository's release workflow. To check the install script before running it, or an archive you downloaded by hand (`gh` is the GitHub CLI):
+From 0.9.0 on, every file of a GitHub Release is listed in `SHA256SUMS` and has a build provenance attestation from this repository's release workflow. To check the install script before running it, or an archive you downloaded by hand (`gh` is the GitHub CLI):
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSfO https://github.com/qxide-lang/qxide/releases/latest/download/qxide-installer.sh
@@ -179,7 +179,7 @@ void main() {
 
 ```text
 $ qxide repl
-qxide 0.8.0 interactive .qx session; type :help for commands and :quit to exit.
+qxide 0.9.0 interactive .qx session; type :help for commands and :quit to exit.
 qx> Qubit q = qubit();
 qx> h(q);
 qx> Bit m = measure(q);

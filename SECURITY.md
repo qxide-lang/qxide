@@ -23,8 +23,8 @@ Include the following details in your report:
 
 | Version | Supported |
 | --- | --- |
-| 0.8.x (latest release: 0.8.0) | Yes |
-| < 0.8.0 | No |
+| 0.9.x (latest release: 0.9.0) | Yes |
+| < 0.9.0 | No |
 
 Qxide is pre-1.0. Security fixes are released in a new patch or minor version and are not backported to older minor versions.
 
@@ -51,7 +51,7 @@ Problems in a package published to the registry (malicious or vulnerable package
 
 ## Verifying releases
 
-Releases after 0.8.0 list every file in `SHA256SUMS` and carry a GitHub build provenance attestation made by `.github/workflows/release.yml` in this repository:
+Releases from 0.9.0 on list every file in `SHA256SUMS` and carry a GitHub build provenance attestation made by `.github/workflows/release.yml` in this repository:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
