@@ -655,3 +655,56 @@ fn repl_interactive_mode_shows_banner_and_prompts() {
     assert_eq!(error_codes(&err), ["Q0301"]);
     assert_eq!(code, 0);
 }
+
+// The help of Q0230 gives code that works in place of the expression it is about.
+#[test]
+fn inference_help_can_be_pasted() {
+    for (expr, args, body) in [
+        (
+            "Result.Ok",
+            "(1)",
+            "match @ { Ok(v) => { println(\"{}\", v); } Err(e) => { println(\"{}\", e); } }",
+        ),
+        (
+            "Result.Err",
+            "(\"no\")",
+            "match @ { Ok(v) => { println(\"{}\", v); } Err(e) => { println(\"{}\", e); } }",
+        ),
+        (
+            "Option.None",
+            "",
+            "match @ { Some(v) => { println(\"{}\", v); } None => { println(\"none\"); } }",
+        ),
+        ("new Tagged", "(2)", "println(\"{}\", (@).n);"),
+        ("new List", "()", "var l = @; println(\"{}\", l.size());"),
+        ("new Map", "()", "var m = @; println(\"{}\", m.size());"),
+    ] {
+        let program = |e: &str| {
+            format!(
+                "struct Tagged<A> {{ int n; }}\nvoid main() {{ {} }}\n",
+                body.replace('@', e)
+            )
+        };
+        let err = run_err(&program(&format!("{expr}{args}")));
+        assert!(err.contains("cannot infer type arguments"), "{err}");
+        let help = err
+            .split("as in `")
+            .nth(1)
+            .and_then(|s| s.split('`').next());
+        let fixed = help.unwrap_or_default().replace("(...)", args);
+        let after = run_err(&program(&fixed));
+        assert_eq!(after, "", "{fixed}");
+    }
+}
+
+// The errors of `src` as `run` prints them, or nothing.
+fn run_err(src: &str) -> String {
+    match build_input(
+        &Input::file("t.qx", src),
+        &mut stdlib::LogOnly::default(),
+        &Limits::CLI,
+    ) {
+        (_, Ok(_)) => String::new(),
+        (map, Err(ds)) => ds.iter().map(|d| map.render(d, &Limits::CLI)).collect(),
+    }
+}

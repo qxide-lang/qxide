@@ -3180,6 +3180,7 @@ impl Checker {
         args: &[Expr],
         span: Span,
         hint: Option<Ty>,
+        variant: Option<&str>,
     ) -> Ty {
         let params = self.gparams.get(&base).cloned().unwrap_or_default();
         let mut map = HashMap::new();
@@ -3209,8 +3210,24 @@ impl Checker {
         let targs: Option<Vec<Ty>> = params.iter().map(|p| map.get(p).copied()).collect();
         let Some(targs) = targs else {
             if !found.contains(&Ty::Error) {
+                // What the values gave, and an example for the rest.
+                let named: Vec<&str> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        map.get(p)
+                            .map_or(msg::example_arg(base.name(), i), |t| t.name())
+                    })
+                    .collect();
+                let ty = format!("{}<{}>", base.name(), named.join(", "));
+                let call = if args.is_empty() { "()" } else { "(...)" };
+                let example = match variant {
+                    Some(v) if args.is_empty() => format!("{ty}.{v}"),
+                    Some(v) => format!("{ty}.{v}{call}"),
+                    None => format!("new {ty}{call}"),
+                };
                 self.err(Code::TypeArgs, span, msg::cannot_infer(base.name()))
-                    .help = Some(msg::help_cannot_infer(base.name()));
+                    .help = Some(msg::help_cannot_infer(&example));
             }
             return Ty::Error;
         };
@@ -3248,7 +3265,7 @@ impl Checker {
             return Ty::Error;
         };
         if generic {
-            return self.infer(ty, &fields, args, span, hint);
+            return self.infer(ty, &fields, args, span, hint, None);
         }
         for (a, want) in args.iter().zip(fields) {
             let found = self.expr_hint(a, want);
@@ -3372,7 +3389,7 @@ impl Checker {
             return Ty::Error;
         }
         if generic {
-            return self.infer(ty, &tys, args, span, hint);
+            return self.infer(ty, &tys, args, span, hint, Some(&name.name));
         }
         for (a, want) in args.iter().zip(tys) {
             let found = self.expr_hint(a, want);
@@ -3742,8 +3759,12 @@ impl Checker {
                     from_hint = true;
                 }
                 None => {
+                    let named: Vec<&str> = (0..native::arity(base))
+                        .map(|i| msg::example_arg(base, i))
+                        .collect();
+                    let example = format!("new {base}<{}>()", named.join(", "));
                     self.err(Code::TypeArgs, span, msg::cannot_infer(base)).help =
-                        Some(msg::help_cannot_infer(base));
+                        Some(msg::help_cannot_infer(&example));
                     for a in args {
                         self.expr(a);
                     }

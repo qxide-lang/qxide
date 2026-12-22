@@ -1159,8 +1159,17 @@ pub fn cannot_infer(ty: &str) -> String {
     format!("cannot infer type arguments for `{ty}`")
 }
 
-pub fn help_cannot_infer(ty: &str) -> String {
-    format!("specify the type arguments explicitly, as in `{ty}<int>.None`, or declare the variable with its full type")
+/// A type argument for an example where none is known: the error of a `Result` and the key of a
+/// `Map` are most often text.
+pub fn example_arg(ty: &str, i: usize) -> &'static str {
+    match (ty, i) {
+        ("Result", 1) | ("Map", 0) => "String",
+        _ => "int",
+    }
+}
+
+pub fn help_cannot_infer(example: &str) -> String {
+    format!("specify the type arguments explicitly, as in `{example}`, or declare the variable with its full type")
 }
 
 pub fn unused_type_param(param: &str, name: &str) -> String {
