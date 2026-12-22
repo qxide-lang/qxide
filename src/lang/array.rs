@@ -13,18 +13,21 @@ use super::interp::Value;
 use super::machine::{self, checked_index, internal, Machine, R, STR_BYTE_STEPS};
 use super::msg;
 
+// An array keeps its variant and its length for life. The tags are the kinds native code compares
+// with (`jit::elem_kind`, `jit::array_kind`), and `repr(u8)` fixes where they and the `Vec` are.
 #[derive(Debug, Clone)]
+#[repr(u8)]
 pub enum ArrayData {
-    Int(Vec<i64>),
-    Double(Vec<f64>),
-    Bool(Vec<bool>),
+    Int(Vec<i64>) = 0,
+    Double(Vec<f64>) = 1,
+    Bool(Vec<bool>) = 2,
     // `int[]`, `short[]`, `byte[]` and `float[]` of the 2026 edition.
-    I32(Vec<i32>),
-    I16(Vec<i16>),
-    I8(Vec<i8>),
-    F32(Vec<f32>),
+    I32(Vec<i32>) = 4,
+    I16(Vec<i16>) = 5,
+    I8(Vec<i8>) = 6,
+    F32(Vec<f32>) = 7,
     // `String` elements and inner arrays.
-    Other(Vec<Value>),
+    Other(Vec<Value>) = 3,
 }
 
 pub type ArrayRef = Rc<RefCell<ArrayData>>;

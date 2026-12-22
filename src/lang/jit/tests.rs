@@ -1554,3 +1554,104 @@ void main() {
         }
     });
 }
+
+// `h.data[i]`: the array is read from the struct that holds it without a count of its own, also
+// through more structs and arrays, and never when the index can replace it.
+#[test]
+fn arrays_in_fields_are_read_in_place() {
+    use super::super::array::ArrayData;
+    use std::cell::RefCell;
+    let src = "struct H { int[] data; double[][] rows; boolean[] on; String[] names; int n; void h2(int k) { this.n += k; } }
+struct W { H h; H[] all; }
+int swap(H h, int k) { h.data = new int[4]; h.data[1] = 50; return k; }
+int sum(W w, int n) {
+    int s = 0;
+    for i in 0..n {
+        s += w.h.data[i % len(w.h.data)] + w.all[i % 2].data[1] + w.all[1].n;
+        w.h.data[i % 2] += i;
+        w.all[0].rows[1][i % 2] += 0.5;
+        w.h.on[0] = !w.h.on[0];
+        if w.h.on[0] { s += len(w.h.names[1]) + len(w.h.rows[1]); }
+        w.all[1].h2(i);
+    }
+    return s;
+}
+int late(H h, int k) { h.data[1] = 7; int a = h.data[swap(h, k)]; return a * 100 + h.data[1]; }
+int store(H h, int k) { h.data[k] = swap(h, k); return h.data[k]; }
+int get(H h, int k) { return h.data[k]; }
+void main() {
+    H h = new H(new int[]{1, 2, 3}, new double[2][2], new boolean[1], new String[]{\"a\", \"bcd\"}, 4);
+    H g = new H(new int[]{5, 6}, new double[2][2], new boolean[1], new String[]{\"x\", \"y\"}, 9);
+    W w = new W(h, new H[]{h, g});
+    println(\"{} {} {} {}\", sum(w, 9), h.data[0], h.rows[1][0], g.n);
+    println(\"{} {} {}\", late(h, 1), store(h, 2), get(h, 3));
+    println(\"{}\", get(h, 4));
+}
+";
+    let out = same(src, Limits::CLI);
+    assert!(
+        out.contains("Q0402") || out.contains("out of bounds"),
+        "{out}"
+    );
+    let whole = src.replace("println(\"{}\", get(h, 4));", "");
+    let out = same(&whole, Limits::CLI);
+    assert!(out.starts_with("ok\n"), "{out}");
+    // `late`: the array is taken before the index is computed, as in Java.
+    assert!(out.contains("\n750 0 0\n"), "{out}");
+    for max in (0..2600).step_by(7) {
+        let limits = Limits {
+            max_steps: max,
+            ..Limits::CLI
+        };
+        same(&whole, limits);
+    }
+    let m = module(&whole);
+    let mut jit = Jit::new(&m).expect("Cranelift supports this machine");
+    let id = |n: &str| m.index[n];
+    let parts = |n: &str| {
+        let f = &m.funcs[id(n) as usize];
+        let found = borrowed_parts(f, &mut borrowed_loads(f));
+        found.iter().filter(|x| **x).count()
+    };
+    assert!(parts("sum") >= 10, "{}", parts("sum"));
+    assert_eq!((parts("get"), parts("store")), (1, 1));
+    assert!(jit.has(id("get")));
+    let arr = Rc::new(RefCell::new(ArrayData::Int(vec![5, 6])));
+    let empty = || Value::Array(Rc::new(RefCell::new(ArrayData::Other(Vec::new()))));
+    let on = Value::Array(Rc::new(RefCell::new(ArrayData::Bool(Vec::new()))));
+    let fields = vec![
+        Value::Array(arr.clone()),
+        empty(),
+        on,
+        empty(),
+        Value::Int(0),
+    ];
+    let IrTy::Struct(ty) = m.funcs[id("get") as usize].slots[0].ty else {
+        panic!("struct parameter");
+    };
+    let h = super::super::record::new_value(ty, fields);
+    let mut host = super::super::stdlib::LogOnly::default();
+    let mut machine = Machine::new(&mut host, &Limits::CLI, m.layouts.clone());
+    let mut get = |k| jit.call(id("get"), vec![h.clone(), Value::Int(k)], &mut machine);
+    assert!(matches!(get(1), Ok(Value::Int(6))));
+    assert_eq!(get(2).unwrap_err().code, Code::IndexOutOfBounds);
+    assert_eq!(get(-1).unwrap_err().code, Code::IndexOutOfBounds);
+    assert_eq!(Rc::strong_count(&arr), 2);
+}
+
+// The same for the narrow arrays and fields of the 2026 edition.
+#[test]
+fn narrow_arrays_in_fields_are_read_in_place() {
+    let out = super::super::edition_tests::run(
+        "struct P { short s; float f; } struct H { byte[] b; short[] s; int[] i; float[] f; long[] l; P p; }
+int go(H h, int n) { int t = 0; for k in 0..n { h.b[k % 3] += 100; h.s[1] += 30000; h.i[0] += 2000000000; h.f[1] += 0.1f; h.l[0] += 5000000000L; h.p.s += 20000; h.p.f += 0.1f; t += h.b[k % 3] + h.s[1] + h.i[0] + len(h.b) + h.p.s; } return t; }
+void main() { H h = new H(new byte[3], new short[2], new int[1], new float[2], new long[1], new P(1, 0.5f)); int t = go(h, 5);
+ println(\"{} {} {} {} {} {} {}\", h.b[0], h.s[1], h.i[0], h.f[1], h.l[0], h.p.s, h.p.f == 0.5f + 0.1f + 0.1f + 0.1f + 0.1f + 0.1f); }",
+    );
+    // -56 = 200 - 256, 18928 = 150000 - 2 * 65536, 1410065408 = 10^10 mod 2^32,
+    // -31071 = 100001 - 2 * 65536.
+    assert!(
+        out.contains("-56 18928 1410065408 0.5 25000000000 -31071 true"),
+        "{out}"
+    );
+}

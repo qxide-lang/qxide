@@ -1014,20 +1014,7 @@ fn element_sets(
                     }
                     break;
                 }
-                Inst::Store { slot, .. } if ref_kind(f.slots[*slot as usize].ty).is_none() => {}
-                Inst::Charge { .. }
-                | Inst::Const { .. }
-                | Inst::Load { .. }
-                | Inst::Widen { .. }
-                | Inst::IntOp { .. }
-                | Inst::FloatOp { .. }
-                | Inst::BoolOp { .. }
-                | Inst::Unary { .. }
-                | Inst::Cast { .. }
-                | Inst::StdCall { .. }
-                | Inst::Index { .. }
-                | Inst::GetField { .. }
-                | Inst::Len { .. } => {}
+                later if inert(f, later) => {}
                 _ => break,
             }
         }
@@ -1083,6 +1070,83 @@ fn moved_regs(m: &Module, f: &Func, borrowed: &[bool]) -> Vec<bool> {
     out
 }
 
+// Whether native code runs `i` without replacing or freeing anything a reference is held by.
+fn inert(f: &Func, i: &Inst) -> bool {
+    match i {
+        Inst::Store { slot, .. } => ref_kind(f.slots[*slot as usize].ty).is_none(),
+        Inst::Charge { .. }
+        | Inst::Const { .. }
+        | Inst::Load { .. }
+        | Inst::Widen { .. }
+        | Inst::IntOp { .. }
+        | Inst::FloatOp { .. }
+        | Inst::BoolOp { .. }
+        | Inst::Unary { .. }
+        | Inst::Cast { .. }
+        | Inst::StdCall { .. }
+        | Inst::Index { .. }
+        | Inst::GetField { .. }
+        | Inst::Len { .. } => true,
+        _ => false,
+    }
+}
+
+// The register that `i` reads or writes a part of.
+fn accessed(i: &Inst) -> Option<Reg> {
+    match i {
+        Inst::Index { base, .. } | Inst::SetIndex { base, .. } => Some(*base),
+        Inst::SetField { base, .. } => Some(*base),
+        Inst::GetField { recv, .. } => Some(*recv),
+        Inst::Len { src, .. } | Inst::EnumTag { src, .. } | Inst::EnumField { src, .. } => {
+            Some(*src)
+        }
+        _ => None,
+    }
+}
+
+// Adds to `borrowed` the parts on the way to another one, as in `h.data[i]` or `w.rows[y].cells[x]`:
+// an array or struct read from a borrowed one, used once, later in the same block, to reach a part
+// of its own, with only `inert` instructions between. The object it was read from keeps it alive.
+// The result marks these registers.
+fn borrowed_parts(f: &Func, borrowed: &mut [bool]) -> Vec<bool> {
+    let uses = use_counts(f);
+    let mut defs = vec![0u32; f.regs.len()];
+    for r in f.blocks.iter().flat_map(|b| &b.insts).filter_map(defined) {
+        defs[r as usize] += 1;
+    }
+    let mut out = vec![false; f.regs.len()];
+    for b in &f.blocks {
+        for (k, i) in b.insts.iter().enumerate() {
+            let (dst, from) = match i {
+                Inst::GetField { dst, recv, .. } => (*dst, *recv),
+                Inst::Index { dst, base, .. } => (*dst, *base),
+                _ => continue,
+            };
+            let r = dst as usize;
+            let (kind, holder) = (ref_kind(f.regs[r]), ref_kind(f.regs[from as usize]));
+            if !matches!(kind, Some(ARRAY | STRUCT))
+                || !matches!(holder, Some(ARRAY | STRUCT))
+                || !borrowed[from as usize]
+                || defs[r] != 1
+                || uses[r] != 1
+            {
+                continue;
+            }
+            for later in &b.insts[k + 1..] {
+                if read_regs(later).contains(&dst) {
+                    out[r] = accessed(later) == Some(dst);
+                    break;
+                }
+                if !inert(f, later) {
+                    break;
+                }
+            }
+            borrowed[r] = out[r];
+        }
+    }
+    out
+}
+
 fn borrowed_loads(f: &Func) -> Vec<bool> {
     let n = f.regs.len();
     let mut defs = vec![0u32; n];
@@ -1116,17 +1180,8 @@ fn borrowed_loads(f: &Func) -> Vec<bool> {
                 if matches!(later, Inst::Store { slot: s, .. } if s == slot) {
                     break;
                 }
-                let base = match later {
-                    Inst::Index { base, .. } | Inst::SetIndex { base, .. } => Some(*base),
-                    Inst::SetField { base, .. } => Some(*base),
-                    Inst::GetField { recv, .. } => Some(*recv),
-                    Inst::Len { src, .. }
-                    | Inst::EnumTag { src, .. }
-                    | Inst::EnumField { src, .. } => Some(*src),
-                    _ => None,
-                };
                 if read_regs(later).contains(dst) {
-                    out[r] = base == Some(*dst)
+                    out[r] = accessed(later) == Some(*dst)
                         && read_regs(later).iter().filter(|x| *x == dst).count() == 1;
                     break;
                 }
@@ -1797,7 +1852,13 @@ impl<'m> Jit<'m> {
             }
         }
         let helpers = self.helpers.map(|h| cl.declare_func_in_func(h, func));
-        let borrowed = borrowed_loads(src);
+        let layout = self.layout;
+        let mut borrowed = borrowed_loads(src);
+        // Without a layout these reads go to helpers, which return counted values.
+        let parts = match layout {
+            Some(_) => borrowed_parts(src, &mut borrowed),
+            None => vec![false; src.regs.len()],
+        };
         let g = Gen {
             config: cl.target_config(),
             b: FunctionBuilder::new(func, &mut self.fctx),
@@ -1835,6 +1896,7 @@ impl<'m> Jit<'m> {
             in_frame: std::collections::HashMap::new(),
             moved: moved_regs(ir, src, &borrowed),
             borrowed,
+            parts,
             cache: std::collections::HashMap::new(),
             uses: use_counts(src),
             pending_sets: std::collections::HashMap::new(),
@@ -1982,6 +2044,8 @@ struct Gen<'a, 'b> {
     in_frame: std::collections::HashMap<u32, i32>,
     // Registers that borrow the count of the slot they are loaded from (`borrowed_loads`).
     borrowed: Vec<bool>,
+    // The borrowed registers of `borrowed_parts`, whose value is never 0.
+    parts: Vec<bool>,
     // Registers that give their count to their only use (`moved_regs`).
     moved: Vec<bool>,
     cache: std::collections::HashMap<u32, SlotCache>,
@@ -2483,6 +2547,7 @@ impl Gen<'_, '_> {
                 args,
                 span,
             } => self.math(name, *dst, args, *span)?,
+            i if self.field_ref(i)? || self.part_len(i)? => {}
             i if self.elem(i)? || self.enum_read(i)? => {}
             i if builds_directly(self.ir, src, i) => self.new_value(i)?,
             i => match heap_operands(i) {
@@ -3144,20 +3209,31 @@ impl Gen<'_, '_> {
         kind: u32,
     ) -> Result<Option<cl::Value>, String> {
         let slot = self.reg_slot.get(base as usize).copied().flatten();
-        let (ptr, len) = match slot.and_then(|s| self.cache.get(&s)) {
-            Some(SlotCache::Array { kind: k, ptr, len }) if *k == kind => (*ptr, *len),
+        let cached = match slot.and_then(|s| self.cache.get(&s)) {
+            Some(SlotCache::Array { kind: k, ptr, len }) if *k == kind => Some((*ptr, *len)),
+            _ => None,
+        };
+        let (p, n) = match (cached, self.layout) {
+            // An unknown buffer has length 0, so every index leaves.
+            (Some((ptr, len)), _) => (self.read_var(ptr), self.read_var(len)),
+            (None, Some(l)) if self.parts[base as usize] => {
+                let w = self.get(base)?;
+                let flags = MemFlagsData::trusted();
+                let tag = self.b.ins().uload8(types::I32, flags, w, l.array_tag);
+                let same = self.b.ins().icmp_imm_u(IntCC::Equal, tag, i64::from(kind));
+                self.leave_unless(same, i)?;
+                let p = self.b.ins().load(types::I64, flags, w, l.array_ptr);
+                (p, self.b.ins().load(types::I64, flags, w, l.array_len))
+            }
             _ => return Ok(None),
         };
         let k = self.get(index)?;
-        // An unknown buffer has length 0, so every index leaves.
-        let n = self.read_var(len);
         let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
         self.leave_unless(inside, i)?;
         let off = match kind {
             VALUES => self.b.ins().imul_imm_s(k, layout::VALUE_BYTES),
             _ => self.b.ins().ishl_imm_u(k, kind_shift(kind)),
         };
-        let p = self.read_var(ptr);
         Ok(Some(self.b.ins().iadd(p, off)))
     }
 
@@ -3341,6 +3417,13 @@ impl Gen<'_, '_> {
                 Some(p) => p,
                 None => return Ok(false),
             },
+            Err(f) if self.parts[base as usize] => {
+                let Some(l) = self.layout else {
+                    return Ok(false);
+                };
+                let w = self.get(base)?;
+                self.field_address(l, w, f, kind)
+            }
             Err(f) => {
                 let Some(slot) = self.reg_slot.get(base as usize).copied().flatten() else {
                     return Ok(false);
@@ -3372,6 +3455,59 @@ impl Gen<'_, '_> {
         Ok(true)
     }
 
+    // `p.f` of an array, struct, enum or `List`/`Map`/`Random` field, read from the struct itself.
+    // `false` when native code cannot.
+    fn field_ref(&mut self, i: &Inst) -> Result<bool, String> {
+        let Inst::GetField {
+            dst, recv, index, ..
+        } = i
+        else {
+            return Ok(false);
+        };
+        let kind = ref_kind(self.src.regs[*dst as usize]);
+        let (Some(l), Some(kind)) = (self.layout, kind) else {
+            return Ok(false);
+        };
+        let Some(tag) = layout::tag(kind) else {
+            return Ok(false);
+        };
+        if ref_kind(self.src.regs[*recv as usize]) != Some(STRUCT) {
+            return Ok(false);
+        }
+        let w = self.get(*recv)?;
+        if !self.parts[*recv as usize] {
+            self.leave_unless(w, i)?;
+        }
+        let flags = MemFlagsData::trusted();
+        let buf = self.b.ins().load(types::I64, flags, w, l.struct_fields);
+        let off = i64::from(*index) * layout::VALUE_BYTES;
+        let at = self.b.ins().iadd_imm_s(buf, off);
+        let t = self.b.ins().uload8(types::I32, flags, at, 0);
+        let same = self.b.ins().icmp_imm_u(IntCC::Equal, t, i64::from(tag));
+        self.leave_unless(same, i)?;
+        let v = self.reference(at);
+        if !self.borrowed[*dst as usize] {
+            self.count(v, kind, true);
+        }
+        self.set(*dst, v)?;
+        Ok(true)
+    }
+
+    // The length of an array on the way (`borrowed_parts`), read from the array itself.
+    fn part_len(&mut self, i: &Inst) -> Result<bool, String> {
+        let (Inst::Len { dst, src, .. }, Some(l)) = (i, self.layout) else {
+            return Ok(false);
+        };
+        if !self.parts[*src as usize] || ref_kind(self.src.regs[*src as usize]) != Some(ARRAY) {
+            return Ok(false);
+        }
+        let w = self.get(*src)?;
+        let flags = MemFlagsData::trusted();
+        let n = self.b.ins().load(types::I64, flags, w, l.array_len);
+        self.set(*dst, n)?;
+        Ok(true)
+    }
+
     // `a[i]` of an array, struct, enum or `List`/`Map`/`Random` element through `qx_elem_ref`,
     // else `qx_heap`.
     fn elem_ref(&mut self, i: &Inst, kind: u8) -> Result<(), String> {
@@ -3383,8 +3519,13 @@ impl Gen<'_, '_> {
         };
         let (regs, d, span) = heap_operands(i).ok_or("element operands")?;
         if let Some(w) = self.element(i, *base, *index, kind)? {
-            self.count(w, kind, true);
+            if !self.borrowed[*dst as usize] {
+                self.count(w, kind, true);
+            }
             return self.set(*dst, w);
+        }
+        if self.borrowed[*dst as usize] {
+            return Err("borrowed element".into());
         }
         let (a, k) = (self.get(*base)?, self.get(*index)?);
         let kind = self.b.ins().iconst(types::I32, i64::from(kind));
