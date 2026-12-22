@@ -3,6 +3,12 @@
 //! The crate is a library first; this binary is a thin wrapper so the project
 //! can be installed as a standalone tool (cargo-dist installers, PyPI wheel).
 
+// Programs that build many small values (trees, text) spend a large share of their time in the
+// allocator; mimalloc is measured in docs/perf/RUST_COMPARISON.md.
+#[cfg(all(feature = "mimalloc", not(target_family = "wasm")))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // The binary's own `print!` family, defined before the modules so that they use it too. std's
 // macros panic when the reader has closed the pipe (`qxide run x.qx | head`); these drop the rest
 // of that write instead, so the command still ends with its normal exit status. Any other write
