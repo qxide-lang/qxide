@@ -78,7 +78,9 @@ impl ArrayData {
                 | Value::Array(_)
                 | Value::Struct(_)
                 | Value::Enum(_)
-                | Value::Native(_)),
+                | Value::Native(_)
+                // `null` in a `T?[]`.
+                | Value::Unit),
             ) => a[i] = v,
             _ => return Err(internal(span)),
         }
