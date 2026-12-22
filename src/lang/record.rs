@@ -206,7 +206,7 @@ impl Layouts {
     }
 }
 
-fn new_value(ty: TyId, fields: Vec<Value>) -> Value {
+pub(super) fn new_value(ty: TyId, fields: Vec<Value>) -> Value {
     Value::Struct(Rc::new(StructVal {
         ty,
         fields: RefCell::new(fields),

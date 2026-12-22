@@ -344,3 +344,37 @@ void main() {
     let good = run(&format!("{head}{}", call.replace("BODY", "h(p)")));
     assert!(good.contains("ok"), "{good}");
 }
+
+#[test]
+fn structs_are_map_keys_by_value() {
+    let out = run("struct Home { Map<Pos, int> at; } struct Pos { int x; short y; } struct Key { Pos p; String dim; boolean b; }
+struct Two<A, B> { A a; B b; }
+void main() {
+    Map<Pos, int> m = new Map(); Pos p = new Pos(1, (short) 2);
+    m.put(p, 10); p.x = 5; m.put(p, 20); m.put(new Pos(1, (short) 2), 11);
+    println(\"{} {} {}\", m.size(), m.getOrDefault(new Pos(1, (short) 2), 0), m.getOrDefault(new Pos(5, (short) 2), 0));
+    for k in m.keys() { k.x += 100; println(\"k{} {}\", k.x, k.y); }
+    println(\"{} {}\", m.containsKey(new Pos(101, (short) 2)), m.containsKey(new Pos(1, (short) 3)));
+    m.remove(new Pos(1, (short) 2)); println(\"size {}\", m.size());
+    Map<Key, String> deep = new Map(); deep.put(new Key(p, \"end\", true), \"found\");
+    println(\"{} {}\", deep.getOrDefault(new Key(new Pos(5, (short) 2), \"end\", true), \"no\"), deep.getOrDefault(new Key(p, \"end\", false), \"no\"));
+    Map<Two<int, String>, int> g = new Map(); g.put(new Two(1, \"a\"), 7); println(\"g{}\", g.getOrDefault(new Two(1, \"a\"), 0));
+    Home h = new Home(m); println(\"h{}\", h.at.getOrDefault(p, 0));
+}");
+    for line in [
+        "2 11 20",
+        "k101 2",
+        "k105 2",
+        "false false",
+        "size 1",
+        "found no",
+        "g7",
+        "h20",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+    for fields in ["double d;", "float f;", "int[] a;", "E e;", "Bad2 b;"] {
+        let out = run(&format!("enum E {{ A, B }} struct Bad2 {{ List<int> l; }} struct Bad {{ int x; {fields} }} void main() {{ Map<Bad, int> m = new Map(); }}"));
+        assert!(out.contains("Q0230"), "{fields}\n{out}");
+    }
+}

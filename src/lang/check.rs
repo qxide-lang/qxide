@@ -211,6 +211,9 @@ struct Callee {
 // Built-ins that cannot run inside a conditional block.
 const NOT_CONDITIONAL: &[&str] = &["qubit", "qreg", "measure", "discard", "println"];
 
+// The type parameters and the field types of a struct.
+type StructShape = (Vec<Ty>, Vec<Ty>);
+
 #[derive(Default)]
 struct Scan {
     op: Option<(Span, String)>,
@@ -414,6 +417,8 @@ struct Checker {
     // The lambdas around the current expression: the first variable that is their own, their
     // span. Variables captured (with a use) and assigned in the function, by index.
     in_lambdas: Vec<(usize, (usize, usize))>,
+    // Type parameters and field types of every struct, where structs can be `Map` keys.
+    key_structs: Option<HashMap<Ty, StructShape>>,
     captured: Vec<(usize, Span)>,
     assigned: HashSet<usize>,
     // `Program::consts`, and the qualified names of the constants, which are no functions to call.
@@ -505,6 +510,7 @@ impl Checker {
             consts: HashMap::new(),
             constant_fns: HashSet::new(),
             in_lambdas: Vec::new(),
+            key_structs: None,
             captured: Vec::new(),
             assigned: HashSet::new(),
             ints: HashMap::new(),
@@ -538,6 +544,16 @@ impl Checker {
     // Struct names are unique, fields are unique and of build-time classical types, and no
     // struct contains itself (directly or through arrays): there is no `null` to end a chain.
     fn struct_decls(&mut self, p: &Program) {
+        // Structs as `Map` keys belong to the 2026 edition; a field may name a later struct.
+        if features::modern() || p.fns.iter().any(|f| f.modern) {
+            let fields = p.structs.iter().map(|s| {
+                let params = s.params.iter().map(|p| Ty::param_named(&p.name));
+                let tys = s.fields.iter().map(|f| f.ty);
+                let t = Ty::struct_named(&s.name.name);
+                (t, (params.collect(), tys.collect()))
+            });
+            self.key_structs = Some(fields.collect());
+        }
         let types: HashSet<&str> = p
             .structs
             .iter()
@@ -2548,8 +2564,9 @@ impl Checker {
                 );
                 return false;
             }
-            if base == "Map" && !native::key_ok(args[0]) {
-                self.err(Code::TypeArgs, span, msg::map_key(args[0].name()));
+            if base == "Map" && !self.key_ok(args[0]) {
+                let text = msg::map_key(args[0].name(), self.key_structs.is_some());
+                self.err(Code::TypeArgs, span, text);
                 return false;
             }
             return args.into_iter().all(|a| self.type_arg_ok(a, span));
@@ -2608,6 +2625,31 @@ impl Checker {
         let (base, args) = t.generic_args()?;
         let params = self.gparams.get(&base)?;
         Some((base, params.iter().copied().zip(args).collect()))
+    }
+
+    // Whether `k` can be a `Map` key: a value that compares by value, or a struct of them.
+    fn key_ok(&self, k: Ty) -> bool {
+        let Some(structs) = &self.key_structs else {
+            return native::key_ok(k);
+        };
+        let mut seen = HashSet::new();
+        let mut stack = vec![k];
+        while let Some(t) = stack.pop() {
+            if native::key_ok(t) || !seen.insert(t) {
+                continue;
+            }
+            // `Pair<int, Pair<...>>` of a wrong recursive type would grow forever.
+            if t.size() > 64 {
+                return false;
+            }
+            let (base, args) = t.generic_args().unwrap_or((t, Vec::new()));
+            let Some((params, fields)) = structs.get(&base) else {
+                return false;
+            };
+            let map: HashMap<Ty, Ty> = params.iter().copied().zip(args).collect();
+            stack.extend(fields.iter().map(|f| f.subst(&|p| map.get(&p).copied())));
+        }
+        true
     }
 
     // Field types of a struct (or struct instance) in declaration order.

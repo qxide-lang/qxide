@@ -355,7 +355,10 @@ pub fn random_bound(bound: i64) -> String {
     format!("invalid bound for `nextInt`: bound must be positive, got {bound}")
 }
 
-pub fn map_key(ty: &str) -> String {
+pub fn map_key(ty: &str, structs: bool) -> String {
+    if structs {
+        return format!("invalid key type `{ty}`: `Map` keys must be integers, `String`, `boolean`, or structs with only such fields");
+    }
     format!("invalid key type `{ty}`: `Map` keys must be `int`, `String`, or `boolean`")
 }
 

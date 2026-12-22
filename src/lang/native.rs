@@ -10,12 +10,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use super::ast::Ty;
+use super::ast::{Ty, TyId};
 use super::diag::{Code, Diagnostic, Span};
 use super::interp::Value;
 use super::json::{Json, JsonNode};
 use super::machine::{self, checked_index, internal, Machine, R, STR_BYTE_STEPS};
 use super::msg;
+use super::record;
 
 /// The built-in type names, in the order completion shows them.
 pub const TYPES: &[&str] = &["List", "Map", "Random", "Json"];
@@ -113,7 +114,8 @@ pub fn option_of(t: Ty) -> Ty {
     Ty::instance(Ty::enum_named("Option"), &[t])
 }
 
-/// Types a `Map` key may have: they compare by value.
+/// Types a `Map` key may have: they compare by value. The 2026 edition adds structs of them
+/// (`Checker::key_ok`).
 pub fn key_ok(k: Ty) -> bool {
     k.is_int() || matches!(k, Ty::String | Ty::Boolean | Ty::Error)
 }
@@ -195,17 +197,27 @@ pub fn has_default(base: &str) -> bool {
     base != "Random"
 }
 
-// A `Map` key: compared and hashed by value.
+// A `Map` key: compared and hashed by value. A struct is copied, so changing it later does not
+// move the entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Int(i64),
     Bool(bool),
     Str(Rc<str>),
+    Struct(TyId, Box<[Key]>),
 }
 
 impl Key {
-    fn of(v: &Value, span: Span) -> R<Key> {
+    // Copying a struct is charged field by field: shared inner structs can make the copy far
+    // larger than the value.
+    fn of(v: &Value, m: &mut Machine, span: Span) -> R<Key> {
         Ok(match v {
+            Value::Struct(s) => {
+                let fields = s.fields.borrow();
+                m.charge_bytes(KEY_BYTES.saturating_mul(fields.len() as u64), span)?;
+                let keys: R<Vec<Key>> = fields.iter().map(|f| Key::of(f, m, span)).collect();
+                Key::Struct(s.ty, keys?.into())
+            }
             Value::Int(n) => Key::Int(*n),
             Value::Bool(b) => Key::Bool(*b),
             Value::Str(s) => Key::Str(s.clone()),
@@ -218,6 +230,17 @@ impl Key {
             Key::Int(n) => Value::Int(*n),
             Key::Bool(b) => Value::Bool(*b),
             Key::Str(s) => Value::Str(s.clone()),
+            Key::Struct(ty, fields) => {
+                record::new_value(*ty, fields.iter().map(Key::value).collect())
+            }
+        }
+    }
+
+    // The fields of a struct key and of the structs in it.
+    fn fields(&self) -> u64 {
+        match self {
+            Key::Struct(_, fields) => fields.iter().map(|f| 1 + f.fields()).sum(),
+            _ => 0,
         }
     }
 }
@@ -332,6 +355,9 @@ pub fn map_entries(n: &NativeVal) -> Option<Vec<(Value, Value)>> {
         _ => None,
     }
 }
+
+// Memory charged per field of a struct key, as a key and as a value.
+const KEY_BYTES: u64 = std::mem::size_of::<Value>() as u64;
 
 // Memory charged per `List` element and per new `Map` entry (with its index slot).
 const ELEM_BYTES: u64 = std::mem::size_of::<Value>() as u64;
@@ -483,7 +509,7 @@ impl Machine<'_> {
             }
             Obj::Map(m) => match name {
                 "put" => {
-                    let k = Key::of(&arg()?, span)?;
+                    let k = Key::of(&arg()?, self, span)?;
                     let v = machine::coerce(arg()?, n.elem);
                     let at = m.borrow().index.get(&k).copied();
                     match at {
@@ -499,7 +525,7 @@ impl Machine<'_> {
                     Ok(Value::Unit)
                 }
                 "get" | "getOrDefault" | "containsKey" => {
-                    let k = Key::of(&arg()?, span)?;
+                    let k = Key::of(&arg()?, self, span)?;
                     let found = {
                         let d = m.borrow();
                         d.index
@@ -516,7 +542,7 @@ impl Machine<'_> {
                     }
                 }
                 "remove" => {
-                    let k = Key::of(&arg()?, span)?;
+                    let k = Key::of(&arg()?, self, span)?;
                     let v = m.borrow_mut().remove(&k);
                     self.option(n.opt, v, span)
                 }
@@ -528,6 +554,10 @@ impl Machine<'_> {
                 "size" => Ok(Value::Int(m.borrow().len() as i64)),
                 "isEmpty" => Ok(Value::Bool(m.borrow().len() == 0)),
                 "keys" | "values" => {
+                    if name == "keys" {
+                        let copied: u64 = m.borrow().live().map(|(k, _)| k.fields()).sum();
+                        self.charge_bytes(copied.saturating_mul(KEY_BYTES), span)?;
+                    }
                     let (vals, elem): (Vec<Value>, Ty) = {
                         let d = m.borrow();
                         if name == "keys" {
