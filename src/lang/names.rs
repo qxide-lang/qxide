@@ -117,6 +117,11 @@ pub fn visit(b: &mut Block, r: Visit<'_>) {
     block(b, r);
 }
 
+/// `visit` for one expression.
+pub fn visit_expr(e: &mut Expr, r: Visit<'_>) {
+    expr(e, r);
+}
+
 type Visit<'a> = &'a mut dyn FnMut(&mut Expr);
 
 fn block(b: &mut Block, r: Visit<'_>) {

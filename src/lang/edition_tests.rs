@@ -5,7 +5,7 @@ use super::engine::{self, Engine};
 use super::stdlib::LogOnly;
 use super::{build_input, features, Input, Limits};
 
-fn on(e: Engine, src: &str) -> String {
+pub fn on(e: Engine, src: &str) -> String {
     engine::set(e);
     let (map, built) = build_input(
         &Input::file("t.qx", src),

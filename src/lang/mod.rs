@@ -7,6 +7,7 @@ mod check;
 // The desktop runtime (crates/qxide-app-runtime) uses all of it; the CLI only checks commands.
 #[allow(dead_code)]
 pub mod command;
+mod compound;
 mod constants;
 mod diag;
 // `qxide doc`: the CLI only.
@@ -67,6 +68,8 @@ mod app_limits_tests;
 
 #[cfg(test)]
 mod classes_tests;
+#[cfg(test)]
+mod compound_tests;
 #[cfg(test)]
 mod edition_tests;
 #[cfg(test)]
@@ -199,7 +202,9 @@ fn front_in_edition(
             let again = check::check_with(&program, require_main);
             debug_assert!(again.is_empty(), "monomorphized program: {again:?}");
         }
-        values_lowered(program, require_main)
+        let mut program = values_lowered(program, require_main)?;
+        compound::lower(&mut program);
+        Ok(program)
     });
     (map, checked)
 }
