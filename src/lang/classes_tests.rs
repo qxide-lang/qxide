@@ -332,6 +332,17 @@ void main() { println(\"{} {} {}\", a(), b(), c()); }",
     );
 }
 
+// The names `T` and `E` are free for a program's own types (`fill` has a `T` of its own).
+#[test]
+fn types_named_like_the_parameter_of_fill() {
+    prints(
+        "class T { int n; } class T1 { int n; }
+void main() { T[] a = fill(3, i -> new T(i)); T1[] b = fill(2, i -> new T1(i + 5)); Option<T> o = Option.Some(a[2]);
+ match o { Some(v) => { println(\"{} {}\", v.n, b[1].n); } None => { } } }",
+        &["2 6"],
+    );
+}
+
 // A long chain is freed without recursion.
 #[test]
 fn long_chains_are_dropped() {

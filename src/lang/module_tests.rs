@@ -676,3 +676,15 @@ void main() { println(\"{} {}\", twice(9223372036854775807L), third(1)); }";
     }
     engine::set(Engine::Ast);
 }
+
+// A program's own `T`, `E` and `T1` are not the type parameters of the prelude.
+#[test]
+fn own_types_may_be_named_like_prelude_parameters() {
+    let src = "struct T { int n; }\nenum E { A, B(int k) }\ninterface T1 { int n(); }\n\nResult<T, E> half(int n) {\n    if n % 2 == 1 {\n        return Result.Err(E.B(n));\n    }\n    return Result.Ok(new T(n / 2));\n}\n\nResult<int, E> twice(int n) {\n    T t = half(n)?;\n    return Result.Ok(t.n * 4);\n}\n\nvoid main() {\n    List<T> l = new List();\n    l.add(new T(3));\n    Option<int> o = Option.Some(8);\n    Map<String, E> m = new Map();\n    m.put(\"a\", E.A);\n    println(\"{} {} {}\", l.get(0).n, o.orElse(0), m.size());\n    println(\"{} {}\", twice(6).orElse(0), half(4).orElse(new T(0)).n);\n    match twice(5) {\n        Ok(_) => {}\n        Err(e) => {\n            match e {\n                A => {}\n                B(k) => {\n                    println(\"B{}\", k);\n                }\n            }\n        }\n    }\n}\n";
+    for engine in [super::engine::Engine::Ast, super::engine::Engine::Ir] {
+        super::engine::set(engine);
+        let out = run_files(src, &[], 1);
+        super::engine::set(super::engine::Engine::Ast);
+        assert_eq!(out, Ok("3 8 1\n12 2\nB5\n".to_string()));
+    }
+}

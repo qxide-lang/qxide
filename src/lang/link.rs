@@ -259,7 +259,7 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
         && !p.ifaces.iter().any(|i| i.name.name == "FillFunction")
     {
         let base = map.add("std/classes.qx", stdlib::CLASSES_PRELUDE);
-        let parsed = features::with_edition(true, || parse_at(stdlib::CLASSES_PRELUDE, base));
+        let parsed = prelude(stdlib::CLASSES_PRELUDE, base, true, p);
         if let Ok(fill) = parsed {
             p.fns.extend(fill.fns);
             p.ifaces.extend(fill.ifaces);
@@ -269,7 +269,7 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
     if let Some(name) = parser::values_prelude_struct() {
         if !declared(p, name) && map.mentions(name) {
             let base = map.add("std/shared.qx", stdlib::SHARED_PRELUDE);
-            if let Ok(shared) = first_edition(stdlib::SHARED_PRELUDE, base) {
+            if let Ok(shared) = prelude(stdlib::SHARED_PRELUDE, base, false, p) {
                 let structs = shared.structs.into_iter();
                 p.structs
                     .extend(structs.map(|s| StructDecl { prelude: true, ..s }));
@@ -280,7 +280,7 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
         return;
     }
     let base = map.add("std/prelude.qx", stdlib::PRELUDE);
-    let Ok(prelude) = first_edition(stdlib::PRELUDE, base) else {
+    let Ok(prelude) = prelude(stdlib::PRELUDE, base, false, p) else {
         return;
     };
     p.enums.extend(
@@ -314,11 +314,43 @@ fn first_edition(src: &str, base: usize) -> Result<Program, Diagnostic> {
     features::with_edition(false, || parse_at(src, base))
 }
 
-fn parse_at(src: &str, base: usize) -> Result<Program, Diagnostic> {
+// A prelude source for the program `p`. A type parameter is known by its name (`Option<T>`), so
+// one that `p` has a type of (`struct T`) goes by a name `p` does not use.
+fn prelude(src: &str, base: usize, modern: bool, p: &Program) -> Result<Program, Diagnostic> {
+    let structs = p.structs.iter().map(|s| &s.name.name);
+    let enums = p.enums.iter().map(|e| &e.name.name);
+    let ifaces = p.ifaces.iter().map(|i| &i.name.name);
+    let types: HashSet<&str> = structs.chain(enums).chain(ifaces).map(|n| &**n).collect();
+    features::with_edition(modern, || {
+        let mut toks = lex_at(src, base)?;
+        for t in &mut toks {
+            let lexer::Tok::Ident(name) = &mut t.tok else {
+                continue;
+            };
+            if PRELUDE_PARAMS.contains(&name.as_str()) && types.contains(name.as_str()) {
+                let mut free = (1..).map(|i| format!("{name}{i}"));
+                *name = free
+                    .find(|n| !types.contains(n.as_str()))
+                    .unwrap_or_default();
+            }
+        }
+        parser::parse(toks)
+    })
+}
+
+// The type parameters of the prelude sources (`stdlib::PRELUDE` and its companions).
+const PRELUDE_PARAMS: &[&str] = &["T", "E"];
+
+fn lex_at(src: &str, base: usize) -> Result<Vec<lexer::Token>, Diagnostic> {
     let mut toks = lexer::lex(src).map_err(|d| shift_diag(d, base))?;
     for t in &mut toks {
         t.span = shift(t.span, base);
     }
+    Ok(toks)
+}
+
+fn parse_at(src: &str, base: usize) -> Result<Program, Diagnostic> {
+    let toks = lex_at(src, base)?;
     // Token spans are already shifted, so parser diagnostics are too.
     parser::parse(toks)
 }

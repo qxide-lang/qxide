@@ -22,6 +22,8 @@ enum Key {
     // `List`, `Map<String, int>`: built-in types and their instances, apart from any program
     // type of the same name.
     Native(String),
+    // An instance with a type parameter among its arguments.
+    Open(Ty, Vec<Ty>),
 }
 
 // Append-only: (element type of an array, name, name in the 2026 edition), with a hash index so N types intern in
@@ -185,6 +187,8 @@ impl Ty {
         };
         let (name, modern) = (text(Ty::key_name), text(Ty::modern_name));
         let key = match base {
+            // `Option<T>` of a parameter `T` reads like that of a `struct T`, which it is not.
+            _ if args.iter().any(|a| a.has_param()) => Key::Open(base, args.to_vec()),
             Ty::Native(_) => Key::Native(name.clone()),
             _ => Key::Named(name.clone()),
         };
