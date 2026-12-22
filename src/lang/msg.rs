@@ -219,6 +219,26 @@ pub fn type_mismatch(want: &str, found: &str) -> String {
     format!("mismatched types: expected `{want}`, found `{found}`")
 }
 
+pub fn no_comparison(op: &str, ty: &str) -> String {
+    format!("`{op}` does not work on `{ty}`")
+}
+
+pub fn help_compare_struct() -> String {
+    "compare the fields instead, as in `a.x == b.x`".to_string()
+}
+
+pub fn help_compare_enum() -> String {
+    "use `match` to find out which variant a value is".to_string()
+}
+
+pub fn help_compare_array() -> String {
+    "compare the lengths and then each element in a loop".to_string()
+}
+
+pub fn help_order_string() -> String {
+    "strings can be compared only with `==` and `!=`".to_string()
+}
+
 pub fn duplicate_def(name: &str) -> String {
     format!("the name `{name}` is defined multiple times")
 }

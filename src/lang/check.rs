@@ -2488,6 +2488,45 @@ impl Checker {
         false
     }
 
+    // `==` or `<` on two values of one type that has no such comparison: one error that names the
+    // operator and says what to write instead.
+    fn no_comparison(&mut self, at: Span, op: BinOp, l: Ty, r: Ty) -> bool {
+        use BinOp::*;
+        let sign = match op {
+            Eq => "==",
+            Ne => "!=",
+            Lt => "<",
+            Le => "<=",
+            Gt => ">",
+            Ge => ">=",
+            _ => return false,
+        };
+        if l != r || l.is_numeric() || l == Ty::Error {
+            return false;
+        }
+        let help = if matches!(op, Eq | Ne) {
+            if matches!(l, Ty::Boolean | Ty::String) || self.references(l, r) {
+                return false;
+            }
+            if self.variants_of(l).is_some() {
+                msg::help_compare_enum()
+            } else if l.elem().is_some() {
+                msg::help_compare_array()
+            } else if matches!(l, Ty::Struct(_)) {
+                msg::help_compare_struct()
+            } else {
+                return false;
+            }
+        } else if l == Ty::String {
+            msg::help_order_string()
+        } else {
+            return false;
+        };
+        self.err(Code::TypeMismatch, at, msg::no_comparison(sign, l.name()))
+            .help = Some(help);
+        true
+    }
+
     fn forbid_in_bit_if(&mut self, at: Span, op: &str) {
         if let Some(&cond) = self.bit_ifs.last() {
             self.err(Code::ForbiddenInBitIf, at, msg::forbidden_in_bit_if(op))
@@ -2948,6 +2987,9 @@ impl Checker {
                         }
                     }
                     return Ty::String;
+                }
+                if self.no_comparison(e.span, *op, l, r) {
+                    return Ty::Boolean;
                 }
                 match op {
                     Add | Sub | Mul | Div | Rem | Lt | Le | Gt | Ge => {

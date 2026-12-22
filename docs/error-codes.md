@@ -394,6 +394,8 @@ void main() {
 }
 ```
 
+The same code reports a comparison that a type does not have. `==` and `!=` work on numbers, `boolean` and `String`, and `<`, `<=`, `>` and `>=` only on numbers. For a struct, compare the fields; for an enum, use `match`; for an array, compare the lengths and then the elements.
+
 ## Q0205: duplicate function or parameter name
 
 This error occurs when two functions or two parameters share the same name within the same scope. Each function and parameter name must be unique so the compiler can resolve every reference to a single definition without ambiguity. Disallowing duplicate names ensures that calls and references always refer to the intended declaration.

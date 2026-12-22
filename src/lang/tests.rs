@@ -1621,10 +1621,7 @@ fn array_errors() {
     assert_eq!(m("    boolean[] a = {true};\n    a[0] += 1;"), ["Q0204"]);
     // Arrays are not printable and have no `==`.
     assert_eq!(m("    int[] a = {1};\n    println(\"{}\", a);"), ["Q0212"]);
-    assert_eq!(
-        m("    int[] a = {1};\n    boolean b = a == a;"),
-        ["Q0204", "Q0204"]
-    );
+    assert_eq!(m("    int[] a = {1};\n    boolean b = a == a;"), ["Q0204"]);
     // Element stores may not run inside an `if` on a measured bit, directly or via a call.
     assert_eq!(
         m("    int[] a = {1};\n    Qubit q = qubit();\n    Bit b = measure(q);\n    if b {\n        a[0] = 2;\n    }"),
@@ -1958,7 +1955,7 @@ void main() {{
     assert_eq!(p("    E f = E.B(1);"), ["Q0203"]);
     assert_eq!(p("    E f = E.B(1.5, \"s\");"), ["Q0204"]);
     assert_eq!(p("    E f = E.C;"), ["Q0229"]);
-    assert_eq!(p("    boolean same = e == E.A;"), ["Q0204", "Q0204"]);
+    assert_eq!(p("    boolean same = e == E.A;"), ["Q0204"]);
     assert_eq!(p("    println(\"{}\", e);"), ["Q0212"]);
     assert_eq!(p("    var f = e;\n    E g = f;"), Vec::<&str>::new());
     // Exhaustiveness.
