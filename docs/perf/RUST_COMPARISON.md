@@ -46,7 +46,7 @@ qxide `3a264a0` against v0.9.0 (`7aafc34`), timed in the same 5 interleaved roun
 
 All results matched. The Rust `matmul` varied by ±37 % in this run, so its percentage is rough; in the quieter reference run below Rust took 9.8 ms, which would make it about 12 %.
 
-- The Rust programs use the Windows system allocator, and qxide now uses mimalloc. Part of the `binarytrees` and `strings` gain is the allocator, which a Rust program could switch to as well.
+- The Rust programs use the Windows system allocator, and qxide now uses mimalloc. The same Rust programs with mimalloc take 48 ms for `binarytrees` and 10.8 ms for `strings` (median of 5), and against those qxide without a budget reaches about 17 % and 5 %. Use these figures when judging how far the JIT is from Rust.
 - mimalloc adds about 0.7 ms to every start of the `qxide` command (`--version`: 6.5 ms before, 7.2 ms after, 150 alternating runs; a build without the feature takes 6.5 ms). Programs that finish in under 10 ms are therefore about 5 to 10 % slower. No other program in `bench/qx` got slower by more than that.
 - `entities` is the slowest case left. Its `List` reads and interface values still go through Rust helpers.
 
