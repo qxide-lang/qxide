@@ -42,6 +42,12 @@ fn field(name: &str) -> String {
     }
 }
 
+// What a lambda takes over from the function it is written in.
+struct Home {
+    tparams: Vec<Ident>,
+    modern: bool,
+}
+
 /// Whether `s` is a struct `lift` made.
 pub fn is_lambda(s: &StructDecl) -> bool {
     s.name.name.starts_with(PREFIX)
@@ -54,22 +60,25 @@ pub fn lift(p: &mut Program, lambdas: &Lambdas) {
     }
     let mut structs = Vec::new();
     for f in &mut p.fns {
-        let tparams = f.tparams.clone();
-        body(&mut f.body, lambdas, &tparams, &mut structs);
+        let home = Home {
+            tparams: f.tparams.clone(),
+            modern: f.modern,
+        };
+        body(&mut f.body, lambdas, &home, &mut structs);
     }
     p.structs.extend(structs);
     p.lift_methods();
 }
 
-fn body(b: &mut Block, lambdas: &Lambdas, tparams: &[Ident], out: &mut Vec<StructDecl>) {
+fn body(b: &mut Block, lambdas: &Lambdas, home: &Home, out: &mut Vec<StructDecl>) {
     names::visit(b, &mut |e| {
         if matches!(e.kind, ExprKind::Lambda { .. }) {
-            lambda(e, lambdas, tparams, out);
+            lambda(e, lambdas, home, out);
         }
     });
 }
 
-fn lambda(e: &mut Expr, lambdas: &Lambdas, tparams: &[Ident], out: &mut Vec<StructDecl>) {
+fn lambda(e: &mut Expr, lambdas: &Lambdas, home: &Home, out: &mut Vec<StructDecl>) {
     let Some(l) = lambdas.get(&at(e.span)) else {
         return;
     };
@@ -100,7 +109,7 @@ fn lambda(e: &mut Expr, lambdas: &Lambdas, tparams: &[Ident], out: &mut Vec<Stru
         }
     }
     // Inner lambdas first: their `new` uses this lambda's captures like the rest of the body.
-    body(&mut code, lambdas, tparams, out);
+    body(&mut code, lambdas, home, out);
     names::visit(&mut code, &mut |x| {
         let ExprKind::Var(n) = &x.kind else {
             return;
@@ -151,7 +160,7 @@ fn lambda(e: &mut Expr, lambdas: &Lambdas, tparams: &[Ident], out: &mut Vec<Stru
         body: code,
         method: None,
         mutating: None,
-        modern: false,
+        modern: home.modern,
         constant: false,
     };
     let args = l.captures.iter().map(|(n, _, span)| Expr {
@@ -161,7 +170,7 @@ fn lambda(e: &mut Expr, lambdas: &Lambdas, tparams: &[Ident], out: &mut Vec<Stru
     let args: Vec<Expr> = args.collect();
     out.push(StructDecl {
         name,
-        params: tparams.to_vec(),
+        params: home.tparams.clone(),
         implements: vec![(iface, e.span)],
         fields: l
             .captures
@@ -178,10 +187,14 @@ fn lambda(e: &mut Expr, lambdas: &Lambdas, tparams: &[Ident], out: &mut Vec<Stru
         methods: vec![method],
         prelude: false,
     });
-    let ty = if tparams.is_empty() {
+    let ty = if home.tparams.is_empty() {
         base
     } else {
-        let args: Vec<Ty> = tparams.iter().map(|p| Ty::param_named(&p.name)).collect();
+        let args: Vec<Ty> = home
+            .tparams
+            .iter()
+            .map(|p| Ty::param_named(&p.name))
+            .collect();
         Ty::instance(base, &args)
     };
     e.kind = ExprKind::NewStruct { ty, args };

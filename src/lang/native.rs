@@ -365,6 +365,10 @@ const ENTRY_BYTES: u64 = (std::mem::size_of::<(Key, Value)>()
     + std::mem::size_of::<(Key, usize)>()
     + std::mem::size_of::<Option<(Key, Value)>>()) as u64;
 
+// Step counts of programs depend on it.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Key>() == 24);
+
 // splitmix64 (Steele, Lea and Flood): fixed integer arithmetic, the same sequence everywhere.
 fn next_u64(state: &Cell<u64>) -> u64 {
     let s = state.get().wrapping_add(0x9E37_79B9_7F4A_7C15);

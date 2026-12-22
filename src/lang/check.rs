@@ -1368,10 +1368,12 @@ impl Checker {
         }
     }
 
-    // A quantum variable this function owns and has not consumed yet.
+    // A quantum variable this function (or the lambda being checked) owns and has not consumed
+    // yet.
     fn owned_live(&self, id: usize) -> bool {
         let v = &self.vars[id];
-        v.ty.is_quantum() && v.state == State::Live && v.borrowed.is_none()
+        let own = self.in_lambdas.last().is_none_or(|(first, _)| id >= *first);
+        own && v.ty.is_quantum() && v.state == State::Live && v.borrowed.is_none()
     }
 
     // Reports consuming a borrowed parameter; the variable stays live so errors do not cascade.

@@ -578,10 +578,13 @@ public float half(float x) { return x / 2; }
 public int[] ints(int n) { int[] a = new int[n]; for i in 0..n { a[i] = 2147483647; } return a; }
 public Box box(int n) { return new Box(n, 0.1f, 7); }
 public <T> T same(T x) { return x; }
+interface Op { int at(int a); }
+public Op adder(int n) { return a -> a + n; }
+public int twice(Op f, int x) { return f.at(f.at(x)); }
 ";
     let old = "\
 import other.next; import other.wide; import other.half; import other.ints; import other.box;
-import other.same;
+import other.same; import other.adder; import other.twice;
 int sum(int[] a) { int t = 0; for x in a { t += x; } return t; }
 void main() {
     int big = 2147483647;
@@ -594,6 +597,7 @@ void main() {
     b.n = 9; b.f = 0.5; b.b = 100;
     println(\"{} {} {} {}\", b.n + big, b.f, b.b, same(big) + 1);
     int[] mine = {big, 1}; println(\"{}\", sum(mine));
+    println(\"{} {}\", twice(adder(big), 1), adder(1).at(5) + big);
 }
 ";
     let want = "\
@@ -603,6 +607,7 @@ void main() {
 2147483648 4294967294
 2147483656 0.5 100 2147483648
 2147483648
+-1 2147483653
 ";
     let files = [("other/src/lib.qx", new)];
     let fails = [

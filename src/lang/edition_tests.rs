@@ -313,7 +313,7 @@ void main() {
     ] {
         assert!(out.contains(line), "{line}\n{out}");
     }
-    let head = "interface Op { int at(int a); } interface Two { int a(); int b(); } interface Q { void on(Qubit q); }\n";
+    let head = "interface Op { int at(int a); } interface Two { int a(); int b(); } interface Q { void on(Qubit q); } interface Task { void run(); }\n";
     for (body, want) in [
         ("var f = a -> a;", "Q0235"),
         ("int f = a -> a;", "Q0235"),
@@ -328,12 +328,17 @@ void main() {
         ("Qubit q = qubit(); Bit b = measure(q); Op f = a -> { if b { } return a; };", "Q0235"),
         ("QReg r = qreg(2); Q f = p -> cx(r[0], p); BitReg b = measure(r);", "Q0235"),
         ("BitReg b = measure(qreg(2)); Op f = a -> b.asInt();", "Q0235"),
+        ("Task t = () -> { Qubit q = qubit(); h(q); };", "Q0302"),
+        ("Task t = () -> { Qubit q = qubit(); h(q); return; };", "Q0302"),
         // Called where a measurement decides: what a lambda does counts.
         ("Q f = p -> { println(\"{}\", 1); }; Qubit q = qubit(); Qubit r = qubit(); Bit b = measure(q); if b { f.on(r); } discard(r);", "Q0314"),
     ] {
         let out = run(&format!("{head}void main() {{ {body} }}"));
         assert!(out.contains(want), "{body}: want {want}\n{out}");
     }
+    // The body's `return`s and paths concern its own qubits, not those around it.
+    let live = run(&format!("{head}void main() {{ Qubit q = qubit(); Op f = a -> a + 1; Op g = a -> {{ if a > 1 {{ return 5; }} return 6; }}; Task t = () -> {{ Qubit r = qubit(); h(r); Bit c = measure(r); return; }}; discard(q); t.run(); println(\"{{}} {{}}\", f.at(1), g.at(2)); }}"));
+    assert!(live.contains("2 5"), "{live}");
     // Through another function too, and a lambda of gates alone may run there.
     let call = "void go(Q f, Qubit q) { f.on(q); } void main() { Q f = p -> BODY; Qubit q = qubit(); Qubit r = qubit(); Bit b = measure(q); if b { go(f, r); f.on(r); } discard(r); println(\"ok\"); }";
     let bad = run(&format!(
@@ -373,6 +378,12 @@ void main() {
     ] {
         assert!(out.contains(line), "{line}\n{out}");
     }
+    // Without `println`, native code runs it.
+    let count = run("struct Pos { int x; int y; }
+int walk(Map<Pos, int> m, int n) { Pos p = new Pos(0, 0); for i in 0..n { m.put(p, m.getOrDefault(p, 0) + 1); p.x = (p.x + i) % 5; p.y ^= 1; }
+    int s = 0; for k in m.keys() { s = s * 7 + k.x * 3 + k.y + m.getOrDefault(k, 0); } return s; }
+void main() { println(\"{}\", walk(new Map<Pos, int>(), 100)); }");
+    assert!(count.contains("Text("), "{count}");
     for fields in ["double d;", "float f;", "int[] a;", "E e;", "Bad2 b;"] {
         let out = run(&format!("enum E {{ A, B }} struct Bad2 {{ List<int> l; }} struct Bad {{ int x; {fields} }} void main() {{ Map<Bad, int> m = new Map(); }}"));
         assert!(out.contains("Q0230"), "{fields}\n{out}");
