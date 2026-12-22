@@ -901,6 +901,10 @@ pub enum Arith {
     Shl,
     Shr,
     UShr,
+    // Only in `slot op= v` of a `checked` block, whose result may not fit the slot.
+    And,
+    Or,
+    Xor,
 }
 
 impl BinOp {

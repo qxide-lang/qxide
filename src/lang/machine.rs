@@ -1050,7 +1050,11 @@ fn int_in(num: Num, op: Arith, (a, b): (i64, i64), at: Span) -> R<i64> {
             Arith::Mul => a.checked_mul(b),
             Arith::Div => a.checked_div(b),
             Arith::Rem => Some(a.wrapping_rem(b)),
-            _ => return Err(internal(at)),
+            Arith::And => Some(a & b),
+            Arith::Or => Some(a | b),
+            Arith::Xor => Some(a ^ b),
+            // `compound::lower` splits these from the check.
+            Arith::Shl | Arith::Shr | Arith::UShr => return Err(internal(at)),
         };
         return v.filter(|v| wrap(*v, ty) == *v).ok_or_else(overflow);
     }
@@ -1066,6 +1070,9 @@ fn int_in(num: Num, op: Arith, (a, b): (i64, i64), at: Span) -> R<i64> {
         Arith::Shr => a >> k,
         Arith::UShr if ty == Ty::Int => ((a as u64) >> k) as i64,
         Arith::UShr => i64::from(a as u32 >> k),
+        Arith::And => a & b,
+        Arith::Or => a | b,
+        Arith::Xor => a ^ b,
     };
     Ok(wrap(v, ty))
 }

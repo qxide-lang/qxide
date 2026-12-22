@@ -2903,6 +2903,9 @@ impl Gen<'_, '_> {
                     }
                 }
             }
+            Arith::And => self.b.ins().band(x, y),
+            Arith::Or => self.b.ins().bor(x, y),
+            Arith::Xor => self.b.ins().bxor(x, y),
         };
         let w = self.wrap(v, t);
         if checked {

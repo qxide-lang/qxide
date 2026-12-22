@@ -154,7 +154,32 @@ impl Lower<'_> {
         if t == Ty::F32 && v.is_int() {
             cast(value, Ty::F32);
         }
-        *op = Some(self.op(*o, t, slot));
+        *op = Some(match self.bits_into(*o, t, slot) {
+            Some(op) => op,
+            None => self.op(*o, t, slot),
+        });
+    }
+
+    // `o` on numbers of type `t` if it is a shift or a bit operation whose result a `checked`
+    // block has to fit into a narrower `slot`, as `narrow` does for a variable.
+    fn bits_into(&self, o: BinOp, t: Ty, slot: Ty) -> Option<BinOp> {
+        let a = match o {
+            BinOp::BitAnd => Arith::And,
+            BinOp::BitOr => Arith::Or,
+            BinOp::BitXor => Arith::Xor,
+            BinOp::Shl => Arith::Shl,
+            BinOp::Shr => Arith::Shr,
+            BinOp::UShr => Arith::UShr,
+            _ => return None,
+        };
+        let num = match slot {
+            _ if !self.checked => return None,
+            Ty::I8 => Num::C8,
+            Ty::I16 => Num::C16,
+            Ty::I32 if t == Ty::Int => Num::C32,
+            _ => return None,
+        };
+        Some(BinOp::In(num, a))
     }
 
     fn block(&mut self, b: &mut Block) {

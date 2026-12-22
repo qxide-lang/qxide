@@ -156,3 +156,64 @@ void main() {{ int[] a = {{1}}; String[] s = {{\"a\"}}; println(\"{{}}\", f(a, s
         assert_eq!(on(Engine::Jit, &src), first, "{store}");
     }
 }
+
+// In `checked`, a shift or bit operation whose result an element or a field cannot hold is an
+// error, as it is for a variable. Outside it, the result is cut to the slot.
+#[test]
+fn checked_covers_bit_operations_into_slots() {
+    let program = |body: &str| {
+        format!(
+            "class P {{ byte b; short s; int i; long l; }}
+int one(int[] n) {{ n[0] += 1; return 1; }}
+void f(P p, byte[] a, short[] s, int[] i, long[] l, int[] n) {{ {body} }}
+void main() {{ byte[] a = {{100}}; short[] s = {{30000}}; int[] i = {{2000000000}}; long[] l = {{4000000000000000000L}}; int[] n = {{0}};
+P p = new P(100, 30000, 2000000000, 4000000000000000000L); f(p, a, s, i, l, n);
+println(\"{{}} {{}} {{}} {{}} {{}}\", a[0], s[0], i[0], l[0], n[0]); println(\"{{}} {{}} {{}} {{}}\", p.b, p.s, p.i, p.l); }}"
+        )
+    };
+    let run = |body: &str| {
+        super::features::set_classes(true);
+        let out = run(&program(body));
+        super::features::set_classes(false);
+        out
+    };
+    for store in [
+        "a[0] <<= 1;",
+        "a[0] ^= 1000;",
+        "a[0] |= 128;",
+        "a[0] = -1; a[0] &= 1000;",
+        "a[0] = -1; a[0] >>>= 1;",
+        "a[0] <<= one(n);",
+        "s[0] <<= 1;",
+        "s[0] |= 40000;",
+        "i[0] |= 5000000000L;",
+        "p.b <<= 1;",
+        "p.b |= 1000;",
+        "p.s ^= 40000;",
+        "p.i ^= 5000000000L;",
+        "a[0] += 100;",
+    ] {
+        let out = run(&format!("checked {{ {store} }}"));
+        assert!(out.contains("Q0401"), "{store}\n{out}");
+        // Without `checked` they wrap.
+        let out = run(store);
+        assert!(!out.contains("error"), "{store}\n{out}");
+    }
+    // These fit; a shift of an `int` drops bits without being an overflow (JLS 15.19).
+    let fits = "a[0] >>= 1; a[0] ^= 3; s[0] &= 255; i[0] <<= 1; i[0] |= 1L; l[0] <<= 1; p.b >>= one(n); p.s >>>= 1; p.i <<= 1; p.l |= 1;";
+    let checked = run(&format!("checked {{ {fits} }}"));
+    assert_eq!(
+        checked.split(']').next(),
+        run(fits).split(']').next(),
+        "{checked}"
+    );
+    for line in [
+        "49 48 -294967295 8000000000000000000 1",
+        "50 15000 -294967296 4000000000000000001",
+    ] {
+        assert!(checked.contains(line), "want {line}\n{checked}");
+    }
+    for (store, want) in [("a[0] <<= 1;", "-56 "), ("a[0] ^= 1000;", "-116 ")] {
+        assert!(run(store).contains(want), "{store}: {}", run(store));
+    }
+}
