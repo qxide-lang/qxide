@@ -74,8 +74,8 @@ struct HeapSite {
     span: Span,
     // `qx_new`: which operands give their count to the new value (`moved_regs`).
     moved: Vec<bool>,
-    // `p.f op= v` on a field narrower than the result, which `store_fast` cannot tell.
-    narrows: bool,
+    // The type of the field a `SetField` stores to, when it keeps fewer bits than a register.
+    narrows: Option<Ty>,
 }
 
 // One `std.math` call of native code: the function and the IR types of its arguments.
@@ -453,12 +453,7 @@ extern "C" fn qx_heap(ctx: *mut Ctx, site: u32, ops: *const u64) -> u8 {
         return 1;
     }
     // SAFETY: the words are this function's live registers of the listed types.
-    let fast = if s.narrows {
-        None
-    } else {
-        // SAFETY: as above.
-        unsafe { store_fast(ctx, &s.inst, words, &s.regs) }
-    };
+    let fast = unsafe { store_fast(ctx, &s.inst, words, &s.regs, s.narrows) };
     if let Some(r) = fast {
         return match r {
             Ok(()) => 0,
@@ -870,6 +865,7 @@ unsafe fn store_fast(
     i: &Inst,
     words: &[u64],
     regs: &[(Reg, IrTy)],
+    narrows: Option<Ty>,
 ) -> Option<R<()>> {
     use super::array::ArrayData;
     use super::record::StructVal;
@@ -927,6 +923,10 @@ unsafe fn store_fast(
             let new = match op {
                 None => Ok(v),
                 Some(op) => super::machine::binary(op, slot.clone(), v, span),
+            };
+            let new = match narrows {
+                Some(t) => new.map(|x| super::machine::coerce(x, t)),
+                None => new,
             };
             // A field keeps its declared type: `int` widens to `double` (`machine::coerce`).
             let new = match (&*slot, new) {
@@ -3277,8 +3277,8 @@ impl Gen<'_, '_> {
             v = self.b.ins().fcvt_from_sint(types::F64, v);
         }
         let Some(op) = op else {
-            // The checker lets only values of type `t` here, which need no narrowing.
-            self.save_kind(ptr, v, kind, Ty::Int);
+            // Not always of type `t`: `compound::lower` stores the result of `p.s += f()` this way.
+            self.save_kind(ptr, v, kind, t);
             return Ok(());
         };
         let ct = cl_ty(reg).ok_or("stored type")?;
@@ -3830,7 +3830,7 @@ impl Gen<'_, '_> {
             dst: None,
             span,
             moved: regs.iter().map(|r| self.moved[*r as usize]).collect(),
-            narrows: false,
+            narrows: None,
         });
         let site = self.heaps.len() - 1;
         let site = self.b.ins().iconst(types::I32, site as i64);
@@ -3882,8 +3882,12 @@ impl Gen<'_, '_> {
     ) -> Result<(), String> {
         let (addr, tys) = self.operands(regs)?;
         let dst = dst.map(|d| (d, self.src.regs[d as usize]));
-        let narrows = matches!(i, Inst::SetField { base, index, op: Some(_), .. }
-            if self.declared(*base, Some(*index)).is_some_and(narrow));
+        let narrows = match i {
+            Inst::SetField { base, index, .. } => {
+                self.declared(*base, Some(*index)).filter(|t| narrow(*t))
+            }
+            _ => None,
+        };
         self.heaps.push(HeapSite {
             inst: i.clone(),
             regs: tys,

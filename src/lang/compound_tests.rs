@@ -49,6 +49,29 @@ fn compound_stores_agree_on_native_code() {
     assert!(WANT.iter().all(|w| out.contains(w)), "{out}");
 }
 
+// The narrow types keep their size when the store is split. Values from the JLS.
+#[test]
+fn narrow_compound_stores_wrap() {
+    let out = run("struct P { short s; byte b; float f; int i; }
+short fs() { return (short) 30000; } byte fb() { return (byte) 100; } float ff() { return 0.1f; } int fi() { return 2000000000; }
+P p() { return new P((short) 30000, (byte) 100, 0.2f, 2000000000); }
+int s1() { P p = p(); p.s += fs(); return p.s; } int b1() { P p = p(); p.b += fb(); return p.b; }
+double f1() { P p = p(); p.f += ff(); return p.f; } int i1() { P p = p(); p.i += fi(); return p.i; }
+int s2() { short[] a = {(short) 30000}; a[0] += fs(); return a[0]; } int b2() { byte[] a = {(byte) 100}; a[0] += fb(); return a[0]; }
+double f2() { float[] a = {0.2f}; a[0] += ff(); return a[0]; } int i2() { int[] a = {2000000000}; a[0] += fi(); return a[0]; }
+double gd() { return 0.1; } long gl() { return 5000000000L; }
+double f3() { P p = p(); p.f += gd(); return p.f; } int i3() { P p = p(); p.i += gl(); return p.i; }
+double f4() { float[] a = {0.2f}; a[0] += gd(); return a[0]; } int i4() { int[] a = {2000000000}; a[0] += gl(); return a[0]; }
+void main() { println(\"wide {} {} {} {}\", f3(), i3(), f4(), i4()); println(\"{} {} {} {}\", s1(), b1(), f1(), i1()); println(\"{} {} {} {}\", s2(), b2(), f2(), i2()); }");
+    let line = "-5536 -56 0.30000001192092896 -294967296";
+    assert_eq!(out.matches(line).count(), 2, "{out}");
+    // 7000000000 - 2^33 in 32 bits.
+    let wide = "wide 0.30000001192092896 -1589934592 0.30000001192092896 -1589934592";
+    assert!(out.contains(wide), "{out}");
+    let out = run("byte f() { return (byte) 100; } int g() { byte[] a = {(byte) 100}; checked { a[0] += f(); } return a[0]; } void main() { println(\"{}\", g()); }");
+    assert!(out.contains("Q0401"), "{out}");
+}
+
 #[test]
 fn zero_signs_and_powers_follow_java() {
     let out = run("import std.math;
