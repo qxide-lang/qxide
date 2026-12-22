@@ -60,7 +60,7 @@ Throwaway builds, not committed, pinned as above, `--no-budget`, median of 5. Ev
 | `nbody` | none | 365 |
 | | struct elements and field addresses read inline instead of through `qx_elem_ref` and `qx_fields` | 229 |
 | | also moves a register into a slot at its last use (one count up and down less) | 191 |
-| | also no null or bounds checks and no slow path behind them (unsafe, upper bound) | 105 |
+| | also no null test on field addresses and no `qx_heap` slow path behind it; the bounds check of the element read stays (unsafe, upper bound) | 105 |
 | `nbody`, one `double[]` per field | none | 149 |
 | | no bounds checks and no slow path behind them (unsafe, upper bound) | 44 |
 | `binarytrees` | none | 1185 |
@@ -74,9 +74,9 @@ Throwaway builds, not committed, pinned as above, `--no-budget`, median of 5. Ev
 | | mimalloc instead of the system allocator | 218 |
 | | a cheaper `Map` hash | 349 |
 
-Sampling the unchanged code (with debug symbols) puts 46 % of `strings` and 28 % of `binarytrees` in the system allocator, and 51 % and 67 % in Rust helpers (`qx_heap`, `heap_inst` and the `Value` conversions around them); native code is 2 % and 5 %. In `nbody` 40 % is in helpers, mostly `qx_fields` and `qx_elem_ref`.
+Sampling the same build with every switch off (debug symbols on; its times are within about 3 % of the release build) puts 46 % of `strings` and 28 % of `binarytrees` in the system allocator, and 51 % and 67 % in Rust helpers (`qx_heap`, `heap_inst` and the `Value` conversions around them); native code is 2 % and 5 %. In `nbody` 40 % is in helpers, mostly `qx_fields` and `qx_elem_ref`.
 
-This corrects two conclusions of November. Bounds checks were reported to have no measurable cost; together with the slow path that every access carries they are the largest remaining cost of `nbody`. Closing the `nbody` gap was said to need structs stored inline in the array; about half of the time went away without changing the representation.
+The slow path that every access carries is the largest remaining cost of `nbody` once the helper calls are gone. The builds above remove it together with the test in front of it, so they do not show what a bounds check alone costs, and they do not contradict the November finding that it costs little. One November conclusion does change: closing the `nbody` gap was said to need structs stored inline in the array; about half of the time went away without changing the representation.
 
 ## Baseline (2026-11-24)
 
