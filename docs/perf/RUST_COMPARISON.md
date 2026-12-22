@@ -27,6 +27,57 @@ python scripts/perf/rust_compare.py --reps 5 --ir-reps 3 [--values]
 - `scripts/perf/rust_compare.py` interleaves Rust, Qxide `jit` and Qxide `ir` runs and checks that all results agree.
 - `tests/cli.rs` (`rust_comparison_programs_match_the_rust_results`) checks the Qxide programs on `ast`, `ir` and `jit` against the Rust results at small sizes.
 
+## v0.9.0 reference (2026-12-22)
+
+Use this table as the reference for later work. qxide `7aafc34`, rustc 1.99.1, Windows 11, Intel i9-14900HX, processes pinned to the performance cores (affinity mask `0xFFFF`), 7 interleaved rounds. The machine was in normal use: total CPU load averaged 20 % (maximum 32 %) over the run. Kernel times in ms, median (min-max):
+
+| Benchmark | Rust | Qxide jit | Rust % | jit `--no-budget` | Rust % | jit, value semantics | Rust % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `nbody` | 23.8 (23.5-26.5) | 497 (491-503) | 4.80 % | 357 (345-375) | 6.68 % | 637 (614-678) | 3.74 % |
+| `binarytrees` | 192.9 (188.8-249.7) | 1198 (1155-1203) | 16.10 % | 1184 (1152-1250) | 16.29 % | 1191 (1149-1208) | 16.20 % |
+| `matmul` | 9.8 (9.1-10.6) | 159 (154-175) | 6.15 % | 88 (84-92) | 11.11 % | 155 (150-178) | 6.31 % |
+| `strings` | 19.5 (18.9-20.6) | 341 (334-374) | 5.71 % | 340 (329-350) | 5.72 % | 352 (343-356) | 5.53 % |
+
+All results matched. The `ir` engine was timed only in the unpinned run below.
+
+Pin the processes when measuring on a hybrid CPU. The Rust `nbody` takes about 24 ms on a performance core and 67-73 ms on an efficiency core of this machine, and Windows had put an unpinned run of the same binaries on the slow cores (5 rounds, load average 13 %, maximum 47 %):
+
+| Benchmark | Rust ms | Qxide jit ms | Rust % | Qxide ir ms (1 run) |
+| --- | --- | --- | --- | --- |
+| `nbody` | 67.1 | 871 | 7.70 % | 26599 |
+| `binarytrees` | 371.9 | 2162 | 17.20 % | 3995 |
+| `matmul` | 18.6 | 378 | 4.92 % | 27165 |
+| `strings` | 35.6 | 612 | 5.82 % | 790 |
+
+The Rust % differs too (`nbody` 7.70 % against 4.80 %), so the unpinned numbers here and in the November sections below cannot be compared with the reference table.
+
+## Where the time goes in v0.9.0 (2026-12-22)
+
+Throwaway builds, not committed, pinned as above, `--no-budget`, median of 5. Every variant gave the same results as the unchanged build.
+
+| Benchmark | Change in the build | ms |
+| --- | --- | --- |
+| `nbody` | none | 365 |
+| | struct elements and field addresses read inline instead of through `qx_elem_ref` and `qx_fields` | 229 |
+| | also moves a register into a slot at its last use (one count up and down less) | 191 |
+| | also no null or bounds checks and no slow path behind them (unsafe, upper bound) | 105 |
+| `nbody`, one `double[]` per field | none | 149 |
+| | no bounds checks and no slow path behind them (unsafe, upper bound) | 44 |
+| `binarytrees` | none | 1185 |
+| | mimalloc instead of the system allocator | 934 |
+| | enum tag and payload read inline, `NewEnum` through its own helper instead of `qx_heap`, moves at last use | 465 |
+| | both | 282 |
+| `matmul` | none | 87 |
+| | no `int` overflow checks | 70 |
+| | also no bounds checks and no slow path behind them (unsafe, upper bound) | 50 |
+| `strings` | none | 343 |
+| | mimalloc instead of the system allocator | 218 |
+| | a cheaper `Map` hash | 349 |
+
+Sampling the unchanged code (with debug symbols) puts 46 % of `strings` and 28 % of `binarytrees` in the system allocator, and 51 % and 67 % in Rust helpers (`qx_heap`, `heap_inst` and the `Value` conversions around them); native code is 2 % and 5 %. In `nbody` 40 % is in helpers, mostly `qx_fields` and `qx_elem_ref`.
+
+This corrects two conclusions of November. Bounds checks were reported to have no measurable cost; together with the slow path that every access carries they are the largest remaining cost of `nbody`. Closing the `nbody` gap was said to need structs stored inline in the array; about half of the time went away without changing the representation.
+
 ## Baseline (2026-11-24)
 
 The table below reports median kernel times and Rust % for each case on Windows.
