@@ -910,6 +910,7 @@ impl Linker<'_> {
             ExprKind::Field { recv, .. }
             | ExprKind::Try { expr: recv, .. }
             | ExprKind::Inout { expr: recv } => self.rewrite_expr(scope, recv),
+            ExprKind::Lambda { body, .. } => self.rewrite_block(scope, body),
             ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {}
             ExprKind::Var(n) => {
                 let q = match (

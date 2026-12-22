@@ -822,6 +822,13 @@ pub enum ExprKind {
         ty: Ty,
         args: Vec<Expr>,
     },
+    // `(x, y) -> x * y` (`value`: the body is `return x * y;`) or `() -> { ... }` of the 2026
+    // edition; `lambdas::lift` removes it after the check.
+    Lambda {
+        params: Vec<Ident>,
+        body: Block,
+        value: bool,
+    },
     // `Shape.Circle(2.0)` or `Shape.Empty`: the payload in declaration order.
     Variant {
         ty: Ty,

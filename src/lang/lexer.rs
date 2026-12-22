@@ -314,7 +314,8 @@ pub fn lex_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Span>), Diagnosti
                     msg::removed_syntax(word),
                 ));
             }
-            if RESERVED.contains(&word) {
+            // Java's functional interfaces call their method `apply`.
+            if RESERVED.contains(&word) && !(modern && word == "apply") {
                 return Err(Diagnostic::new(
                     Code::ReservedKeyword,
                     Span::new(start, i),

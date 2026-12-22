@@ -24,6 +24,7 @@ pub mod ir;
 #[cfg(feature = "jit")]
 mod jit;
 mod json;
+mod lambdas;
 mod lexer;
 mod link;
 mod machine;
@@ -179,6 +180,7 @@ fn front_in_edition(
         names::rename(&mut program, &inferred.renames);
         let _modern = numbers::lower(&mut program, &mut inferred.numbers);
         constants::inline(&mut program, &inferred.consts).map_err(|d| vec![d])?;
+        lambdas::lift(&mut program, &inferred.lambdas);
         let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
         // An instance such as `Wrap<Shape>` may reach itself through an interface.
         let cycles = check::type_cycles(&program);

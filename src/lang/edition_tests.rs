@@ -277,3 +277,70 @@ void main() {
         assert!(out.contains(want), "{src}: want {want}\n{out}");
     }
 }
+
+#[test]
+fn lambdas_become_values_of_one_method_interfaces() {
+    let out = run("interface Op { int at(int a, int b); } interface Fn<A, B> { B apply(A x); } interface Task { void run(); }
+final int BASE = 100;
+struct Noise { int seed; Op op() { int k = 3; return (a, b) -> this.seed * k + a + b; } }
+int fold(int[] xs, Op f) { int t = 0; for x in xs { t = f.at(t, x); } return t; }
+Op twice(Op f) { return (a, b) -> f.at(f.at(a, b), b); }
+Op pick(boolean c) { if c { return (a, b) -> a - b; } return (a, b) -> { if a > b { return a; } return b; }; }
+<T> Fn<T, T[]> pair(T other) { return x -> { T[] r = {x, other}; return r; }; }
+void main() {
+    int[] xs = {1, 2, 3}; int step = 2147483647; float f = 0.1f;
+    Op add = (a, b) -> a + b;
+    println(\"{} {}\", fold(xs, add), fold(xs, (a, b) -> a * 31 + b));
+    println(\"{} {}\", twice(add).at(1, 2), new Noise(5).op().at(1, 1));
+    println(\"{} {} {}\", pick(true).at(1, 5), pick(false).at(1, 5), pick(false).at(9, 5));
+    Fn<int, float> g = x -> x * f; Fn<int, String> h = x -> \"v\" + (x + BASE);
+    println(\"{} {}\", g.apply(3), h.apply(step - step));
+    Fn<int, Fn<int, int>> curry = x -> y -> x * 10 + y + step;
+    println(\"{} {}\", curry.apply(4).apply(2), pair(7).apply(8)[0]);
+    Task t = () -> { xs[0] += 41; xs[1] = step; }; t.run(); Task u = () -> t.run(); u.run();
+    println(\"{} {}\", xs[0], xs[1]);
+    List<Op> ops = new List<Op>(); for i in 0..3 { ops.add((a, b) -> i * a + b); }
+    println(\"{} {}\", ops.get(1).at(5, 1), ops.get(2).at(5, 1));
+}");
+    for line in [
+        "6 1026",
+        "5 17",
+        "-4 5 9",
+        "0.3 v100",
+        "-2147483607 8",
+        "83 2147483647",
+        "6 11",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+    let head = "interface Op { int at(int a); } interface Two { int a(); int b(); } interface Q { void on(Qubit q); }\n";
+    for (body, want) in [
+        ("var f = a -> a;", "Q0235"),
+        ("int f = a -> a;", "Q0235"),
+        ("Two f = () -> 1;", "Q0235"),
+        ("Op f = (a, b) -> a;", "Q0235"),
+        ("Op f = a -> 1.5;", "Q0204"),
+        ("Op f = a -> { if a > 1 { return 1; } };", "Q0213"),
+        ("int k = 1; Op f = a -> a + k; k = 2;", "Q0235"),
+        ("int k = 1; Op f = a -> { k += 1; return k; };", "Q0235"),
+        ("Qubit q = qubit(); Q f = p -> h(q); reset(q);", "Q0235"),
+        ("Qubit q = qubit(); Op f = a -> { h(q); return a; }; discard(q);", "Q0235"),
+        ("Qubit q = qubit(); Bit b = measure(q); Op f = a -> { if b { } return a; };", "Q0235"),
+        ("QReg r = qreg(2); Q f = p -> cx(r[0], p); BitReg b = measure(r);", "Q0235"),
+        ("BitReg b = measure(qreg(2)); Op f = a -> b.asInt();", "Q0235"),
+        // Called where a measurement decides: what a lambda does counts.
+        ("Q f = p -> { println(\"{}\", 1); }; Qubit q = qubit(); Qubit r = qubit(); Bit b = measure(q); if b { f.on(r); } discard(r);", "Q0314"),
+    ] {
+        let out = run(&format!("{head}void main() {{ {body} }}"));
+        assert!(out.contains(want), "{body}: want {want}\n{out}");
+    }
+    // Through another function too, and a lambda of gates alone may run there.
+    let call = "void go(Q f, Qubit q) { f.on(q); } void main() { Q f = p -> BODY; Qubit q = qubit(); Qubit r = qubit(); Bit b = measure(q); if b { go(f, r); f.on(r); } discard(r); println(\"ok\"); }";
+    let bad = run(&format!(
+        "{head}{}",
+        call.replace("BODY", "{ println(\"{}\", 1); }")
+    ));
+    assert_eq!(bad.matches("Q0314").count(), 2, "{bad}");
+    let good = run(&format!("{head}{}", call.replace("BODY", "h(p)")));
+    assert!(good.contains("ok"), "{good}");
+}

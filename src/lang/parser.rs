@@ -467,6 +467,60 @@ impl Parser {
         })
     }
 
+    // `x ->`, `() ->` or `(x, y) ->` in the 2026 edition.
+    fn at_lambda(&self) -> bool {
+        if !features::modern() {
+            return false;
+        }
+        if matches!(self.peek(), Tok::Ident(_)) {
+            return self.peek_at(1) == &Tok::Arrow;
+        }
+        let mut i = 1;
+        while matches!(self.peek_at(i), Tok::Ident(_) | Tok::Comma) {
+            i += 1;
+        }
+        self.peek_at(i) == &Tok::RParen && self.peek_at(i + 1) == &Tok::Arrow
+    }
+
+    fn lambda(&mut self) -> PResult<Expr> {
+        let start = self.span();
+        let mut params = Vec::new();
+        if self.eat(&Tok::LParen) {
+            while self.peek() != &Tok::RParen {
+                params.push(self.name()?);
+                if self.peek() != &Tok::RParen {
+                    self.expect(Tok::Comma)?;
+                }
+            }
+            self.expect(Tok::RParen)?;
+        } else {
+            params.push(self.name()?);
+        }
+        self.expect(Tok::Arrow)?;
+        let value = self.peek() != &Tok::LBrace;
+        let body = if value {
+            let e = self.expr()?;
+            let span = e.span;
+            Block {
+                stmts: vec![Stmt::Return {
+                    value: Some(e),
+                    span,
+                }],
+                close: span,
+            }
+        } else {
+            self.block()?
+        };
+        Ok(Expr {
+            span: start.to(body.close),
+            kind: ExprKind::Lambda {
+                params,
+                body,
+                value,
+            },
+        })
+    }
+
     // `final` or `public final` between declarations of the 2026 edition.
     fn at_constant(&self) -> bool {
         features::modern()
@@ -1573,6 +1627,7 @@ impl Parser {
                         .ok_or_else(|| Diagnostic::new(Code::BadFormat, span, msg::bad_format()))?,
                 )
             }
+            Tok::LParen | Tok::Ident(_) if self.at_lambda() => return self.lambda(),
             Tok::LParen => {
                 self.bump();
                 let e = self.expr()?;

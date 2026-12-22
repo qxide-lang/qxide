@@ -9,7 +9,7 @@ use super::msg;
 use super::names;
 use super::native;
 use super::pure;
-use super::{constants, features, numbers, values};
+use super::{constants, features, lambdas, numbers, values};
 
 pub const BUILTINS: &[&str] = &[
     "qubit", "qreg", "h", "x", "z", "s", "sdg", "t", "tdg", "reset", "rx", "ry", "rz", "cx", "ccx",
@@ -115,6 +115,7 @@ pub struct Inferred {
     pub numbers: numbers::Types,
     /// Names that stand for a constant: the `Program::consts` no variable hides.
     pub consts: constants::Uses,
+    pub lambdas: lambdas::Lambdas,
 }
 
 fn key(s: Span) -> (usize, usize) {
@@ -214,6 +215,8 @@ const NOT_CONDITIONAL: &[&str] = &["qubit", "qreg", "measure", "discard", "print
 struct Scan {
     op: Option<(Span, String)>,
     calls: Vec<(String, Span)>,
+    // The bodies of the lambdas written here, which run only when called.
+    lambdas: Vec<Scan>,
 }
 
 fn scan_block(b: &Block, out: &mut Scan) {
@@ -338,6 +341,11 @@ fn scan_expr(e: &Expr, out: &mut Scan) {
         ExprKind::Field { recv, .. }
         | ExprKind::Try { expr: recv, .. }
         | ExprKind::Inout { expr: recv } => scan_expr(recv, out),
+        ExprKind::Lambda { body, .. } => {
+            let mut inner = Scan::default();
+            scan_block(body, &mut inner);
+            out.lambdas.push(inner);
+        }
         ExprKind::Int(_)
         | ExprKind::Double(_)
         | ExprKind::Bool(_)
@@ -403,6 +411,11 @@ struct Checker {
     errors: Vec<Diagnostic>,
     // The function being checked is written in the 2026 edition.
     modern: bool,
+    // The lambdas around the current expression: the first variable that is their own, their
+    // span. Variables captured (with a use) and assigned in the function, by index.
+    in_lambdas: Vec<(usize, (usize, usize))>,
+    captured: Vec<(usize, Span)>,
+    assigned: HashSet<usize>,
     // `Program::consts`, and the qualified names of the constants, which are no functions to call.
     consts: constants::Uses,
     constant_fns: HashSet<String>,
@@ -491,6 +504,9 @@ impl Checker {
             modern: false,
             consts: HashMap::new(),
             constant_fns: HashSet::new(),
+            in_lambdas: Vec::new(),
+            captured: Vec::new(),
+            assigned: HashSet::new(),
             ints: HashMap::new(),
         }
     }
@@ -944,6 +960,10 @@ impl Checker {
                     .chain(p.enums.iter().map(|e| &e.implements));
                 let mut out = Vec::new();
                 for (u, list) in owners.enumerate() {
+                    // A lambda holds only values made before it, so it never contains itself.
+                    if p.structs.get(u).is_some_and(lambdas::is_lambda) {
+                        continue;
+                    }
                     for &(i, at) in list {
                         if i.generic_args().map_or(i, |(b, _)| b) == iface {
                             out.push((u, at, false));
@@ -1135,6 +1155,8 @@ impl Checker {
     // reason or calls an unconditional function.
     fn conditional_safety(&mut self, p: &Program) {
         let mut edges = Vec::new();
+        // The lambdas of the program, as functions of made-up names.
+        let mut bodies: Vec<String> = Vec::new();
         for f in &p.fns {
             let mut scan = Scan::default();
             scan_block(&f.body, &mut scan);
@@ -1157,12 +1179,33 @@ impl Checker {
                 self.unconditional.entry(f.name.name.clone()).or_insert(d);
             }
             edges.push((f.name.name.clone(), scan.calls));
+            let mut found = scan.lambdas;
+            while let Some(mut l) = found.pop() {
+                let name = format!("lambda:{}", bodies.len());
+                if let Some((at, op)) = l.op {
+                    let d = (at, Unconditional::Op(op));
+                    self.unconditional.insert(name.clone(), d);
+                }
+                found.append(&mut l.lambdas);
+                edges.push((name.clone(), l.calls));
+                bodies.push(name);
+            }
         }
         // A method call `.m` stands for a call of every method named `m`.
         let mut by_method: HashMap<&str, Vec<&str>> = HashMap::new();
         for f in &p.fns {
             if let Some(m) = &f.method {
                 by_method.entry(m).or_default().push(&f.name.name);
+            }
+        }
+        // Which interface a lambda implements is not known yet: it may be any with one method.
+        for i in &p.ifaces {
+            if let [m] = i.methods.as_slice() {
+                let all = by_method.entry(&m.name.name).or_default();
+                all.extend(bodies.iter().map(String::as_str));
+                // A call written in a measured `if` looks here (`iface_method`).
+                let fns = self.method_fns.entry(m.name.name.clone()).or_default();
+                fns.extend(bodies.iter().cloned());
             }
         }
         for (_, calls) in &mut edges {
@@ -1293,6 +1336,13 @@ impl Checker {
                     .push(note(f.body.close, msg::note_scope_ends()));
             }
         }
+        for (id, at) in std::mem::take(&mut self.captured) {
+            if self.assigned.contains(&id) {
+                let text = msg::lambda_reassigned(&self.vars[id].name);
+                self.err(Code::BadLambda, at, text);
+            }
+        }
+        self.assigned.clear();
         if !diverges && !matches!(f.ret, Ty::Void | Ty::Error) {
             self.err(
                 Code::MissingReturn,
@@ -1344,6 +1394,111 @@ impl Checker {
         });
         let id = self.vars.len() - 1;
         self.scopes.last_mut().unwrap().push(id);
+    }
+
+    // Records a use of the variable `id` in every lambda it is outside of.
+    fn capture(&mut self, id: usize, name: &str, at: Span) {
+        let ty = self.vars[id].ty;
+        for (first, key) in &self.in_lambdas {
+            if id >= *first {
+                continue;
+            }
+            let l = self.inferred.lambdas.entry(*key).or_default();
+            if !l.captures.iter().any(|(n, ..)| n == name) {
+                l.captures.push((name.to_string(), ty, at));
+            }
+            l.uses.insert((at.start, at.end));
+            self.captured.push((id, at));
+        }
+    }
+
+    // A lambda where a value of type `hint` is expected.
+    fn lambda(
+        &mut self,
+        at: Span,
+        params: &[Ident],
+        body: &Block,
+        value: bool,
+        hint: Option<Ty>,
+    ) -> Ty {
+        let iface = hint.filter(|t| matches!(t, Ty::Iface(_)));
+        let methods = iface.and_then(|t| self.iface_methods(t));
+        let (Some(iface), Some([m])) = (iface, methods.as_deref()) else {
+            if hint != Some(Ty::Error) {
+                self.err(Code::BadLambda, at, msg::lambda_target(hint.map(Ty::name)));
+            }
+            return Ty::Error;
+        };
+        if m.params.len() != params.len() {
+            let text = msg::arity(&m.name, m.params.len(), params.len());
+            self.err(Code::BadLambda, at, text);
+            return Ty::Error;
+        }
+        // The body would have to consume it on every path, which is a function's rule.
+        if m.params.iter().any(|(_, consume)| *consume) {
+            self.err(Code::BadLambda, at, msg::lambda_consume(&m.name));
+            return Ty::Error;
+        }
+        let key = (at.start, at.end);
+        let l = self.inferred.lambdas.entry(key).or_default();
+        l.iface = Some(iface);
+        l.method = m.name.clone();
+        l.params = m.params.iter().map(|(t, _)| *t).collect();
+        l.ret = Some(m.ret);
+        // The body is another function: it sees the classical variables around it, and none of
+        // the qubits and measurement results, whose names are hidden meanwhile.
+        let quantum = |t: Ty| {
+            let e = t.elem().unwrap_or(t);
+            e.is_quantum() || matches!(e, Ty::Bit | Ty::BitReg)
+        };
+        let mut hidden = Vec::new();
+        for (id, v) in self.vars.iter_mut().enumerate() {
+            if quantum(v.ty) {
+                hidden.push((id, std::mem::replace(&mut v.name, "\0".to_string())));
+            }
+        }
+        let first = self.vars.len();
+        self.in_lambdas.push((first, key));
+        let ret = std::mem::replace(&mut self.ret, m.ret);
+        let loops = std::mem::take(&mut self.loops);
+        let bit_ifs = std::mem::take(&mut self.bit_ifs);
+        let held = std::mem::take(&mut self.held);
+        let errors = self.errors.len();
+        self.scopes.push(Vec::new());
+        for (p, (t, _)) in params.iter().zip(&m.params) {
+            self.declare(p, *t, true);
+            if t.is_quantum() {
+                self.vars.last_mut().unwrap().borrowed = Some(p.span);
+            }
+        }
+        let done = match body.stmts.as_slice() {
+            [Stmt::Return { value: Some(e), .. }] if value && m.ret == Ty::Void => {
+                self.expr(e);
+                true
+            }
+            _ => self.block(body),
+        };
+        self.scopes.pop();
+        self.held = held;
+        self.bit_ifs = bit_ifs;
+        self.loops = loops;
+        self.ret = ret;
+        self.in_lambdas.pop();
+        for (id, name) in hidden {
+            let unknown = msg::unknown_var(&name);
+            for d in &mut self.errors[errors..] {
+                if d.code == Code::UnknownVar && d.message == unknown {
+                    d.code = Code::BadLambda;
+                    d.message = msg::lambda_quantum(&name);
+                }
+            }
+            self.vars[id].name = name;
+        }
+        if !done && !matches!(m.ret, Ty::Void | Ty::Error) {
+            let text = msg::missing_return(&m.name, m.ret.name());
+            self.err(Code::MissingReturn, body.close, text);
+        }
+        iface
     }
 
     fn lookup(&self, name: &str) -> Option<usize> {
@@ -1477,6 +1632,7 @@ impl Checker {
                     }
                     return false;
                 };
+                self.assigned.insert(id);
                 let (ty, mutable, depth) = {
                     let v = &self.vars[id];
                     (v.ty, v.mutable, v.bit_if_depth)
@@ -2044,6 +2200,11 @@ impl Checker {
         let hint = self.hint.take();
         match &e.kind {
             // `f(inout x)` (`--experimental value-semantics`): `values::check` checks the place.
+            ExprKind::Lambda {
+                params,
+                body,
+                value,
+            } => self.lambda(e.span, params, body, *value, hint),
             ExprKind::Inout { expr } => {
                 self.hint = hint;
                 self.expr(expr)
@@ -2065,6 +2226,7 @@ impl Checker {
             }
             ExprKind::Var(name) => match self.lookup(name) {
                 Some(id) => {
+                    self.capture(id, name, e.span);
                     if self.vars[id].ty.is_quantum() {
                         self.use_var(id, e.span);
                     }

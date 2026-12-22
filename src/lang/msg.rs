@@ -34,6 +34,27 @@ pub fn constant_type(ty: &str) -> String {
     format!("a top-level constant is a number, `boolean` or `String`; found `{ty}`")
 }
 
+pub fn lambda_target(found: Option<&str>) -> String {
+    match found {
+        Some(t) => format!("a lambda needs an interface with exactly one method here, not `{t}`"),
+        None => "a lambda needs a declared type: an interface with exactly one method".into(),
+    }
+}
+
+pub fn lambda_reassigned(name: &str) -> String {
+    format!("a lambda cannot capture `{name}`, which is assigned again; copy it to another variable first")
+}
+
+pub fn lambda_consume(method: &str) -> String {
+    format!("a lambda cannot implement `{method}`, which consumes a qubit; write a struct that implements the interface")
+}
+
+pub fn lambda_quantum(name: &str) -> String {
+    format!(
+        "a lambda cannot capture `{name}`: qubits and measurement results stay in their function"
+    )
+}
+
 pub fn constant_main() -> String {
     "`main` is the program's entry function and cannot be a constant".into()
 }

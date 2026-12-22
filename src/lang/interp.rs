@@ -506,6 +506,7 @@ impl<'p> Interp<'p, '_> {
             ExprKind::Try { expr, .. } => self.try_expr(c, f, expr, e.span),
             // `values::lower` removes `inout` markers; an argument is its place.
             ExprKind::Inout { expr } => self.expr(c, f, expr),
+            ExprKind::Lambda { .. } => Err(machine::internal(e.span)),
         }
     }
 

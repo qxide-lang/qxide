@@ -1162,6 +1162,27 @@ final int SIDE = 16;
 final int SIZE = SIDE * SIDE;
 ```
 
+## Q0235: invalid lambda
+
+A lambda (`x -> x + 1`, edition 2026) stands where no interface with exactly one method is expected, takes another number of parameters than that method, or captures something it cannot keep. A lambda keeps the values its variables have when it is created, so a captured variable must not be assigned again. It cannot capture a `Qubit`, `QReg`, `Bit` or `BitReg`, because it could run later or more than once, when the qubit is already measured.
+
+Erroneous code example:
+
+```java
+var add = (a, b) -> a + b;  // error[Q0235]
+```
+
+To fix it, declare an interface with one method and use it as the type.
+
+```java
+interface IntOp { int apply(int a, int b); }
+
+void main() {
+    IntOp add = (a, b) -> a + b;
+    println("{}", add.apply(1, 2));
+}
+```
+
 ## Q0301: use of a consumed qubit
 
 A `Qubit` was used after it had already been consumed by being measured, discarded, or moved. In `.qx`, qubits have linear types checked at compile time, so once a qubit is consumed it is no longer available for further operations. This prevents a program from applying gates or other operations to a qubit whose quantum state has already been measured, discarded, or transferred.

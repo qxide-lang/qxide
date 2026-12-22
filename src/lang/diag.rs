@@ -87,6 +87,7 @@ codes! {
     Interface => "Q0232",
     BadExtern => "Q0233",
     BadConst => "Q0234",
+    BadLambda => "Q0235",
     UseAfterConsume => "Q0301",
     NeverConsumed => "Q0302",
     DuplicateQubit => "Q0303",
