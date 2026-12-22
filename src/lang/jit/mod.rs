@@ -1,7 +1,7 @@
 // Cranelift JIT for the build-time classical functions of a lowered module (docs/design/qx-jit.md).
 // A function is compiled when it only handles `int`, `double`, `boolean`, `String`, array, struct,
 // enum, interface and `List`/`Map`/`Random` values and only calls such functions (directly or
-// through an interface) or `std.math`; everything
+// through an interface), `println` or `std`; everything
 // else stays in the IR interpreter. Reference values are owned `Rc<Value>` pointers whose
 // operations run the IR interpreter's own code (`exec::heap_inst`) through `qx_heap`. Native code charges the same steps
 // at the same points as the interpreter (a fast inline check, else `Machine::charge_all` through
@@ -14,7 +14,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId as ClId, Linkage, Module as _};
 
-use super::ast::{Arith, BinOp, Num, Ty, UnOp};
+use super::ast::{Arith, BinOp, FmtPiece, Num, Ty, UnOp};
 use super::diag::{Code, Diagnostic, Span};
 use super::interp::Value;
 use std::rc::Rc;
@@ -76,6 +76,8 @@ struct HeapSite {
     moved: Vec<bool>,
     // The type of the field a `SetField` stores to, when it keeps fewer bits than a register.
     narrows: Option<Ty>,
+    // The format of a `println`.
+    format: Vec<FmtPiece>,
 }
 
 // One `std.math` call of native code: the function and the IR types of its arguments.
@@ -435,6 +437,32 @@ fn callees_of(m: &Module, inst: &Inst) -> Vec<FuncId> {
     }
 }
 
+// `println` and `std` calls, kept out of the path of the heap instructions.
+#[cold]
+#[inline(never)]
+fn host_inst(m: &mut Machine, s: &HeapSite, get: &dyn Fn(Reg) -> Value) -> R<Option<(Reg, Value)>> {
+    match &s.inst {
+        Inst::Print { args, .. } => {
+            let values = args.iter().map(|a| get(*a)).collect();
+            m.print(&s.format, values, s.span).map(|_| None)
+        }
+        Inst::HostText { src, span } => match get(*src) {
+            Value::Str(t) => m.charge_text(t.len(), *span).map(|()| None),
+            _ => Ok(None),
+        },
+        Inst::StdCall {
+            name,
+            dst,
+            args,
+            span,
+        } => {
+            let vals = args.iter().map(|(a, _)| get(*a)).collect();
+            m.std_call(name, vals, *span).map(|v| Some((*dst, v)))
+        }
+        _ => Err(internal(s.span)),
+    }
+}
+
 // An instruction on reference values: `exec::heap_inst` on the operand words at `ops`, the
 // defined register's word (an owned pointer for a reference) in `ctx.ret`.
 extern "C" fn qx_heap(ctx: *mut Ctx, site: u32, ops: *const u64) -> u8 {
@@ -485,7 +513,7 @@ extern "C" fn qx_heap(ctx: *mut Ctx, site: u32, ops: *const u64) -> u8 {
             .unwrap_or(Value::Unit)
     };
     m.set_budget(ctx.steps, ctx.next_poll);
-    let r = heap_inst(m, &s.inst, &get).unwrap_or_else(|| Err(internal(s.span)));
+    let r = heap_inst(m, &s.inst, &get).unwrap_or_else(|| host_inst(m, s, &get));
     let (steps, next_poll, _) = m.budget();
     ctx.steps = steps;
     ctx.next_poll = next_poll;
@@ -1333,6 +1361,13 @@ fn heap_operands(i: &Inst) -> Option<(Vec<Reg>, Option<Reg>, Span)> {
         Inst::EnumTag { dst, src, span }
         | Inst::EnumField { dst, src, span, .. }
         | Inst::Len { dst, src, span } => (vec![*src], Some(*dst), *span),
+        // Rarely where the time goes, and often in a branch that never runs: the interpreter's code
+        // runs them, so the function around them can still be native.
+        Inst::Print { args, span, .. } => (list(args), None, *span),
+        Inst::HostText { src, span } => (vec![*src], None, *span),
+        Inst::StdCall {
+            dst, args, span, ..
+        } => (args.iter().map(|(r, _)| *r).collect(), Some(*dst), *span),
         Inst::GetField {
             dst, recv, span, ..
         } => (vec![*recv], Some(*dst), *span),
@@ -1424,9 +1459,6 @@ fn supported(m: &Module, f: &Func) -> bool {
                         method, args, dst, ..
                     } => dyn_call_supported(m, f, method, args, *dst),
                     i if heap_operands(i).is_some() => true,
-                    Inst::StdCall {
-                        name, args, dst, ..
-                    } => math_call(f, name, args, *dst),
                     Inst::Unary { op, src, .. } => matches!(
                         (op, reg(*src)),
                         (UnOp::Neg | UnOp::BitNot, IrTy::I64)
@@ -2546,7 +2578,7 @@ impl Gen<'_, '_> {
                 dst,
                 args,
                 span,
-            } => self.math(name, *dst, args, *span)?,
+            } if math_call(src, name, args, *dst) => self.math(name, *dst, args, *span)?,
             i if self.field_ref(i)? || self.part_len(i)? => {}
             i if self.elem(i)? || self.enum_read(i)? => {}
             i if builds_directly(self.ir, src, i) => self.new_value(i)?,
@@ -3972,6 +4004,7 @@ impl Gen<'_, '_> {
             span,
             moved: regs.iter().map(|r| self.moved[*r as usize]).collect(),
             narrows: None,
+            format: Vec::new(),
         });
         let site = self.heaps.len() - 1;
         let site = self.b.ins().iconst(types::I32, site as i64);
@@ -4036,6 +4069,10 @@ impl Gen<'_, '_> {
             span,
             moved: Vec::new(),
             narrows,
+            format: match i {
+                Inst::Print { fmt, .. } => self.src.formats[*fmt as usize].clone(),
+                _ => Vec::new(),
+            },
         });
         let site = self
             .b

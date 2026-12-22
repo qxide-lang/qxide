@@ -329,7 +329,7 @@ void main() {
 
 // Stage 3c: `std.math` calls run in native code through `qx_math`, with the interpreters'
 // results (NaN, infinities, `-0.0`), errors (`powInt` overflow) and step positions; functions
-// that call other std modules stay interpreted.
+// that call other std modules compile too (`functions_that_print_or_call_std_compile`).
 #[test]
 fn std_math_calls_compile() {
     let src = "import std.math;
@@ -352,10 +352,9 @@ void main() {
     let m = module(src);
     let jit = Jit::new(&m).expect("Cranelift supports this machine");
     let id = |n: &str| m.index[n];
-    for f in ["wave", "ipow", "odd", "edges"] {
+    for f in ["wave", "ipow", "odd", "edges", "note"] {
         assert!(jit.compiles(id(f)), "{f}");
     }
-    assert!(!jit.compiles(id("note")));
     let out = same(src, Limits::CLI);
     assert!(out.starts_with("error\n"), "{out}");
     assert!(out.contains("Q0401"), "{out}");
@@ -623,7 +622,7 @@ void main() {
     for f in ["sieve", "area", "step", "label", "grid", "listed"] {
         assert!(jit.compiles(m.index[f]), "{f}");
     }
-    assert!(!jit.compiles(m.index["main"]));
+    assert!(jit.compiles(m.index["main"]));
     let out = same(src, Limits::CLI);
     assert_eq!(out, "ok\n95 10.5 223 10.75\nn012345678901/13 73 381\n");
     let total = engine::with(Engine::Ast, || {
@@ -1654,4 +1653,45 @@ void main() { H h = new H(new byte[3], new short[2], new int[1], new float[2], n
         out.contains("-56 18928 1410065408 0.5 25000000000 -31071 true"),
         "{out}"
     );
+}
+
+// `println` and `std` calls run the interpreter's code, and the function around them is native.
+#[test]
+fn functions_that_print_or_call_std_compile() {
+    let src = "import std.log;
+import std.json;
+import std.math;
+struct P { int n; }
+int leaf(int x) { if x < 0 { println(\"bad {}\", x); } return (x * 3 + 1) % 1000; }
+int hot(int n, boolean show) {
+    int s = 0;
+    for i in 0..n { s = leaf(s + i); if show && i % 4 == 0 { println(\"{{{}}} {} {} {}\", s, 0.5 * i, \"t\" + i, s > 3); } }
+    log.info(\"sum \" + s);
+    return s;
+}
+String text(P p) { Json j = json.ofInt(p.n); p.n += 1; return json.stringify(j) + math.floor(2.5); }
+void main() {
+    P p = new P(4);
+    for k in 0..2 { println(\"{} {}\", hot(9, k == 1), text(p)); }
+    println(\"{}\", leaf(-5));
+    println(\"{}\", 1 / (p.n - 6));
+}
+";
+    let whole = src.replace("println(\"{}\", 1 / (p.n - 6));", "");
+    let out = same(src, Limits::CLI);
+    assert!(out.starts_with("error"), "{out}");
+    let out = same(&whole, Limits::CLI);
+    assert!(out.starts_with("ok\n") && out.contains("bad -5\n"), "{out}");
+    let m = module(&whole);
+    let jit = Jit::new(&m).expect("Cranelift supports this machine");
+    for f in ["leaf", "hot", "text", "main"] {
+        assert!(jit.compiles(m.index[f]), "{f}");
+    }
+    for max in (0..3000).step_by(11) {
+        let limits = Limits {
+            max_steps: max,
+            ..Limits::CLI
+        };
+        same(&whole, limits);
+    }
 }

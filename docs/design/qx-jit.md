@@ -118,7 +118,7 @@ Cranelift가 지원하지 않는 머신에서는 `Jit::new`가 JIT 인스턴스�
 
 ## `std.math` 네이티브 호출 (로드맵 3c 1부, 2026-11-23)
 
-- 다른 조건을 모두 만족하면 `std.math`(예: `math.sqrt`, `math.sin`, `math.powInt`)를 호출하는 함수도 이제 컴파일된다. 이전에는 어떤 `std` 호출이든 포함되면 함수가 IR 인터프리터에 남았다. 다른 `std` 모듈(`std.log`, `std.fs`, `std.json` 등) 호출은 여전히 함수를 인터프리터에 남긴다.
+- 다른 조건을 모두 만족하면 `std.math`(예: `math.sqrt`, `math.sin`, `math.powInt`)를 호출하는 함수도 이제 컴파일된다. 이전에는 어떤 `std` 호출이든 포함되면 함수가 IR 인터프리터에 남았다. 다른 `std` 모듈(`std.log`, `std.fs`, `std.json` 등) 호출과 `println`은 `qx_heap`을 통해 인터프리터의 코드로 실행하며, 그 문장이 든 함수는 컴파일된다(2026-12-23).
 - 네이티브 코드는 단일 헬퍼 `qx_math(ctx, site, a, b)`를 호출한다. 최대 두 개의 인자를 64비트 워드(`int`, `double` 비트, 하위 바이트의 `boolean`)로 전달하며, 헬퍼는 인터프리터가 사용하는 것과 동일한 `pure::math` 함수를 실행하고 결과를 `ctx.ret`에 기록한다. 따라서 결과(`NaN`, 무한대, `-0.0`, 플랫폼 수학 라이브러리)와 오류(`powInt`, `absInt`의 `Q0401` 오버플로)가 동일하다. `Machine::std_call`과 마찬가지로 `std.math` 호출은 자체적으로 스텝을 과금하지 않으므로 스텝 위치도 일치한다.
 - 테스트는 `src/lang/jit/tests.rs`의 `std_math_calls_compile`(컴파일 대상 함수 판별, 오버플로 오류, `ast`·`ir`과의 결과 비교, 5스텝 간격의 스텝 한도)과 `benchmark_programs_agree`가 검증하는 새 벤치마크 `bench/qx/math.qx`로 이루어진다.
 - 측정 결과(Windows x86-64, 릴리스 빌드, `bench_suite`, 5회 실행 최솟값, 정교화(elaboration) 시간)는 `bench/qx/math.qx` 기준 `ast` 355.2 ms, `ir` 307.0 ms, `jit` 116.9 ms다. 이 변경 전에는 해당 벤치마크의 함수들이 `--engine jit`에서도 IR 인터프리터로 실행되었으므로 `ir` 수치가 이전 JIT 수치에 해당한다.
