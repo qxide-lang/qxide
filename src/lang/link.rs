@@ -55,6 +55,8 @@ struct Module {
     targets: Vec<Option<usize>>,
     // For each import, the alias of a module import (`import std.fs;` -> `fs`).
     aliases: Vec<Option<String>>,
+    // The text, where it starts in the source map and whether it is of the 2026 edition.
+    source: (String, usize, bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,7 +122,13 @@ pub fn link(
         return (l.map, Ok(program));
     }
     let pkg = project.map(|p| p.entry_package);
-    l.push_module(pkg, String::new(), String::new(), program);
+    l.push_module(
+        pkg,
+        String::new(),
+        String::new(),
+        program,
+        (src.to_string(), 0, modern),
+    );
     if let (Some(p), Some(path)) = (project, project.and_then(|p| p.entry_module.clone())) {
         l.by_key.insert((p.entry_package, path), 0);
     }
@@ -132,6 +140,7 @@ pub fn link(
         }
     }
     if l.errors.is_empty() {
+        l.free_parameters();
         l.resolve_names();
     }
     if !l.errors.is_empty() {
@@ -321,21 +330,83 @@ fn prelude(src: &str, base: usize, modern: bool, p: &Program) -> Result<Program,
     let enums = p.enums.iter().map(|e| &e.name.name);
     let ifaces = p.ifaces.iter().map(|i| &i.name.name);
     let types: HashSet<&str> = structs.chain(enums).chain(ifaces).map(|n| &**n).collect();
+    let clash: Vec<&str> = PRELUDE_PARAMS
+        .iter()
+        .copied()
+        .filter(|n| types.contains(n))
+        .collect();
+    parse_renamed(src, base, modern, &clash, &types)
+}
+
+// `src` with each name of `clash` replaced by a new one, which is not in `types` or `src` either.
+fn parse_renamed(
+    src: &str,
+    base: usize,
+    modern: bool,
+    clash: &[&str],
+    types: &HashSet<&str>,
+) -> Result<Program, Diagnostic> {
     features::with_edition(modern, || {
         let mut toks = lex_at(src, base)?;
+        let word = |t: &lexer::Token| match &t.tok {
+            lexer::Tok::Ident(n) => Some(n.clone()),
+            _ => None,
+        };
+        let used: HashSet<String> = toks.iter().filter_map(word).collect();
+        let free = |name: &str| {
+            let mut all = (1..).map(|i| format!("{name}{i}"));
+            all.find(|n| !types.contains(n.as_str()) && !used.contains(n))
+        };
+        let new: HashMap<&str, String> =
+            clash.iter().filter_map(|n| Some((*n, free(n)?))).collect();
         for t in &mut toks {
-            let lexer::Tok::Ident(name) = &mut t.tok else {
-                continue;
-            };
-            if PRELUDE_PARAMS.contains(&name.as_str()) && types.contains(name.as_str()) {
-                let mut free = (1..).map(|i| format!("{name}{i}"));
-                *name = free
-                    .find(|n| !types.contains(n.as_str()))
-                    .unwrap_or_default();
+            if let lexer::Tok::Ident(name) = &mut t.tok {
+                if let Some(n) = new.get(name.as_str()) {
+                    *name = n.clone();
+                }
             }
         }
         parser::parse(toks)
     })
+}
+
+fn types_of(p: &Program) -> HashSet<String> {
+    let structs = p.structs.iter().map(|s| &s.name.name);
+    let enums = p.enums.iter().map(|e| &e.name.name);
+    let ifaces = p.ifaces.iter().map(|i| &i.name.name);
+    structs.chain(enums).chain(ifaces).cloned().collect()
+}
+
+// The type parameters of the module, and the names of its functions, fields, methods, variants and
+// imports.
+fn names_of(p: &Program) -> (HashSet<String>, HashSet<String>) {
+    let methods = p.structs.iter().flat_map(|s| &s.methods);
+    let methods = methods.chain(p.enums.iter().flat_map(|e| &e.methods));
+    let fns: Vec<&FnDecl> = methods.chain(&p.fns).collect();
+    let params = p.structs.iter().flat_map(|s| &s.params);
+    let params = params
+        .chain(p.enums.iter().flat_map(|e| &e.params))
+        .chain(p.ifaces.iter().flat_map(|i| &i.params))
+        .chain(fns.iter().flat_map(|f| &f.tparams));
+    let visible = p
+        .structs
+        .iter()
+        .flat_map(|s| s.fields.iter().map(|f| &f.name));
+    let visible = visible
+        .chain(
+            p.enums
+                .iter()
+                .flat_map(|e| e.variants.iter().map(|v| &v.name)),
+        )
+        .chain(
+            p.ifaces
+                .iter()
+                .flat_map(|i| i.methods.iter().map(|m| &m.name)),
+        )
+        .chain(p.imports.iter().flat_map(|i| &i.module))
+        .chain(fns.iter().map(|f| &f.name));
+    let text = |i: &Ident| i.name.clone();
+    (params.map(text).collect(), visible.map(text).collect())
 }
 
 // The type parameters of the prelude sources (`stdlib::PRELUDE` and its companions).
@@ -378,7 +449,14 @@ pub fn module_file(src_dir: &Path, path: &[String]) -> PathBuf {
 }
 
 impl Linker<'_> {
-    fn push_module(&mut self, pkg: Option<usize>, display: String, prefix: String, p: Program) {
+    fn push_module(
+        &mut self,
+        pkg: Option<usize>,
+        display: String,
+        prefix: String,
+        p: Program,
+        source: (String, usize, bool),
+    ) {
         let n = p.imports.len();
         self.modules.push(Module {
             pkg,
@@ -387,8 +465,34 @@ impl Linker<'_> {
             program: p,
             targets: vec![None; n],
             aliases: vec![None; n],
+            source,
         });
         self.visit.push(None);
+    }
+
+    // A type parameter of one module may have the name of a type of another (`<T>` and `struct T`),
+    // which neither can see: the parameter gets a new name. In one module it is an error (`Q0205`).
+    fn free_parameters(&mut self) {
+        let types: Vec<HashSet<String>> =
+            self.modules.iter().map(|m| types_of(&m.program)).collect();
+        for (k, m) in self.modules.iter_mut().enumerate() {
+            let others = types.iter().enumerate().filter(|(o, _)| *o != k);
+            let others: HashSet<&str> = others.flat_map(|(_, t)| t).map(String::as_str).collect();
+            let (params, visible) = names_of(&m.program);
+            let clash: Vec<&str> = params
+                .iter()
+                .map(String::as_str)
+                // A name that other modules can use has to stay.
+                .filter(|n| others.contains(n) && !types[k].contains(*n) && !visible.contains(*n))
+                .collect();
+            if clash.is_empty() {
+                continue;
+            }
+            let (src, base, modern) = &m.source;
+            if let Ok(p) = parse_renamed(src, *base, *modern, &clash, &others) {
+                m.program = p;
+            }
+        }
     }
 
     fn err(&mut self, code: Code, span: Span, message: String) -> &mut Diagnostic {
@@ -642,7 +746,7 @@ impl Linker<'_> {
         };
         let prefix = format!("{display}.");
         let id = self.modules.len();
-        self.push_module(Some(key.0), display, prefix, program);
+        self.push_module(Some(key.0), display, prefix, program, (src, base, modern));
         self.by_key.insert(key, id);
         Some(id)
     }
@@ -662,7 +766,13 @@ impl Linker<'_> {
         let display = format!("std.{name}");
         let prefix = format!("{display}.");
         let id = self.modules.len();
-        self.push_module(Some(STD_PKG), display, prefix, program);
+        self.push_module(
+            Some(STD_PKG),
+            display,
+            prefix,
+            program,
+            (src.to_string(), base, false),
+        );
         self.by_key.insert(key, id);
         Some(id)
     }

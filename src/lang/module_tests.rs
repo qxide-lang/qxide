@@ -688,3 +688,15 @@ fn own_types_may_be_named_like_prelude_parameters() {
         assert_eq!(out, Ok("3 8 1\n12 2\nB5\n".to_string()));
     }
 }
+
+// `<T>` of a dependency and the program's `struct T` do not see each other, nor the other way
+// round; in one file they still clash.
+#[test]
+fn parameters_and_types_of_other_modules_do_not_clash() {
+    let lib = "struct Q {\n    int n;\n}\n\npublic <T> T same(T x) {\n    T T1 = x;\n    return T1;\n}\n\npublic <T> int count(List<T> l) {\n    return l.size();\n}\n";
+    let files = [("bell_utils/src/lib.qx", lib)];
+    let entry = "import bell_utils.same;\nimport bell_utils.count;\n\nstruct T {\n    int n;\n}\n\n<Q> Q mine(Q q) {\n    return same(q);\n}\n\nvoid main() {\n    List<T> l = new List();\n    l.add(mine(new T(4)));\n    println(\"{} {} {}\", same(5), same(l.get(0)).n, count(l));\n}\n";
+    assert_eq!(run_files(entry, &files, 1), Ok("5 4 1\n".to_string()));
+    let own = "struct T {\n    int n;\n}\n\n<T> T same(T x) {\n    return x;\n}\n\nvoid main() {\n    println(\"{}\", same(5));\n}\n";
+    assert_eq!(errs(own, &files)[0].0, "Q0205");
+}
