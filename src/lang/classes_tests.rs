@@ -410,3 +410,59 @@ void main() { println(\"{}\", go()); }",
         ],
     );
 }
+
+// `null`, `x!`, `==`, `instanceof` and casts in native code: every place a `T?` can be kept, each
+// with and without a value, and what each reports when it is `null`.
+#[test]
+fn nullable_values_run_in_native_code() {
+    let decls = "interface I { int id(); }
+class A implements I { int v; A? next; String? name; int[]? xs; I? any; int id() { return this.v; } }
+class B extends A { int w; int id() { return this.w; } }
+class C extends B { }
+struct S { A? a; int k; }
+enum E { None, Some(A? a) }
+A mk(int v, A? n) { return new A(v, n, null, null, null); }
+A? pick(A a, int k) { if k % 2 == 0 { return a; } return null; }
+int walk(A? h) { int s = 0; A? n = h; while n != null { s += n!.v; n = n!.next; } return s; }
+int deep(A a) { return a.next!.next!.v + len(a.next!.xs!) + a.next!.xs![1]; }
+int kinds(A a) { int s = 0; if a instanceof B { s += 1; } if a instanceof C { s += 10; } if a instanceof A { s += 100; } I i = a; if i instanceof B b { s += b.w * 1000; } if a instanceof B b { b.w += 1; } return s; }
+int arrays(A?[] all) { int s = 0; for i in 0..len(all) { if all[i] == null { s += 1; all[i] = mk(i, null); } else { s += all[i]!.v * 10; all[i] = null; } } return s; }
+int same(A a, A b, A? c) { int s = 0; if a == b { s += 1; } if a != b { s += 2; } if c == a { s += 4; } if c == null { s += 8; } if a.any == null { s += 16; } if a.name == null { s += 32; } if a.xs == a.xs { s += 64; } return s; }
+int held(A a, int k) { S s = new S(pick(a, k), k); E e = E.Some(s.a); int r = 0; match e { Some(x) => { if x != null { r += x!.v; } } None => { } } a.any = s.a; a.name = \"n\" + k; if a.any != null { r += a.any!.id(); } A? t = s.a; s.a = null; if t != null && s.a == null { r += 100; } a.any = null; return r + len(a.name!); }
+int cast(A a) { return ((B) a).w; }
+int unwrap(A? a) { return a!.v; }
+int inner(A a) { return a.next!.v; }
+int name(A a) { return len(a.name!); }
+int swap(A a) { int s = 0; for i in 0..3 { A n = a.next!; a.next = mk(n.v + 1, null); s += n.v; } return s; }
+";
+    let main = |body: &str| {
+        format!("{decls}void main() {{ A z = mk(3, null); A y = new A(2, z, \"y\", new int[]{{7, 8}}, null); A x = mk(1, y); B b = new B(5, x, null, null, null, 6); C c = new C(4, null, null, null, null, 9); {body} }}")
+    };
+    let good = main(
+        "println(\"a{} {} {}\", walk(x), walk(null), deep(x)); println(\"b{} {} {} {}\", kinds(x), kinds(b), kinds(c), b.w);
+ A?[] all = {null, x, null}; println(\"c{} {}\", arrays(all), arrays(all)); println(\"d{} {} {}\", same(x, x, x), same(x, y, null), same(y, x, y));
+ println(\"e{} {} {}\", held(x, 2), held(x, 3), x.any == null); println(\"f{} {} {}\", cast(b), unwrap(x), swap(x));",
+    );
+    let out = run(&good);
+    // `all[2]` is made with v = 2, `all[0]` with v = 0.
+    for line in [
+        "a6 0 13",
+        "b100 6101 9111 7",
+        "c12 21",
+        "d117 122 86",
+        "e104 2 true",
+        "f7 1 9",
+    ] {
+        assert!(out.contains(line), "want {line}\n{out}");
+    }
+    for (bad, code) in [
+        ("cast(x)", "Q0424"),
+        ("unwrap(null)", "Q0423"),
+        ("inner(z)", "Q0423"),
+        ("name(x)", "Q0423"),
+        ("deep(y)", "Q0423"),
+    ] {
+        let out = run(&main(&format!("println(\"{{}}\", {bad});")));
+        assert!(out.contains(code), "{bad}: want {code}\n{out}");
+    }
+}

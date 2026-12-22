@@ -20,7 +20,8 @@ pub const BOOL: i32 = 1;
 
 #[derive(Clone, Copy)]
 pub struct Layout {
-    /// The fields buffer pointer in a `StructVal`.
+    /// The type (`TyId`) and the fields buffer pointer in a `StructVal`.
+    pub struct_ty: i32,
     pub struct_fields: i32,
     /// The payload buffer pointer in an `EnumVal`.
     pub enum_fields: i32,
@@ -83,6 +84,7 @@ impl Layout {
             array_tag: tag as i32,
             array_ptr: (vec + ptr) as i32,
             array_len: (vec + len) as i32,
+            struct_ty: offset_of!(StructVal, ty) as i32,
             struct_fields: (offset_of!(StructVal, fields) + inner + ptr) as i32,
             enum_fields: (offset_of!(EnumVal, fields) + ptr) as i32,
             enum_tag: offset_of!(EnumVal, tag) as i32,

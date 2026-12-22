@@ -183,8 +183,22 @@ fn ref_kind(t: IrTy) -> Option<u8> {
         IrTy::Struct(_) => Some(STRUCT),
         IrTy::Enum(_) => Some(ENUM),
         IrTy::Native(_) => Some(NATIVE),
+        // `Body?` is the word of a `Body`, or 0 for `null`; the type of `null` itself is always 0.
+        IrTy::Opt(id) => match Ty::Opt(id).opt() {
+            Some(Ty::Error) | None => Some(STRUCT),
+            Some(t) => ref_kind(IrTy::of(t)),
+        },
         _ => None,
     }
+}
+
+fn nullable(t: IrTy) -> bool {
+    matches!(t, IrTy::Opt(_))
+}
+
+// The type of `null` where nothing else is known.
+fn only_null(t: IrTy) -> bool {
+    matches!(t, IrTy::Opt(id) if Ty::Opt(id).opt() == Some(Ty::Error))
 }
 
 fn is_ref(t: IrTy) -> bool {
@@ -194,12 +208,13 @@ fn is_ref(t: IrTy) -> bool {
 // `v` as a word of type `t`, a new owned pointer for a reference.
 fn to_word(v: Value, t: IrTy) -> Option<u64> {
     Some(match (v, ref_kind(t)) {
+        (Value::Unit, Some(_)) if nullable(t) => 0,
         (Value::Array(a), Some(ARRAY)) => Rc::into_raw(a) as u64,
         (Value::Struct(x), Some(STRUCT)) => Rc::into_raw(x) as u64,
         (Value::Enum(x), Some(ENUM)) => Rc::into_raw(x) as u64,
         (Value::Native(x), Some(NATIVE)) => Rc::into_raw(x) as u64,
         (v @ Value::Str(_), Some(BOXED)) => Rc::into_raw(Rc::new(v)) as u64,
-        (v @ (Value::Struct(_) | Value::Enum(_)), Some(BOXED)) if matches!(t, IrTy::Iface(_)) => {
+        (v @ (Value::Struct(_) | Value::Enum(_)), Some(BOXED)) if t != IrTy::Str => {
             Rc::into_raw(Rc::new(v)) as u64
         }
         (v, None) => match (
@@ -231,7 +246,7 @@ unsafe fn cloned<T>(w: u64) -> Rc<T> {
 unsafe fn from_word(w: u64, t: IrTy) -> Option<Value> {
     let kind = ref_kind(t);
     if kind.is_some() && w == 0 {
-        return None;
+        return nullable(t).then_some(Value::Unit);
     }
     Some(unsafe {
         match (kind, t) {
@@ -437,7 +452,8 @@ fn callees_of(m: &Module, inst: &Inst) -> Vec<FuncId> {
     }
 }
 
-// `println` and `std` calls, kept out of the path of the heap instructions.
+// `println`, `std` calls and tests of values that have no word of their own, kept out of the path
+// of the heap instructions.
 #[cold]
 #[inline(never)]
 fn host_inst(m: &mut Machine, s: &HeapSite, get: &dyn Fn(Reg) -> Value) -> R<Option<(Reg, Value)>> {
@@ -459,6 +475,14 @@ fn host_inst(m: &mut Machine, s: &HeapSite, get: &dyn Fn(Reg) -> Value) -> R<Opt
             let vals = args.iter().map(|(a, _)| get(*a)).collect();
             m.std_call(name, vals, *span).map(|v| Some((*dst, v)))
         }
+        Inst::Same { op, dst, a, b } => {
+            Ok(Some((*dst, super::machine::same(*op, &get(*a), &get(*b)))))
+        }
+        Inst::As { dst, src, ty } => {
+            let v = get(*src);
+            let yes = m.layouts().is(&v, *ty);
+            Ok(Some((*dst, if yes { v } else { Value::Unit })))
+        }
         _ => Err(internal(s.span)),
     }
 }
@@ -475,7 +499,7 @@ extern "C" fn qx_heap(ctx: *mut Ctx, site: u32, ops: *const u64) -> u8 {
     if words
         .iter()
         .zip(&s.regs)
-        .any(|(w, (_, t))| is_ref(*t) && *w == 0)
+        .any(|(w, (_, t))| is_ref(*t) && *w == 0 && !nullable(*t))
     {
         rt.err = Some(internal(s.span));
         return 1;
@@ -543,7 +567,7 @@ extern "C" fn qx_new(ctx: *mut Ctx, site: u32, ops: *const u64) -> u64 {
     let rt = unsafe { &mut *(*ctx).rt };
     let s = unsafe { &(&*rt.heaps)[site as usize] };
     let words = unsafe { std::slice::from_raw_parts(ops, s.regs.len()) };
-    let null = |(w, (_, t)): (&u64, &(Reg, IrTy))| is_ref(*t) && *w == 0;
+    let null = |(w, (_, t)): (&u64, &(Reg, IrTy))| is_ref(*t) && *w == 0 && !nullable(*t);
     if words.iter().zip(&s.regs).any(null) {
         rt.err = Some(internal(s.span));
         return 0;
@@ -552,7 +576,7 @@ extern "C" fn qx_new(ctx: *mut Ctx, site: u32, ops: *const u64) -> u64 {
     for ((w, (_, t)), moved) in words.iter().zip(&s.regs).zip(&s.moved) {
         // SAFETY: nonzero words of the listed types; native code forgets the moved ones.
         let v = unsafe {
-            if *moved {
+            if *moved && *w != 0 {
                 take_word(*w, *t)
             } else {
                 from_word(*w, *t)
@@ -1114,22 +1138,24 @@ fn inert(f: &Func, i: &Inst) -> bool {
         | Inst::StdCall { .. }
         | Inst::Index { .. }
         | Inst::GetField { .. }
+        | Inst::NonNull { .. }
         | Inst::Len { .. } => true,
         _ => false,
     }
 }
 
-// The register that `i` reads or writes a part of.
-fn accessed(i: &Inst) -> Option<Reg> {
-    match i {
-        Inst::Index { base, .. } | Inst::SetIndex { base, .. } => Some(*base),
-        Inst::SetField { base, .. } => Some(*base),
-        Inst::GetField { recv, .. } => Some(*recv),
-        Inst::Len { src, .. } | Inst::EnumTag { src, .. } | Inst::EnumField { src, .. } => {
-            Some(*src)
-        }
-        _ => None,
-    }
+// Whether `i` only looks at the reference in `r`, or reads or writes a part of what it refers to.
+fn looks_at(i: &Inst, r: Reg) -> bool {
+    let at = match i {
+        Inst::Index { base, .. } | Inst::SetIndex { base, .. } => *base,
+        Inst::SetField { base, .. } => *base,
+        Inst::GetField { recv, .. } => *recv,
+        Inst::Len { src, .. } | Inst::EnumTag { src, .. } | Inst::EnumField { src, .. } => *src,
+        Inst::NonNull { src, .. } | Inst::As { src, .. } => *src,
+        Inst::Same { a, b, .. } => return *a == r || *b == r,
+        _ => return false,
+    };
+    at == r
 }
 
 // Adds to `borrowed` the parts on the way to another one, as in `h.data[i]` or `w.rows[y].cells[x]`:
@@ -1148,6 +1174,8 @@ fn borrowed_parts(f: &Func, borrowed: &mut [bool]) -> Vec<bool> {
             let (dst, from) = match i {
                 Inst::GetField { dst, recv, .. } => (*dst, *recv),
                 Inst::Index { dst, base, .. } => (*dst, *base),
+                // `n.next!.v`: the same object.
+                Inst::NonNull { dst, src, .. } => (*dst, *src),
                 _ => continue,
             };
             let r = dst as usize;
@@ -1162,7 +1190,7 @@ fn borrowed_parts(f: &Func, borrowed: &mut [bool]) -> Vec<bool> {
             }
             for later in &b.insts[k + 1..] {
                 if read_regs(later).contains(&dst) {
-                    out[r] = accessed(later) == Some(dst);
+                    out[r] = looks_at(later, dst);
                     break;
                 }
                 if !inert(f, later) {
@@ -1209,7 +1237,7 @@ fn borrowed_loads(f: &Func) -> Vec<bool> {
                     break;
                 }
                 if read_regs(later).contains(dst) {
-                    out[r] = accessed(later) == Some(*dst)
+                    out[r] = looks_at(later, *dst)
                         && read_regs(later).iter().filter(|x| *x == dst).count() == 1;
                     break;
                 }
@@ -1365,6 +1393,8 @@ fn heap_operands(i: &Inst) -> Option<(Vec<Reg>, Option<Reg>, Span)> {
         // runs them, so the function around them can still be native.
         Inst::Print { args, span, .. } => (list(args), None, *span),
         Inst::HostText { src, span } => (vec![*src], None, *span),
+        Inst::Same { dst, a, b, .. } => (vec![*a, *b], Some(*dst), Span::default()),
+        Inst::As { dst, src, .. } => (vec![*src], Some(*dst), Span::default()),
         Inst::StdCall {
             dst, args, span, ..
         } => (args.iter().map(|(r, _)| *r).collect(), Some(*dst), *span),
@@ -1454,7 +1484,11 @@ fn supported(m: &Module, f: &Func) -> bool {
                     | Inst::FloatOp { .. }
                     | Inst::BoolOp { .. }
                     | Inst::Call { .. } => true,
-                    Inst::Upcast { src, .. } => matches!(ref_kind(reg(*src)), Some(STRUCT | ENUM)),
+                    Inst::Null { .. } | Inst::NonNull { .. } => true,
+                    Inst::Upcast { dst, src } => {
+                        let from = ref_kind(reg(*src));
+                        matches!(from, Some(STRUCT | ENUM)) || from == ref_kind(reg(*dst))
+                    }
                     Inst::CallDyn {
                         method, args, dst, ..
                     } => dyn_call_supported(m, f, method, args, *dst),
@@ -2027,7 +2061,7 @@ impl Native for Jit<'_> {
             t if is_ref(t) && ctx.ret != 0 => {
                 unsafe { take_word(ctx.ret, t) }.ok_or_else(|| internal(f.span))?
             }
-            t if is_ref(t) => return Err(internal(f.span)),
+            t if is_ref(t) && !nullable(t) => return Err(internal(f.span)),
             _ => Value::Unit,
         })
     }
@@ -2557,15 +2591,33 @@ impl Gen<'_, '_> {
             Inst::Upcast { dst, src: r } => {
                 let x = self.get(*r)?;
                 // An object as one of a class above it is the same word.
-                if ref_kind(src.regs[*dst as usize]) == Some(STRUCT) {
-                    self.count(x, STRUCT, true);
+                let kind = ref_kind(src.regs[*r as usize]).ok_or("upcast operand")?;
+                if only_null(src.regs[*r as usize]) {
                     return self.set(*dst, x);
                 }
-                let kind = ref_kind(src.regs[*r as usize]).ok_or("upcast operand")?;
+                if ref_kind(src.regs[*dst as usize]) == Some(kind) {
+                    self.count(x, kind, true);
+                    return self.set(*dst, x);
+                }
                 let k = self.b.ins().iconst(types::I32, i64::from(kind));
                 let call = self.b.ins().call(self.upcast, &[x, k]);
                 let v = self.b.inst_results(call)[0];
                 self.set(*dst, v)?;
+            }
+            Inst::Null { dst } => {
+                let v = self.b.ins().iconst(types::I64, 0);
+                self.set(*dst, v)?;
+            }
+            Inst::NonNull { dst, src: r, span } => {
+                let x = self.get(*r)?;
+                let null = self.b.ins().icmp_imm_s(IntCC::Equal, x, 0);
+                let d = Diagnostic::new(Code::NullValue, *span, msg::null_value());
+                self.fail_if(null, d);
+                if !self.borrowed[*dst as usize] {
+                    let kind = ref_kind(src.regs[*r as usize]).ok_or("nullable operand")?;
+                    self.count(x, kind, true);
+                }
+                self.set(*dst, x)?;
             }
             Inst::CallDyn {
                 method,
@@ -2579,7 +2631,10 @@ impl Gen<'_, '_> {
                 args,
                 span,
             } if math_call(src, name, args, *dst) => self.math(name, *dst, args, *span)?,
-            i if self.field_ref(i)? || self.part_len(i)? => {}
+            i if self.field_ref(i)?
+                || self.part_len(i)?
+                || self.same(i)?
+                || self.class_test(i)? => {}
             i if self.elem(i)? || self.enum_read(i)? => {}
             i if builds_directly(self.ir, src, i) => self.new_value(i)?,
             i => match heap_operands(i) {
@@ -3286,9 +3341,100 @@ impl Gen<'_, '_> {
         };
         let flags = MemFlagsData::trusted();
         let t = self.b.ins().uload8(types::I32, flags, at, 0);
+        let opt = matches!(self.declared(base, None), Some(Ty::Opt(_)));
+        self.tagged(i, at, t, tag, opt).map(Some)
+    }
+
+    // The reference word of the `Value` at `at`, whose tag byte `t` must be `tag`, or, when `opt`,
+    // that of `null` (the word 0).
+    fn tagged(
+        &mut self,
+        i: &Inst,
+        at: cl::Value,
+        t: cl::Value,
+        tag: u8,
+        opt: bool,
+    ) -> Result<cl::Value, String> {
         let same = self.b.ins().icmp_imm_u(IntCC::Equal, t, i64::from(tag));
-        self.leave_unless(same, i)?;
-        Ok(Some(self.reference(at)))
+        if !opt {
+            self.leave_unless(same, i)?;
+            return Ok(self.reference(at));
+        }
+        let unit = i64::from(super::interp::value_tag::UNIT);
+        let null = self.b.ins().icmp_imm_u(IntCC::Equal, t, unit);
+        let known = self.b.ins().bor(same, null);
+        self.leave_unless(known, i)?;
+        let w = self.reference(at);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        Ok(self.b.ins().select(same, w, zero))
+    }
+
+    // `==` and `!=` of references that are the same object exactly when their words are equal, and
+    // of anything with `null`. `false` for the rest (`String`, enums, interface values).
+    fn same(&mut self, i: &Inst) -> Result<bool, String> {
+        let Inst::Same { op, dst, a, b } = i else {
+            return Ok(false);
+        };
+        let (ta, tb) = (self.src.regs[*a as usize], self.src.regs[*b as usize]);
+        let words =
+            ref_kind(ta) == ref_kind(tb) && matches!(ref_kind(ta), Some(STRUCT | ARRAY | NATIVE));
+        if !words && !only_null(ta) && !only_null(tb) {
+            return Ok(false);
+        }
+        let (x, y) = (self.get(*a)?, self.get(*b)?);
+        let cc = match op {
+            BinOp::Same => IntCC::Equal,
+            _ => IntCC::NotEqual,
+        };
+        let v = self.b.ins().icmp(cc, x, y);
+        self.set(*dst, v)?;
+        Ok(true)
+    }
+
+    // `x instanceof C` and `(C) x` of an object: its type is `C` or one of the few below it.
+    fn class_test(&mut self, i: &Inst) -> Result<bool, String> {
+        const MAX_BELOW: usize = 8;
+        let Inst::As { dst, src, ty } = i else {
+            return Ok(false);
+        };
+        let kind = |r: Reg| ref_kind(self.src.regs[r as usize]);
+        let below = self.ir.layouts.below(*ty);
+        let (Some(l), Some(STRUCT), Some(STRUCT)) = (self.layout, kind(*src), kind(*dst)) else {
+            return Ok(false);
+        };
+        if below.is_empty() || below.len() > MAX_BELOW {
+            return Ok(false);
+        }
+        let w = self.get(*src)?;
+        let (look, yes, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let out = self.b.declare_var(types::I64);
+        self.b.def_var(out, zero);
+        self.b.ins().brif(w, look, &[], done, &[]);
+        self.b.switch_to_block(look);
+        let flags = MemFlagsData::trusted();
+        let t = self.b.ins().load(types::I32, flags, w, l.struct_ty);
+        let mut any = self.b.ins().iconst(types::I8, 0);
+        for id in below {
+            let is = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::Equal, t, i64::from(id.raw()));
+            any = self.b.ins().bor(any, is);
+        }
+        self.b.ins().brif(any, yes, &[], done, &[]);
+        self.b.switch_to_block(yes);
+        self.count(w, STRUCT, true);
+        self.b.def_var(out, w);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        let v = self.b.use_var(out);
+        self.set(*dst, v)?;
+        Ok(true)
     }
 
     // The declared type of the element or field that an access to the array or struct in `base`
@@ -3515,9 +3661,8 @@ impl Gen<'_, '_> {
         let off = i64::from(*index) * layout::VALUE_BYTES;
         let at = self.b.ins().iadd_imm_s(buf, off);
         let t = self.b.ins().uload8(types::I32, flags, at, 0);
-        let same = self.b.ins().icmp_imm_u(IntCC::Equal, t, i64::from(tag));
-        self.leave_unless(same, i)?;
-        let v = self.reference(at);
+        let opt = nullable(self.src.regs[*dst as usize]);
+        let v = self.tagged(i, at, t, tag, opt)?;
         if !self.borrowed[*dst as usize] {
             self.count(v, kind, true);
         }

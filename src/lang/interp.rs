@@ -112,7 +112,7 @@ pub enum Value {
     Native(Rc<super::native::NativeVal>) = value_tag::NATIVE,
     // Immutable: a variant tag and its payload (src/lang/record.rs).
     Enum(Rc<super::record::EnumVal>) = value_tag::ENUM,
-    Unit,
+    Unit = value_tag::UNIT,
 }
 
 /// The tag bytes native code compares with.
@@ -124,6 +124,7 @@ pub mod value_tag {
     pub const STRUCT: u8 = 33;
     pub const NATIVE: u8 = 34;
     pub const ENUM: u8 = 35;
+    pub const UNIT: u8 = 36;
 }
 
 #[cfg(target_pointer_width = "64")]

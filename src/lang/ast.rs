@@ -13,6 +13,14 @@ use super::features;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TyId(u32);
 
+impl TyId {
+    /// The number native code compares (`jit::class_test`).
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     Array(Ty),

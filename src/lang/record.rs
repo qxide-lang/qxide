@@ -197,6 +197,19 @@ impl Layouts {
         })
     }
 
+    /// The struct types whose values are a `want`: itself and the classes below it.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn below(&self, want: Ty) -> Vec<TyId> {
+        let id = |t: &Ty| match t {
+            Ty::Struct(id) => Some(*id),
+            _ => None,
+        };
+        let above = self.above.iter().filter(|(_, up)| up.contains(&want));
+        let mut out: Vec<TyId> = above.filter_map(|(t, _)| id(t)).collect();
+        out.extend(id(&want).filter(|w| !out.contains(w)));
+        out
+    }
+
     /// Tag and payload types of variant `name` of enum type `ty`.
     pub fn variant(&self, ty: Ty, name: &str) -> Option<(u32, Vec<Ty>)> {
         let Ty::Enum(id) = ty else { return None };
