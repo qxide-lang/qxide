@@ -4,6 +4,7 @@
 mod array;
 mod ast;
 mod check;
+mod classify;
 // The desktop runtime (crates/qxide-app-runtime) uses all of it; the CLI only checks commands.
 #[allow(dead_code)]
 pub mod command;
@@ -627,6 +628,15 @@ pub fn fix(input: &Input) -> Fixed {
         remaining,
         copies,
     }
+}
+
+/// `qxide fix --classes`: the source with its shared structs as classes, and the lines of arrays
+/// it could not convert.
+pub fn to_classes(name: &str, src: &str) -> Result<(String, Vec<usize>), Failure> {
+    let text = strip_bom(src);
+    let (out, left) = classify::convert(text)
+        .map_err(|e| render(&SourceMap::new(name, text), &e, &Limits::CLI))?;
+    Ok((format!("{}{out}", &src[..src.len() - text.len()]), left))
 }
 
 /// `std.X is not available in HOST` (Q0702), for hosts outside this module.

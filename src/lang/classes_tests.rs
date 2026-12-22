@@ -55,7 +55,7 @@ void main() {
 #[test]
 fn nullable_values_are_tested_first() {
     prints(
-        "class P { int x; P? next; } interface Op { int at(int a); }
+        "class P { int x; P? next; } class Two<A, B> { A a; B b; } interface Op { int at(int a); }
 String text(String? s) { if s == null { return \"none\"; } return s + \"!\"; }
 int first(int[]? xs) { if xs != null && len(xs) > 0 { return xs[0]; } return -1; }
 int pick(P? a, P? b) { if a == null || b == null { return 0; } return a.x + b.x; }
@@ -66,12 +66,14 @@ void main() {
     println(\"{} {} {} {}\", pick(null, null), pick(new P(1, null), new P(2, null)), until(new P(1, new P(2, null))), fresh());
     P?[] ps = new P?[3]; ps[1] = new P(9, null); int n = 0; for p in ps { if p != null { n += p.x; } } println(\"n{}\", n);
     P[] made = fill(3, i -> new P(i * i, null)); made[0].x = 5; println(\"{} {} {}\", made[0].x, made[1].x, made[2].x);
+    var vs = fill(2, i -> new P(i + 3, null)); println(\"v{} {}\", vs[1].x, len(fill(4, i -> new P(i, null))));
+    Two<int, int>[] ts = fill(2, i -> new Two(i, i + 1)); println(\"two{}\", ts[1].b);
     P? cap = new P(6, null); Op f = a -> { if cap != null { return cap.x + a; } return a; }; println(\"c{}\", f.at(1));
     Map<String, P?> m = new Map(); m.put(\"k\", null); P? got = m.getOrDefault(\"k\", new P(1, null)); println(\"{} {}\", got == null, m.size());
     Op? op = null; println(\"{}\", op == null); op = a -> a * 2; println(\"op{}\", op.at(4));
 }",
         &[
-            "none a! -1 7", "0 3 3 5", "n9", "5 1 4", "c7", "true 1", "true", "op8",
+            "none a! -1 7", "0 3 3 5", "n9", "5 1 4", "v4 4", "two2", "c7", "true 1", "true", "op8",
         ],
     );
     let head = "class P { int x; P? next; } P? find() { return null; } class Q2 { P p; }";
@@ -311,6 +313,33 @@ fn structs_are_values_and_classes_are_not() {
         .replace("new V[2]", "fill(2, i -> made())"));
     let nines = ["9"; 10].join(" ");
     assert_eq!(shared.matches(&nines).count(), 3, "{shared}");
+}
+
+// `qxide fix --classes` keeps what a program with shared structs prints.
+#[test]
+fn shared_structs_become_classes() {
+    let src = "struct V { int n; double d; } enum Kind { One(V v), Two }
+struct B { V v; String s; int[][] g; List<int> l; Kind k; boolean on; long far;
+    V[] more(int n) { return new V[n]; } }
+int len2(int n) { return n + 1; }
+void main() {
+    B[] bs = new B[3]; B b = bs[0]; b.v.n = 5; b.l.add(1); int k = 2;
+    V[][] grid = new V[2][k]; grid[1][1].n = 7; V[] vs = bs[1].more(len2(len(new V[2]))); vs[0].n = 4;
+    Kind[] ks = new Kind[2]; match ks[0] { One(v) => { v.n = 6; } Two => { } } int[] plain = new int[2];
+    println(\"{} {} {} {}\", bs[0].v.n, bs[1].v.n, bs[0].l.size(), bs[1].l.size());
+    println(\"{} {} {} {} {}\", grid[1][1].n, grid[0][1].n, len(vs), vs[0].n + vs[2].n, len(plain));
+    match ks[0] { One(v) => { println(\"k{}\", v.n); } Two => { } }
+}";
+    let before = edition_tests::run(src);
+    features::set_classes(true);
+    let done = super::to_classes("t.qx", src);
+    features::set_classes(false);
+    let (out, left) = done.unwrap_or_else(|e| panic!("{}", e.0));
+    assert!(left.is_empty(), "{left:?}");
+    assert!(!out.contains("struct"), "{out}");
+    let strip = |s: String| s.split("] ").next().unwrap_or_default().to_string();
+    assert!(before.contains("5 0 1 0"), "{before}");
+    assert_eq!(strip(before), strip(run(&out)), "{out}");
 }
 
 // Paths go through a struct without copying it.

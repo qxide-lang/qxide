@@ -86,6 +86,7 @@ Commands:
                                      {}
   fmt <FILE> [--check]               Format a .qx file in place (--check exits non-zero if it would change)
   fix <FILE> [--dry-run]             Apply the quick fixes of --experimental value-semantics in place
+  fix --classes <FILE>               Turn the shared structs of a 2026 file into classes (--experimental classes)
   repl [--seed S]                    Start an interactive .qx session (default: random seed, printed to stderr)
   explain <CODE>                     Explain an error code with an example and fix (e.g. Q0302)
   new <NAME>                         Create a new project folder with main.qx and README.md
@@ -248,10 +249,11 @@ fn read_source(path: &str) -> Result<String, ExitCode> {
 // `qxide fix FILE [--dry-run]`: the quick fixes of `--experimental value-semantics` applied in
 // place (`lang::fix`). Without the flag there is nothing to move to, so it refuses.
 fn fix_command(args: &[String]) -> ExitCode {
-    let (mut path, mut dry) = (None, false);
+    let (mut path, mut dry, mut classes) = (None, false, false);
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry = true,
+            "--classes" => classes = true,
             p if path.is_none() && !p.starts_with('-') => path = Some(p.to_string()),
             _ => {
                 eprintln!("qxide: unexpected argument `{arg}` for `fix`");
@@ -264,6 +266,9 @@ fn fix_command(args: &[String]) -> ExitCode {
         eprint!("{}", usage());
         return ExitCode::from(2);
     };
+    if classes {
+        return fix_classes(&path, dry);
+    }
     if !lang::features::value_semantics() {
         eprintln!(
             "qxide: `fix` applies the fixes of experimental value semantics; run `qxide fix --experimental value-semantics {path}`"
@@ -321,6 +326,43 @@ fn fix_command(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+// `qxide fix --classes FILE`: a file of the 2026 edition whose structs are shared, for
+// `--experimental classes`, where that is what a `class` is.
+fn fix_classes(path: &str, dry: bool) -> ExitCode {
+    let src = match read_source(path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let (name, text) = (path.to_string(), src.clone());
+    let Some(done) = on_lang_stack(move || {
+        lang::features::set_classes(true);
+        lang::to_classes(&name, &text)
+    }) else {
+        return ExitCode::from(101);
+    };
+    let (out, left) = match done {
+        Ok(done) => done,
+        Err(e) => {
+            eprint!("{}", e.0);
+            return ExitCode::from(1);
+        }
+    };
+    if dry {
+        print!("{out}");
+    } else if out != src {
+        if let Err(e) = std::fs::write(path, &out) {
+            eprintln!("qxide: failed to write `{path}`: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    for line in &left {
+        eprintln!(
+            "{path}:{line}: change this array by hand: its default value cannot be written here"
+        );
+    }
+    ExitCode::from(u8::from(!left.is_empty()))
 }
 
 // Whether the file is written in the 2026 edition: what its package says, else `--edition`.

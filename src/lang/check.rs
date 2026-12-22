@@ -134,6 +134,25 @@ fn shape_ok(mut t: Ty) -> bool {
     t.is_element()
 }
 
+// The type a lambda `x -> new T(...)` returns.
+fn made_by(e: &Expr) -> Option<Ty> {
+    let ExprKind::Lambda { body, .. } = &e.kind else {
+        return None;
+    };
+    match body.stmts.last()? {
+        Stmt::Return { value: Some(v), .. } => match &v.kind {
+            // `new List()` leaves its own arguments open.
+            ExprKind::NewStruct { ty, .. }
+                if !matches!(ty, Ty::Native(_)) || ty.generic_args().is_some() =>
+            {
+                Some(*ty)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 // Does type parameter `p` occur in `t`?
 fn mentions(t: Ty, p: Ty) -> bool {
     if t == p {
@@ -4136,7 +4155,15 @@ impl Checker {
                 }
             }
             for (a, want) in later {
-                let want = want.subst(&|p| map.get(&p).copied());
+                let mut want = want.subst(&|p| map.get(&p).copied());
+                // `var bs = fill(3, i -> new Body(i))`: what the lambda makes.
+                if let Some(made) = made_by(a).filter(|t| !self.gparams.contains_key(t)) {
+                    let methods = self.iface_methods(want).unwrap_or_default();
+                    if let [m] = &methods[..] {
+                        unify(m.ret, made, &mut map);
+                        want = want.subst(&|p| map.get(&p).copied());
+                    }
+                }
                 let own = tparams.iter().any(|p| mentions(want, *p));
                 let t = self.expr_hint(a, if own { Ty::Void } else { want });
                 self.expect_ty(a.span, if own { Ty::Error } else { want }, t);
