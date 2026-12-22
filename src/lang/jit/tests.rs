@@ -965,6 +965,105 @@ void main() {
     fail("Q[] qs = new Q[2]; double y = qs[n + 1].x; return 0;");
 }
 
+// Elements that are references and struct fields read at addresses native code computes
+// (`layout::Layout`): every kind of element, fields of every width, an `int` stored into a `double`
+// field and element, values replaced behind a cached slot, and the errors. The same program also runs with
+// the layout and inline counts turned off, as on a toolchain where the probes fail.
+const IN_PLACE: &str = "struct P { double x; boolean on; int n; String s; int[] xs; boolean off; }
+enum E { A, B(int k), C(P p, double d) }
+double all(int k) {
+    P[] ps = new P[k];
+    E[] es = new E[k];
+    int[][] grid = new int[k][2];
+    List<int>[] ls = new List<int>[k];
+    for i in 0..k {
+        ps[i] = new P(i, i % 2 == 0, i, \"s\" + i, grid[i], false);
+        if i > 0 { es[i] = E.C(ps[i], 0.5); } else { es[i] = E.B(7); }
+        List<int> l = ls[i];
+        l.add(i);
+    }
+    double s = 0.0;
+    double[] ds = new double[k];
+    for i in 0..k {
+        P p = ps[i];
+        p.x = 3;
+        p.x += 1;
+        p.x -= p.n;
+        ds[i] = 2;
+        ds[i] += 1;
+        p.off = !p.on;
+        p.n += 5;
+        p.xs[1] = p.n;
+        ps[i] = new P(1.0, p.off, p.n, p.s, p.xs, p.on);
+        P q = ps[i];
+        q.x += p.x;
+        int[] row = grid[i];
+        if q.on && !q.off { s += 100.0; }
+        s += q.x + p.x + row[1] + len(q.s) + ds[i] + ls[i].size();
+        E e = es[i];
+        match e {
+            A => { s += 1.0; }
+            B(n) => { s += n; }
+            C(r, d) => { r.x *= 2.0; s += r.x + d; }
+        }
+    }
+    return s;
+}
+void main() {
+    println(\"{}\", all(2));
+}
+";
+
+#[test]
+fn values_are_read_in_place_with_the_interpreters_results() {
+    assert!(layout::Layout::probe().is_some());
+    let m = module(IN_PLACE);
+    let id = m.index["all"];
+    let want = same(IN_PLACE, Limits::CLI);
+    for with_layout in [true, false] {
+        for budget in [true, false] {
+            let mut jit = Jit::with_budget(&m, budget).expect("Cranelift supports this machine");
+            if !with_layout {
+                jit.layout = None;
+                jit.inline_rc = false;
+            }
+            assert!(jit.has(id));
+            let limits = if budget {
+                Limits::CLI
+            } else {
+                Limits::CLI.without_budget()
+            };
+            let mut host = super::super::stdlib::LogOnly::default();
+            let mut machine = Machine::new(&mut host, &limits, m.layouts.clone());
+            let got = jit.call(id, vec![Value::Int(2)], &mut machine).unwrap();
+            let Value::Double(x) = got else {
+                panic!("{got:?}");
+            };
+            assert_eq!(want, format!("ok\n{x:?}\n"), "{with_layout} {budget}");
+        }
+    }
+    for max in (0..1200).step_by(7) {
+        same(
+            IN_PLACE,
+            Limits {
+                max_steps: max,
+                ..Limits::CLI
+            },
+        );
+    }
+    for body in [
+        "Q[] qs = new Q[2]; Q q = qs[n + 1]; return q.n;",
+        "Q[] qs = new Q[2]; Q q = qs[-n]; return q.n;",
+        "Q[] qs = new Q[0]; for i in 0..n { Q q = qs[i]; q.n = 1; } return 0;",
+        "int[][] g = new int[2][2]; int s = 0; for i in 0..3 { int[] r = g[i]; s += r[0]; } return s;",
+    ] {
+        let src = format!(
+            "struct Q {{ int n; }}\nint f(int n) {{ {body} }}\nvoid main() {{ println(\"{{}}\", f(1)); }}"
+        );
+        assert!(same(&src, Limits::CLI).contains("Q0403"), "{body}");
+    }
+}
+
 #[test]
 fn reference_counts_balance_in_native_code() {
     use super::super::array::ArrayData;

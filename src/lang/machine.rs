@@ -592,7 +592,7 @@ impl<'h> Machine<'h> {
                     Some(Value::Str(s)) => OutPiece::Text(s.to_string()),
                     Some(Value::Bit(b)) => OutPiece::Bit(b),
                     Some(Value::Bits(v)) => OutPiece::Bits(v, BitsFmt::Array),
-                    Some(Value::ShotView(v, fmt)) => OutPiece::Bits(v, fmt),
+                    Some(Value::ShotView(fmt, v)) => OutPiece::Bits(v, fmt),
                     _ => return Err(internal(span)),
                 },
             };
@@ -876,8 +876,8 @@ pub fn method(v: Value, name: &str, span: Span) -> R<Value> {
             span,
             msg::as_int_too_wide(v.len()),
         )),
-        "asInt" => Ok(Value::ShotView(v, BitsFmt::Int)),
-        "toBinary" => Ok(Value::ShotView(v, BitsFmt::Binary)),
+        "asInt" => Ok(Value::ShotView(BitsFmt::Int, v)),
+        "toBinary" => Ok(Value::ShotView(BitsFmt::Binary, v)),
         _ => Err(internal(span)),
     }
 }

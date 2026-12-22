@@ -88,7 +88,12 @@ pub struct Usage {
 }
 
 // Registers share their storage, so reading a variable or indexing `r[i]` copies no qubit list (B-09).
+//
+// `repr(u8)` fixes the layout (the tag byte, then the payload at its alignment), which native code
+// relies on to read values in place (src/lang/jit/layout.rs). The size is part of the step budget
+// (`array::elem_bytes`), so it must not change.
 #[derive(Debug, Clone)]
+#[repr(u8)]
 pub enum Value {
     Int(i64),
     Double(f64),
@@ -96,19 +101,30 @@ pub enum Value {
     Str(Rc<str>),
     Bit(Bit),
     Bits(Rc<[Bit]>),
-    ShotView(Rc<[Bit]>, BitsFmt),
+    ShotView(BitsFmt, Rc<[Bit]>),
     Qubit(usize),
     QReg(Rc<[usize]>),
     // Shared and mutable, like a Java array reference (src/lang/array.rs).
-    Array(super::array::ArrayRef),
+    Array(super::array::ArrayRef) = value_tag::ARRAY,
     // Shared and mutable, like a Java object reference (src/lang/record.rs).
-    Struct(Rc<super::record::StructVal>),
+    Struct(Rc<super::record::StructVal>) = value_tag::STRUCT,
     // `List`, `Map` and `Random`: shared references (src/lang/native.rs).
-    Native(Rc<super::native::NativeVal>),
+    Native(Rc<super::native::NativeVal>) = value_tag::NATIVE,
     // Immutable: a variant tag and its payload (src/lang/record.rs).
-    Enum(Rc<super::record::EnumVal>),
+    Enum(Rc<super::record::EnumVal>) = value_tag::ENUM,
     Unit,
 }
+
+/// The tag bytes native code compares with.
+pub mod value_tag {
+    pub const ARRAY: u8 = 32;
+    pub const STRUCT: u8 = 33;
+    pub const NATIVE: u8 = 34;
+    pub const ENUM: u8 = 35;
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Value>() == 24);
 
 enum Flow {
     Next,

@@ -26,6 +26,7 @@ use super::msg;
 use super::pure;
 use super::stdlib::HostValue;
 
+mod layout;
 #[cfg(test)]
 mod tests;
 
@@ -584,7 +585,7 @@ extern "C" fn qx_field(w: u64, index: i64, kind: u32) -> u64 {
     }
 }
 
-// The buffer of an `int` (`kind` 0), `double` (1) or `boolean` (2) array, its length in
+// The buffer of an `int` (`kind` 0), `double` (1), `boolean` (2) or other (`VALUES`) array, its length in
 // `ctx.ret`; 0 and length 0 when the word is null, the array holds another element type or is
 // borrowed. An array never changes its length, so the buffer stays where it is while the array
 // lives (`SlotCache`).
@@ -608,6 +609,7 @@ extern "C" fn qx_span(ctx: *mut Ctx, w: u64, kind: u32) -> u64 {
         (ArrayData::Int(v), 0) => (v.as_mut_ptr() as u64, v.len()),
         (ArrayData::Double(v), 1) => (v.as_mut_ptr() as u64, v.len()),
         (ArrayData::Bool(v), 2) => (v.as_mut_ptr() as u64, v.len()),
+        (ArrayData::Other(v), VALUES) => (v.as_mut_ptr() as u64, v.len()),
         _ => return 0,
     };
     ctx.ret = n as u64;
@@ -667,6 +669,9 @@ enum SlotCache {
         fields: Vec<(u32, u32, Variable)>,
     },
 }
+
+// `SlotCache` kind of an array whose elements are `Value`s.
+const VALUES: u32 = 3;
 
 // The `qx_elem` and `qx_field` kind of a register type.
 fn elem_kind(t: IrTy) -> Option<u32> {
@@ -1261,6 +1266,8 @@ pub struct Jit<'m> {
     hot: u32,
     // `rc_counts_inline`.
     inline_rc: bool,
+    // Where native code reads struct and enum values itself (`None`: always through helpers).
+    layout: Option<layout::Layout>,
     // `Limits::step_budget`: without it, native code has no step checks at all.
     budget: bool,
     // After a failed compilation nothing more runs natively (the module may hold declarations
@@ -1445,6 +1452,7 @@ impl<'m> Jit<'m> {
             calls: vec![0; ir.funcs.len()],
             hot: HOT.with(std::cell::Cell::get),
             inline_rc: rc_counts_inline(),
+            layout: layout::Layout::probe().filter(|_| rc_counts_inline()),
             budget,
             broken: false,
             #[cfg(test)]
@@ -1618,6 +1626,7 @@ impl<'m> Jit<'m> {
             pending_sets: std::collections::HashMap::new(),
             reg_slot: Vec::new(),
             inline_rc: self.inline_rc,
+            layout: self.layout,
             budget: self.budget,
             steps: Variable::from_u32(0),
             limit: Variable::from_u32(0),
@@ -1761,6 +1770,7 @@ struct Gen<'a, 'b> {
     // The slot each borrowing register is loaded from.
     reg_slot: Vec<Option<u32>>,
     inline_rc: bool,
+    layout: Option<layout::Layout>,
     budget: bool,
     // `ctx.steps` and the first step count that needs `qx_charge` (`Gen::load_budget`), kept in
     // registers: written back before every call that reads or charges the budget (`qx_charge`,
@@ -2590,6 +2600,14 @@ impl Gen<'_, '_> {
         Ok(true)
     }
 
+    // The reference word held by the `Value` at address `at` (no count taken): what
+    // `Rc::into_raw` gives, past the two counts (`rc_counts_inline`).
+    fn reference(&mut self, at: cl::Value) -> cl::Value {
+        let flags = MemFlagsData::trusted();
+        let rc = self.b.ins().load(types::I64, flags, at, layout::WORD);
+        self.b.ins().iadd_imm_s(rc, RC_STRONG_BACK as i64)
+    }
+
     // `a[i]` of an array, struct, enum or `List`/`Map`/`Random` element through `qx_elem_ref`,
     // else `qx_heap`.
     fn elem_ref(&mut self, i: &Inst, kind: u8) -> Result<(), String> {
@@ -2600,6 +2618,30 @@ impl Gen<'_, '_> {
             return Err("element of reference type".into());
         };
         let (regs, d, span) = heap_operands(i).ok_or("element operands")?;
+        if let (Some(at), Some(tag)) = (self.cached(*base, Ok(*index), VALUES), layout::tag(kind)) {
+            let (inside, fast, slow, done) = (
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+            );
+            let flags = MemFlagsData::trusted();
+            self.b.ins().brif(at, inside, &[], slow, &[]);
+            self.b.switch_to_block(inside);
+            let t = self.b.ins().uload8(types::I32, flags, at, 0);
+            let same = self.b.ins().icmp_imm_u(IntCC::Equal, t, i64::from(tag));
+            self.b.ins().brif(same, fast, &[], slow, &[]);
+            self.b.switch_to_block(fast);
+            let w = self.reference(at);
+            self.count(w, kind, true);
+            self.set(*dst, w)?;
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(slow);
+            self.heap(i, regs, d, span)?;
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            return Ok(());
+        }
         let (a, k) = (self.get(*base)?, self.get(*index)?);
         let kind = self.b.ins().iconst(types::I32, i64::from(kind));
         let call = self.b.ins().call(self.elem_ref, &[a, k, kind]);
@@ -2647,10 +2689,12 @@ impl Gen<'_, '_> {
                 } => (*base, Some(*index), *value),
                 _ => continue,
             };
-            let (Some(slot), Some(kind)) = (
-                self.reg_slot[base as usize],
-                elem_kind(src.regs[value as usize]),
-            ) else {
+            let t = src.regs[value as usize];
+            let in_array = self.layout.is_some() && field.is_none();
+            let kind = elem_kind(t).or_else(|| {
+                (in_array && ref_kind(t).and_then(layout::tag).is_some()).then_some(VALUES)
+            });
+            let (Some(slot), Some(kind)) = (self.reg_slot[base as usize], kind) else {
                 continue;
             };
             match (src.slots[slot as usize].ty, field) {
@@ -2660,7 +2704,17 @@ impl Gen<'_, '_> {
                         *e = None;
                     }
                 }
-                (IrTy::Struct(_), Some(f)) => {
+                // Only fields declared with the accessed type: `d = 1` on a `double` field
+                // converts, which `qx_heap` does.
+                (IrTy::Struct(id), Some(f)) => {
+                    let declared = self.ir.layouts.fields(Ty::Struct(id));
+                    if declared
+                        .and_then(|d| d.get(f as usize))
+                        .map(|d| IrTy::of(d.1))
+                        != Some(t)
+                    {
+                        continue;
+                    }
                     let fs = structs.entry(slot).or_default();
                     if !fs.contains(&(f, kind)) {
                         fs.push((f, kind));
@@ -2708,6 +2762,37 @@ impl Gen<'_, '_> {
                 self.b.def_var(ptr, p);
                 self.b.def_var(len, n);
             }
+            SlotCache::Struct { fields } if self.layout.is_some() => {
+                // A field keeps its declared type for life, and a struct its fields buffer.
+                let at = self.layout.map_or(0, |l| l.struct_fields);
+                let (live, null, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                self.b.ins().brif(w, live, &[], null, &[]);
+                self.b.switch_to_block(live);
+                let flags = MemFlagsData::trusted();
+                let buf = self.b.ins().load(types::I64, flags, w, at);
+                for (f, kind, var) in &fields {
+                    let payload = if *kind == 2 {
+                        layout::BOOL
+                    } else {
+                        layout::WORD
+                    };
+                    let off = i64::from(*f) * layout::VALUE_BYTES + i64::from(payload);
+                    let p = self.b.ins().iadd_imm_s(buf, off);
+                    self.b.def_var(*var, p);
+                }
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(null);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                for (_, _, var) in &fields {
+                    self.b.def_var(*var, zero);
+                }
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+            }
             SlotCache::Struct { fields } => {
                 let slot = self.b.create_sized_stack_slot(cl::StackSlotData::new(
                     cl::StackSlotKind::ExplicitSlot,
@@ -2748,8 +2833,11 @@ impl Gen<'_, '_> {
                 let i = self.get(index).ok()?;
                 let (p, n) = (self.b.use_var(ptr), self.b.use_var(len));
                 let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
-                let shift = if kind == 2 { 0 } else { 3 };
-                let off = self.b.ins().ishl_imm_u(i, shift);
+                let off = match kind {
+                    VALUES => self.b.ins().imul_imm_s(i, layout::VALUE_BYTES),
+                    2 => i,
+                    _ => self.b.ins().ishl_imm_u(i, 3),
+                };
                 let addr = self.b.ins().iadd(p, off);
                 let zero = self.b.ins().iconst(types::I64, 0);
                 Some(self.b.ins().select(inside, addr, zero))
