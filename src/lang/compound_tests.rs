@@ -48,3 +48,43 @@ fn compound_stores_agree_on_native_code() {
     assert_eq!(on(Engine::Ast, ORDER), out);
     assert!(WANT.iter().all(|w| out.contains(w)), "{out}");
 }
+
+// Many arrays and many instructions that can fail: compiling took nine seconds with 200 rows.
+// A regression makes the time grow with the square, so the bound is far from both.
+#[cfg(feature = "jit")]
+#[test]
+fn many_references_compile_quickly() {
+    let rows: Vec<String> = (0..200)
+        .map(|i| format!("{{{}, {}, {}, {}}}", i, i + 1, i * 2, i % 7))
+        .collect();
+    let src = format!(
+        "int f() {{ int[][] a = {{{}}}; return a[3][2] + a[199][0] + len(a); }}
+void main() {{ println(\"{{}}\", f()); }}",
+        rows.join(", ")
+    );
+    let start = std::time::Instant::now();
+    let out = on(Engine::Jit, &src);
+    let took = start.elapsed();
+    assert_eq!(on(Engine::Ast, &src), out);
+    assert!(out.contains("405"), "{out}");
+    assert!(took.as_secs() < 20, "{took:?}");
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn many_branches_with_arrays_compile_quickly() {
+    let branches: String = (0..120)
+        .map(|i| format!("if k == {i} {{ int[] b = {{{i}, 2, 3}}; s += b[k % 3]; }}\n"))
+        .collect();
+    let src = format!(
+        "int f(int k) {{ int s = 0; {branches} return s; }}
+int sum() {{ int t = 0; for i in 0..20 {{ t += f(i); }} return t; }}
+void main() {{ println(\"{{}}\", sum()); }}"
+    );
+    let start = std::time::Instant::now();
+    let out = on(Engine::Jit, &src);
+    let took = start.elapsed();
+    assert_eq!(on(Engine::Ast, &src), out);
+    assert!(out.contains("95"), "{out}");
+    assert!(took.as_secs() < 20, "{took:?}");
+}

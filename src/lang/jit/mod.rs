@@ -1334,6 +1334,11 @@ fn cl_ty(t: IrTy) -> Option<cl::Type> {
 // stays a few tens of KiB, so 200 nested calls fit easily in the interpreter's thread stack.
 const MAX_VALUES: usize = 4096;
 
+// Every instruction that can fail jumps to one block that releases all reference variables. As
+// SSA values they would all be live, and merged there, from every such instruction: time that
+// grows with the product of the two (200 array literals took nine seconds).
+const MAX_SSA_REFS: usize = 48;
+
 // Whether a function's own code can be compiled (its callees are checked by `jitable`).
 fn supported(m: &Module, f: &Func) -> bool {
     let reg = |r: u32| f.regs[r as usize];
@@ -1824,6 +1829,8 @@ impl<'m> Jit<'m> {
             slots: Vec::new(),
             regs: Vec::new(),
             owned: Vec::new(),
+            frame: None,
+            in_frame: std::collections::HashMap::new(),
             moved: moved_regs(ir, src, &borrowed),
             borrowed,
             cache: std::collections::HashMap::new(),
@@ -1967,6 +1974,10 @@ struct Gen<'a, 'b> {
     // Slots and registers holding reference words: each owns one count of its value, given up
     // when it is overwritten and when the function returns or fails.
     owned: Vec<(Variable, u8, bool)>,
+    // The stack slot of the reference variables, and the offset of each by its number, when there
+    // are many.
+    frame: Option<cl::StackSlot>,
+    in_frame: std::collections::HashMap<u32, i32>,
     // Registers that borrow the count of the slot they are loaded from (`borrowed_loads`).
     borrowed: Vec<bool>,
     // Registers that give their count to their only use (`moved_regs`).
@@ -2007,11 +2018,29 @@ impl Gen<'_, '_> {
         self.steps = self.b.declare_var(types::I64);
         self.limit = self.b.declare_var(types::I64);
         self.load_budget();
+        let refs = src
+            .slots
+            .iter()
+            .filter(|s| ref_kind(s.ty).is_some())
+            .count()
+            + (0..src.regs.len())
+                .filter(|&k| !self.borrowed[k] && ref_kind(src.regs[k]).is_some())
+                .count();
+        if refs > MAX_SSA_REFS {
+            self.frame = Some(self.b.create_sized_stack_slot(cl::StackSlotData::new(
+                cl::StackSlotKind::ExplicitSlot,
+                8 * refs as u32,
+                3,
+            )));
+        }
         for s in &src.slots {
             let t = cl_ty(s.ty).ok_or("slot type")?;
             let v = self.b.declare_var(t);
+            if ref_kind(s.ty).is_some() {
+                self.place(v);
+            }
             let zero = self.zero(t);
-            self.b.def_var(v, zero);
+            self.write_var(v, zero);
             self.slots.push(v);
             if let Some(kind) = ref_kind(s.ty) {
                 self.owned.push((v, kind, false));
@@ -2022,14 +2051,15 @@ impl Gen<'_, '_> {
             if self.borrowed[k] {
                 if let Some(v) = var {
                     let zero = self.b.ins().iconst(types::I64, 0);
-                    self.b.def_var(v, zero);
+                    self.write_var(v, zero);
                 }
                 self.regs.push(var);
                 continue;
             }
             if let (Some(v), Some(kind)) = (var, ref_kind(*r)) {
+                self.place(v);
                 let zero = self.b.ins().iconst(types::I64, 0);
-                self.b.def_var(v, zero);
+                self.write_var(v, zero);
                 self.owned.push((v, kind, self.moved[k]));
             }
             self.regs.push(var);
@@ -2037,7 +2067,7 @@ impl Gen<'_, '_> {
         self.plan_cache();
         for i in 0..src.params.len() {
             let p = self.b.block_params(entry)[i + 1];
-            self.b.def_var(self.slots[i], p);
+            self.write_var(self.slots[i], p);
             self.refresh(i as u32);
         }
         self.b.ins().jump(blocks[0], &[]);
@@ -2062,7 +2092,7 @@ impl Gen<'_, '_> {
                             value,
                             span,
                         } if direct => {
-                            let ptr = self.b.use_var(var);
+                            let ptr = self.read_var(var);
                             let t = self.declared(*base, Some(*f)).ok_or("element field")?;
                             let kind = elem_kind(IrTy::of(t)).ok_or("element field")?;
                             self.store_through(ptr, *op, *value, (kind, t), *span)?;
@@ -2092,6 +2122,32 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
+    // The reference variables of a function with more than `MAX_SSA_REFS` of them are in memory
+    // (`frame`), every other variable in registers.
+    fn read_var(&mut self, var: Variable) -> cl::Value {
+        match (self.frame, self.in_frame.get(&var.as_u32())) {
+            (Some(slot), Some(&at)) => self.b.ins().stack_load(types::I64, types::I64, slot, at),
+            _ => self.b.use_var(var),
+        }
+    }
+
+    fn write_var(&mut self, var: Variable, v: cl::Value) {
+        match (self.frame, self.in_frame.get(&var.as_u32())) {
+            (Some(slot), Some(&at)) => {
+                self.b.ins().stack_store(types::I64, v, slot, at);
+            }
+            _ => self.b.def_var(var, v),
+        }
+    }
+
+    // Gives the reference variable `var` a place in the frame, if this function has one.
+    fn place(&mut self, var: Variable) {
+        if self.frame.is_some() {
+            let at = 8 * self.in_frame.len() as i32;
+            self.in_frame.insert(var.as_u32(), at);
+        }
+    }
+
     fn zero(&mut self, t: cl::Type) -> cl::Value {
         if t == types::F64 {
             self.b.ins().f64const(0.0)
@@ -2102,7 +2158,7 @@ impl Gen<'_, '_> {
 
     fn get(&mut self, r: u32) -> Result<cl::Value, String> {
         let v = self.regs[r as usize].ok_or("unit register used")?;
-        Ok(self.b.use_var(v))
+        Ok(self.read_var(v))
     }
 
     // Defines register `r`; a reference `v` must be owned (it is given to the register), unless
@@ -2110,17 +2166,17 @@ impl Gen<'_, '_> {
     fn set(&mut self, r: u32, v: cl::Value) -> Result<(), String> {
         let var = self.regs[r as usize].ok_or("unit register defined")?;
         if self.borrowed[r as usize] {
-            self.b.def_var(var, v);
+            self.write_var(var, v);
             return Ok(());
         }
         match ref_kind(self.src.regs[r as usize]) {
             // A moved register was emptied by its use.
             Some(kind) if !self.moved[r as usize] => {
-                let old = self.b.use_var(var);
-                self.b.def_var(var, v);
+                let old = self.read_var(var);
+                self.write_var(var, v);
                 self.count(old, kind, false);
             }
-            _ => self.b.def_var(var, v),
+            _ => self.write_var(var, v),
         }
         Ok(())
     }
@@ -2141,7 +2197,7 @@ impl Gen<'_, '_> {
     fn forget(&mut self, r: u32) -> Result<(), String> {
         let var = self.regs[r as usize].ok_or("unit register moved")?;
         let zero = self.b.ins().iconst(types::I64, 0);
-        self.b.def_var(var, zero);
+        self.write_var(var, zero);
         Ok(())
     }
 
@@ -2188,7 +2244,7 @@ impl Gen<'_, '_> {
             if moved && !failed {
                 continue;
             }
-            let v = self.b.use_var(var);
+            let v = self.read_var(var);
             self.count(v, kind, false);
         }
     }
@@ -2229,13 +2285,13 @@ impl Gen<'_, '_> {
         let all = self.b.ins().iconst(types::I64, -1);
         let next = self.b.ins().select(wrapped, all, next);
         let limit = self.b.ins().umin(poll, next);
-        self.b.def_var(self.steps, steps);
-        self.b.def_var(self.limit, limit);
+        self.write_var(self.steps, steps);
+        self.write_var(self.limit, limit);
     }
 
     // Writes `self.steps` back to `ctx.steps`.
     fn store_budget(&mut self) {
-        let steps = self.b.use_var(self.steps);
+        let steps = self.read_var(self.steps);
         self.b
             .ins()
             .store(MemFlagsData::trusted(), steps, self.ctx, STEPS);
@@ -2243,8 +2299,8 @@ impl Gen<'_, '_> {
 
     // `self.steps + n` and whether it is below `self.limit` (no limit or poll in reach).
     fn steps_after(&mut self, n: u64) -> (cl::Value, cl::Value) {
-        let steps = self.b.use_var(self.steps);
-        let limit = self.b.use_var(self.limit);
+        let steps = self.read_var(self.steps);
+        let limit = self.read_var(self.limit);
         let after = self.b.ins().iadd_imm_s(steps, n as i64);
         let fast = self.b.ins().icmp(IntCC::UnsignedLessThan, after, limit);
         (after, fast)
@@ -2268,7 +2324,7 @@ impl Gen<'_, '_> {
         self.b.set_cold_block(reload);
         self.b.ins().brif(fast, fast_bb, &[], slow_bb, &[]);
         self.b.switch_to_block(fast_bb);
-        self.b.def_var(self.steps, after);
+        self.write_var(self.steps, after);
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(slow_bb);
         self.store_budget();
@@ -2298,7 +2354,7 @@ impl Gen<'_, '_> {
                 self.set(*dst, v)?;
             }
             Inst::Load { dst, slot } => {
-                let v = self.b.use_var(self.slots[*slot as usize]);
+                let v = self.read_var(self.slots[*slot as usize]);
                 if let Some(kind) = ref_kind(src.slots[*slot as usize].ty) {
                     if !self.borrowed[*dst as usize] {
                         self.count(v, kind, true);
@@ -2310,12 +2366,12 @@ impl Gen<'_, '_> {
                 let v = self.give(*r)?;
                 let var = self.slots[*slot as usize];
                 if let Some(kind) = ref_kind(src.slots[*slot as usize].ty) {
-                    let old = self.b.use_var(var);
-                    self.b.def_var(var, v);
+                    let old = self.read_var(var);
+                    self.write_var(var, v);
                     self.count(old, kind, false);
                     self.refresh(*slot);
                 } else {
-                    self.b.def_var(var, v);
+                    self.write_var(var, v);
                 }
             }
             Inst::Widen { dst, src: r } => {
@@ -2885,7 +2941,7 @@ impl Gen<'_, '_> {
         let t = self.src.regs[*value as usize];
         if let Some(ptr) = self.element_field(index, *f, t)? {
             let var = self.b.declare_var(types::I64);
-            self.b.def_var(var, ptr);
+            self.write_var(var, ptr);
             self.pending_sets.insert(pos, (var, index.clone(), true));
             return Ok(());
         }
@@ -2898,7 +2954,7 @@ impl Gen<'_, '_> {
         let call = self.b.ins().call(self.elem_field, &[a, k, spec]);
         let ptr = self.b.inst_results(call)[0];
         let var = self.b.declare_var(types::I64);
-        self.b.def_var(var, ptr);
+        self.write_var(var, ptr);
         let (slow, done) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(ptr, done, &[], slow, &[]);
         self.b.switch_to_block(slow);
@@ -2927,7 +2983,7 @@ impl Gen<'_, '_> {
         let slot_ty = self.declared(*base, Some(*f)).ok_or("element field")?;
         let t = self.src.regs[*value as usize];
         let ct = cl_ty(t).ok_or("element store type")?;
-        let ptr = self.b.use_var(var);
+        let ptr = self.read_var(var);
         let (fast, plain, again, done) = (
             self.b.create_block(),
             self.b.create_block(),
@@ -2973,7 +3029,7 @@ impl Gen<'_, '_> {
         };
         self.save_kind(ptr, new, elem_kind(t).ok_or("element store kind")?, slot_ty);
         if let Some(after) = after {
-            self.b.def_var(self.steps, after);
+            self.write_var(self.steps, after);
         }
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(plain);
@@ -3087,14 +3143,14 @@ impl Gen<'_, '_> {
         };
         let k = self.get(index)?;
         // An unknown buffer has length 0, so every index leaves.
-        let n = self.b.use_var(len);
+        let n = self.read_var(len);
         let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
         self.leave_unless(inside, i)?;
         let off = match kind {
             VALUES => self.b.ins().imul_imm_s(k, layout::VALUE_BYTES),
             _ => self.b.ins().ishl_imm_u(k, kind_shift(kind)),
         };
-        let p = self.b.use_var(ptr);
+        let p = self.read_var(ptr);
         Ok(Some(self.b.ins().iadd(p, off)))
     }
 
@@ -3192,7 +3248,7 @@ impl Gen<'_, '_> {
         self.store_value(ptr, op, value, (kind, t), span)?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(common);
-        self.b.def_var(self.steps, after);
+        self.write_var(self.steps, after);
         self.store_value(ptr, op, value, (kind, t), span)?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
@@ -3293,10 +3349,10 @@ impl Gen<'_, '_> {
                     return Ok(false);
                 };
                 if self.live.insert(slot) {
-                    let w = self.b.use_var(self.slots[slot as usize]);
+                    let w = self.read_var(self.slots[slot as usize]);
                     self.leave_unless(w, i)?;
                 }
-                self.b.use_var(var)
+                self.read_var(var)
             }
         };
         match store {
@@ -3440,7 +3496,7 @@ impl Gen<'_, '_> {
         let Some(c) = self.cache.get(&slot).cloned() else {
             return;
         };
-        let w = self.b.use_var(self.slots[slot as usize]);
+        let w = self.read_var(self.slots[slot as usize]);
         match c {
             SlotCache::Array { kind, ptr, len } => {
                 let k = self.b.ins().iconst(types::I32, i64::from(kind));
@@ -3450,8 +3506,8 @@ impl Gen<'_, '_> {
                     .b
                     .ins()
                     .load(types::I64, MemFlagsData::trusted(), self.ctx, RET);
-                self.b.def_var(ptr, p);
-                self.b.def_var(len, n);
+                self.write_var(ptr, p);
+                self.write_var(len, n);
             }
             SlotCache::Struct { fields } if self.layout.is_some() => {
                 // A field keeps its declared type for life, and a struct its fields buffer.
@@ -3468,7 +3524,7 @@ impl Gen<'_, '_> {
                     };
                     let off = i64::from(*f) * layout::VALUE_BYTES + i64::from(payload);
                     let p = self.b.ins().iadd_imm_s(buf, off);
-                    self.b.def_var(*var, p);
+                    self.write_var(*var, p);
                 }
                 self.live.insert(slot);
             }
@@ -3497,7 +3553,7 @@ impl Gen<'_, '_> {
                         let ptr = self.config.pointer_type();
                         self.b.ins().stack_load(ptr, types::I64, slot, 8 * k as i32)
                     };
-                    self.b.def_var(*var, p);
+                    self.write_var(*var, p);
                 }
             }
         }
@@ -3510,7 +3566,7 @@ impl Gen<'_, '_> {
         match (self.cache.get(&slot)?.clone(), at) {
             (SlotCache::Array { kind: k, ptr, len }, Ok(index)) if k == kind => {
                 let i = self.get(index).ok()?;
-                let (p, n) = (self.b.use_var(ptr), self.b.use_var(len));
+                let (p, n) = (self.read_var(ptr), self.read_var(len));
                 let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
                 let off = match kind {
                     VALUES => self.b.ins().imul_imm_s(i, layout::VALUE_BYTES),
@@ -3522,7 +3578,7 @@ impl Gen<'_, '_> {
             }
             (SlotCache::Struct { fields }, Err(f)) => {
                 let (_, _, var) = fields.iter().find(|(g, k, _)| *g == f && *k == kind)?;
-                Some(self.b.use_var(*var))
+                Some(self.read_var(*var))
             }
             _ => None,
         }
@@ -3671,7 +3727,7 @@ impl Gen<'_, '_> {
                 };
                 self.save_kind(ptr, new, kind, slot_ty);
                 if let Some(after) = after {
-                    self.b.def_var(self.steps, after);
+                    self.write_var(self.steps, after);
                 }
             }
         }
