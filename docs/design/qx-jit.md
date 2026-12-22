@@ -179,3 +179,12 @@ Cranelift가 지원하지 않는 머신에서는 `Jit::new`가 JIT 인스턴스�
 - 과금이 켜진 저장은 한도가 가까운 드문 경로가 저장까지 따로 한다(`store_through`). 두 경로를 저장 앞에서 합치면 `matmul`이 약 8% 느려졌다.
 - `double` 원소와 필드에 `int`를 저장할 때는 네이티브 코드가 넓힌다. `std.math.wrapping*`는 명령 하나다.
 - 테스트: `values_are_read_in_place_with_the_interpreters_results`, `moved_references_balance_in_native_code`, `wrapping_arithmetic_matches_the_interpreter`. 검증은 Windows에서만 했다.
+
+## 작은 함수 펼치기 (2026-12-23)
+
+- 순환문과 직접 재귀가 없고 일하는 명령이 40개 이하인 함수는 부르는 함수 안에 복사한 뒤 컴파일한다(`src/lang/jit/inline.rs`). IR을 복사하므로 원소 접근, 슬롯 캐시, 카운트 넘기기 같은 최적화가 호출 경계를 넘어 그대로 듣는다. 한 함수에 복사하는 양은 명령 600개, 겹치는 깊이는 여섯까지다. `println`이나 `std.math` 밖의 `std` 호출이 든 함수는 복사하지 않는다.
+- 호출이 있던 자리의 앞뒤에 `Inst::Enter`와 `Inst::Leave`를 둔다. 한 스텝 과금과 깊이 한도(`Q0405`)는 `Enter`가 진짜 호출과 같은 순서로 확인한다. 함수에 들어올 때의 깊이를 한 번 읽어 두고, 복사본 안에서는 겹친 수만큼 낮춘 한도와 비교한다. `Leave`는 결과를 옮기고 복사본의 참조 슬롯을 비운다.
+- 인자가 부르는 쪽 슬롯에서 바로 읽은 값이고 양쪽 모두 그 슬롯에 다시 쓰지 않으면, 복사본은 그 슬롯을 매개변수로 함께 쓴다. 배열과 구조체를 넘길 때 카운트를 올리고 내리지 않는다.
+- 참조가 든 함수는 부르는 쪽의 참조 변수가 `MAX_SSA_REFS`를 넘지 않을 때만 복사한다. 넘으면 모든 참조가 메모리로 내려가 오히려 느려진다.
+- 인터프리터는 복사본을 보지 않는다. `ir::Module`은 그대로이고 컴파일할 때만 복사본을 만든다.
+- 테스트: `small_calls_are_copied_into_their_callers`(결과, 오류 위치, 스텝 한도, 복사본 안의 깊이 한도, 참조 카운트).

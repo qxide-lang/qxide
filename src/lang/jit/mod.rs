@@ -17,6 +17,7 @@ use cranelift_module::{default_libcall_names, FuncId as ClId, Linkage, Module as
 use super::ast::{Arith, BinOp, FmtPiece, Num, Ty, UnOp};
 use super::diag::{Code, Diagnostic, Span};
 use super::interp::Value;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::ir::exec::{heap_inst, Native};
@@ -26,6 +27,7 @@ use super::msg;
 use super::pure;
 use super::stdlib::HostValue;
 
+mod inline;
 mod layout;
 #[cfg(test)]
 mod tests;
@@ -1126,7 +1128,9 @@ fn moved_regs(m: &Module, f: &Func, borrowed: &[bool]) -> Vec<bool> {
 fn inert(f: &Func, i: &Inst) -> bool {
     match i {
         Inst::Store { slot, .. } => ref_kind(f.slots[*slot as usize].ty).is_none(),
+        Inst::Leave { clear, .. } => clear.is_empty(),
         Inst::Charge { .. }
+        | Inst::Enter { .. }
         | Inst::Const { .. }
         | Inst::Load { .. }
         | Inst::Widen { .. }
@@ -1286,7 +1290,9 @@ fn defined(i: &Inst) -> Option<Reg> {
         | StdCall { dst, .. }
         | Call { dst, .. }
         | CallDyn { dst, .. } => Some(*dst),
+        Leave { result, .. } => result.map(|(dst, _)| dst),
         Charge { .. }
+        | Enter { .. }
         | Store { .. }
         | SetField { .. }
         | SetIndex { .. }
@@ -1305,9 +1311,14 @@ fn defined(i: &Inst) -> Option<Reg> {
 fn read_regs(i: &Inst) -> Vec<Reg> {
     use Inst::*;
     match i {
-        Charge { .. } | Const { .. } | Str { .. } | Load { .. } | Null { .. } | QAlloc { .. } => {
-            Vec::new()
-        }
+        Charge { .. }
+        | Const { .. }
+        | Str { .. }
+        | Load { .. }
+        | Null { .. }
+        | QAlloc { .. }
+        | Enter { .. }
+        | Leave { .. } => Vec::new(),
         Same { a, b, .. } => vec![*a, *b],
         Store { src, .. }
         | Widen { src, .. }
@@ -1797,7 +1808,7 @@ impl<'m> Jit<'m> {
     }
 
     // `id` and the functions it calls that are not compiled yet.
-    fn closure(&self, id: FuncId) -> Vec<FuncId> {
+    fn closure(&self, id: FuncId) -> Vec<(FuncId, Cow<'m, Func>)> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         let mut stack = vec![id];
@@ -1805,14 +1816,13 @@ impl<'m> Jit<'m> {
             if !seen.insert(f) || self.ids[f as usize].is_some() {
                 continue;
             }
-            out.push(f);
-            for i in self.ir.funcs[f as usize]
-                .blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-            {
+            // A function with every call of it copied (`inline`) needs no code of its own here.
+            let func = inline::expand(self.ir, f)
+                .map_or(Cow::Borrowed(&self.ir.funcs[f as usize]), Cow::Owned);
+            for i in func.blocks.iter().flat_map(|b| &b.insts) {
                 stack.extend(callees_of(self.ir, i));
             }
+            out.push((f, func));
         }
         out
     }
@@ -1823,7 +1833,7 @@ impl<'m> Jit<'m> {
             return Err("injected failure".into());
         }
         let batch = self.closure(id);
-        if batch.iter().any(|&f| !self.ok[f as usize]) {
+        if batch.iter().any(|(f, _)| !self.ok[*f as usize]) {
             return Err("calls a function that is not compiled".into());
         }
         let mut cl = self.cl.take().ok_or("no module")?;
@@ -1832,9 +1842,13 @@ impl<'m> Jit<'m> {
         r
     }
 
-    fn compile_batch(&mut self, cl: &mut JITModule, batch: &[FuncId]) -> Result<(), String> {
+    fn compile_batch(
+        &mut self,
+        cl: &mut JITModule,
+        batch: &[(FuncId, Cow<'m, Func>)],
+    ) -> Result<(), String> {
         let ptr = cl.target_config().pointer_type();
-        for &f in batch {
+        for &(f, _) in batch {
             let func = &self.ir.funcs[f as usize];
             let mut sig = cl.make_signature();
             sig.params.push(AbiParam::new(ptr));
@@ -1855,10 +1869,11 @@ impl<'m> Jit<'m> {
             self.ids[f as usize] = Some((body, entry));
         }
         let mut ctx = cl.make_context();
-        for &f in batch {
+        for (f, src) in batch {
+            let f = *f;
             let (body, entry) = self.ids[f as usize].ok_or("undeclared")?;
             ctx.func.signature = cl.declarations().get_function_decl(body).signature.clone();
-            self.body(cl, &mut ctx.func, f)?;
+            self.body(cl, &mut ctx.func, src)?;
             cl.define_function(body, &mut ctx)
                 .map_err(|e| format!("fn {}: {e:?}", self.ir.funcs[f as usize].name))?;
             cl.clear_context(&mut ctx);
@@ -1869,7 +1884,7 @@ impl<'m> Jit<'m> {
             cl.clear_context(&mut ctx);
         }
         cl.finalize_definitions().map_err(|e| e.to_string())?;
-        for &f in batch {
+        for &(f, _) in batch {
             let (_, entry) = self.ids[f as usize].ok_or("undeclared")?;
             let p = cl.get_finalized_function(entry);
             // SAFETY: `t{f}` was defined with the `Entry` signature in the default call
@@ -1903,10 +1918,9 @@ impl<'m> Jit<'m> {
         &mut self,
         cl: &mut JITModule,
         func: &mut cl::Function,
-        f: FuncId,
+        src: &Func,
     ) -> Result<(), String> {
         let ir = self.ir;
-        let src = &ir.funcs[f as usize];
         let mut callees = std::collections::HashMap::new();
         for inst in src.blocks.iter().flat_map(|b| &b.insts) {
             for callee in callees_of(ir, inst) {
@@ -1954,6 +1968,8 @@ impl<'m> Jit<'m> {
             heaps: &mut self.heaps,
             dyns: &mut self.dyns,
             ctx: cl::Value::from_u32(0),
+            depth: cl::Value::from_u32(0),
+            level: 0,
             err: cl::Block::from_u32(0),
             slots: Vec::new(),
             regs: Vec::new(),
@@ -2097,6 +2113,9 @@ struct Gen<'a, 'b> {
     heaps: &'a mut Vec<HeapSite>,
     dyns: &'a mut Vec<DynSite>,
     ctx: cl::Value,
+    // `ctx.depth` on entry, and how many copied calls (`inline`) the code being made is inside.
+    depth: cl::Value,
+    level: u32,
     // Returns status 1: a helper stored the diagnostic.
     err: cl::Block,
     slots: Vec<Variable>,
@@ -2150,6 +2169,8 @@ impl Gen<'_, '_> {
         self.steps = self.b.declare_var(types::I64);
         self.limit = self.b.declare_var(types::I64);
         self.load_budget();
+        let flags = MemFlagsData::trusted();
+        self.depth = self.b.ins().load(types::I64, flags, self.ctx, DEPTH);
         let refs = src
             .slots
             .iter()
@@ -2323,6 +2344,18 @@ impl Gen<'_, '_> {
             self.count(v, kind, true);
         }
         Ok(v)
+    }
+
+    // The value of `slot`, with its count if it is a reference: the slot is empty afterwards.
+    fn take(&mut self, slot: u32) -> cl::Value {
+        let var = self.slots[slot as usize];
+        let v = self.read_var(var);
+        if ref_kind(self.src.slots[slot as usize].ty).is_some() {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.write_var(var, zero);
+            self.live.remove(&slot);
+        }
+        v
     }
 
     // Empties a moved register, whose count now belongs to another value.
@@ -2588,6 +2621,26 @@ impl Gen<'_, '_> {
                 args,
                 span,
             } => self.call(*func, *dst, args, *span)?,
+            Inst::Enter { level, span } => {
+                self.go_deeper(*span);
+                self.level = *level;
+            }
+            Inst::Leave {
+                level,
+                clear,
+                result,
+            } => {
+                self.level = *level;
+                if let Some((dst, slot)) = result {
+                    let v = self.take(*slot);
+                    self.set(*dst, v)?;
+                }
+                for slot in clear.iter() {
+                    let kind = ref_kind(src.slots[*slot as usize].ty).ok_or("cleared slot")?;
+                    let v = self.take(*slot);
+                    self.count(v, kind, false);
+                }
+            }
             Inst::Upcast { dst, src: r } => {
                 let x = self.get(*r)?;
                 // An object as one of a class above it is the same word.
@@ -2958,14 +3011,29 @@ impl Gen<'_, '_> {
     // The start of a call: one step at the call, the depth limit, one level deeper, and the
     // argument words (`ctx` first), each reference retained for the callee.
     fn enter_call(&mut self, args: &[u32], span: Span) -> Result<Vec<cl::Value>, String> {
+        self.go_deeper(span);
+        let deeper = self
+            .b
+            .ins()
+            .iadd_imm_s(self.depth, i64::from(self.level) + 1);
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), deeper, self.ctx, DEPTH);
+        let mut vals = vec![self.ctx];
+        for a in args {
+            // The callee owns its reference arguments.
+            vals.push(self.give(*a)?);
+        }
+        Ok(vals)
+    }
+
+    // The step and the depth limit of a call.
+    fn go_deeper(&mut self, span: Span) {
         self.charge(1, vec![(1, span)]);
-        let flags = MemFlagsData::trusted();
-        let ctx = self.ctx;
-        let depth = self.b.ins().load(types::I64, flags, ctx, DEPTH);
         let deep = self.b.ins().icmp_imm_s(
             IntCC::UnsignedGreaterThanOrEqual,
-            depth,
-            MAX_CALL_DEPTH as i64,
+            self.depth,
+            MAX_CALL_DEPTH as i64 - i64::from(self.level),
         );
         self.fail_if(
             deep,
@@ -2975,23 +3043,13 @@ impl Gen<'_, '_> {
                 msg::recursion_limit(MAX_CALL_DEPTH),
             ),
         );
-        let deeper = self.b.ins().iadd_imm_s(depth, 1);
-        self.b.ins().store(flags, deeper, ctx, DEPTH);
-        let mut vals = vec![ctx];
-        for a in args {
-            // The callee owns its reference arguments.
-            vals.push(self.give(*a)?);
-        }
-        Ok(vals)
     }
 
     // The end of a call with status `st`: back one level, then the error path or the result.
     fn leave_call(&mut self, st: cl::Value, dst: u32) -> Result<(), String> {
         let flags = MemFlagsData::trusted();
         let ctx = self.ctx;
-        let depth = self.b.ins().load(types::I64, flags, ctx, DEPTH);
-        let back = self.b.ins().iadd_imm_s(depth, -1);
-        self.b.ins().store(flags, back, ctx, DEPTH);
+        self.b.ins().store(flags, self.depth, ctx, DEPTH);
         let cont = self.b.create_block();
         self.b.ins().brif(st, self.err, &[], cont, &[]);
         self.b.switch_to_block(cont);

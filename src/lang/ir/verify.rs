@@ -449,6 +449,7 @@ impl Checker<'_> {
                 }
                 self.want(*dst, callee.ret)?;
             }
+            Inst::Enter { .. } | Inst::Leave { .. } => return Err("a copied call".into()),
             Inst::IfBit { bit, then, els, .. } => {
                 self.want(*bit, IrTy::Bit)?;
                 self.block(*then)?;

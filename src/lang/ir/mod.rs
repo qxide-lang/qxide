@@ -422,6 +422,18 @@ pub enum Inst {
         args: Box<[Reg]>,
         span: Span,
     },
+    // Where the code of a call begins and ends that native code copied into its caller
+    // (jit/inline.rs), `level` calls deep after each. No lowered program has them. `Leave` empties
+    // the callee's slots `clear` and moves the result from its slot.
+    Enter {
+        level: u32,
+        span: Span,
+    },
+    Leave {
+        level: u32,
+        clear: Box<[SlotId]>,
+        result: Option<(Reg, SlotId)>,
+    },
     /// `if` on a measured bit: records the regions as conditional blocks of the circuit.
     /// Each region is a sub-graph entered at its block and left by `Term::RegionEnd`.
     IfBit {
@@ -845,6 +857,11 @@ impl Func {
                     format!("{} = call.dyn {method}({})", r(*dst), args.join(", "))
                 }
             }
+            Inst::Enter { level, .. } => format!("enter {level}"),
+            Inst::Leave { level, result, .. } => match result {
+                Some((dst, s)) => format!("{} = leave {level} {}", r(*dst), self.slot(*s)),
+                None => format!("leave {level}"),
+            },
             Inst::IfBit { bit, then, els, .. } => match els {
                 Some(e) => format!("if.bit {} then bb{then} else bb{e}", r(*bit)),
                 None => format!("if.bit {} then bb{then}", r(*bit)),

@@ -394,6 +394,9 @@ impl<'m> Exec<'m, '_, '_> {
                 let v = self.call(c, func, vals, *span)?;
                 fr.set(*dst, v);
             }
+            // Only native code has these.
+            Inst::Enter { span, .. } => return Err(internal(*span)),
+            Inst::Leave { .. } => {}
             Inst::IfBit {
                 bit,
                 then,

@@ -1695,3 +1695,98 @@ void main() {
         same(&whole, limits);
     }
 }
+
+// Small functions are copied into their callers (`inline`): results, diagnostics, every step-limit
+// position, the call-depth limit inside a copy, and reference counts stay those of real calls.
+#[test]
+fn small_calls_are_copied_into_their_callers() {
+    use super::super::array::ArrayData;
+    use std::cell::RefCell;
+    let src = "struct V { double x; double y; int[] tag; }
+double sq(double x) { return x * x; }
+double norm(V v) { return sq(v.x) + sq(v.y); }
+V add(V a, V b) { return new V(a.x + b.x, a.y + b.y, a.tag); }
+V half(V a) { a = add(a, a); a.x = a.x / 4.0; return a; }
+int grade(int n) { if n < 3 { return 0; } if n % 2 == 0 { return n / 2; } int[] t = {n, n + 1}; return t[1]; }
+int at(int[] a, int i) { return a[grade(i) % 3 + i / 50]; }
+int[] pick(int[] a, int[] b, boolean first) { if first { return a; } return b; }
+void bump(int[] a, int i) { if i > 5 { return; } a[i % 2] += i; }
+boolean even(int n) { if n == 0 { return true; } return odd(n - 1); }
+boolean odd(int n) { if n == 0 { return false; } return even(n - 1); }
+int three(int n) { return n + 1; }
+int two(int n) { return three(n) + 1; }
+int one(int n) { return two(n) + 1; }
+int down(int n) { if n == 0 { return one(0); } return down(n - 1); }
+double work(int[] a, int n, int bad) {
+    V v = new V(1.0, 2.0, a);
+    double s = 0.0;
+    for i in 0..n {
+        V w = half(add(v, v));
+        s += norm(w) + at(pick(a, w.tag, i % 2 == 0), i + bad) - sq(sq(0.5 * i));
+        bump(v.tag, i);
+        v = add(half(v), half(v));
+    }
+    return s;
+}
+void main() {
+    int[] a = {5, 6, 7};
+    println(\"{} {} {}\", work(a, 7, 0), a[0], a[1]);
+    println(\"{} {} {}\", down(DEPTH), even(9), odd(9));
+    println(\"{}\", work(a, 3, 150));
+}
+";
+    let at = |n: i32| src.replace("DEPTH", &n.to_string());
+    let whole = at(20).replace("    println(\"{}\", work(a, 3, 150));\n", "");
+    let out = same(&whole, Limits::CLI);
+    assert!(out.starts_with("ok\n"), "{out}");
+    assert!(same(&at(20), Limits::CLI).contains("Q0403"));
+    // The limit falls on `down`, `one`, `two`, `three` or nowhere.
+    let ends: Vec<bool> = (190..203)
+        .map(|n| same(&at(n), Limits::CLI).contains("Q0405"))
+        .collect();
+    assert!(!ends[0] && ends[12], "{ends:?}");
+
+    let m = module(&whole);
+    let id = |n: &str| m.index[n];
+    let calls = |f: &Func| {
+        let all = f.blocks.iter().flat_map(|b| &b.insts);
+        all.filter(|i| matches!(i, Inst::Call { .. })).count()
+    };
+    let copied = inline::expand(&m, id("work")).expect("small calls");
+    assert_eq!(calls(&copied), 0, "{:?}", copied.blocks);
+    // A recursive call stays a call, and so does one back into a function being copied.
+    assert_eq!(calls(&inline::expand(&m, id("down")).expect("`one`")), 1);
+    assert_eq!(calls(&inline::expand(&m, id("even")).expect("`odd`")), 1);
+    assert!(inline::expand(&m, id("three")).is_none());
+
+    let mut jit = Jit::new(&m).expect("Cranelift supports this machine");
+    assert!(jit.has(id("work")));
+    assert!(jit.entries[id("add") as usize].is_none());
+    let arr = Rc::new(RefCell::new(ArrayData::Int(vec![5, 6, 7])));
+    let args = |bad| vec![Value::Array(arr.clone()), Value::Int(4), Value::Int(bad)];
+    let steps = |n| Limits {
+        max_steps: n,
+        ..Limits::CLI
+    };
+    let short = whole.replace("a, 7, 0", "a, 3, 0");
+    let total = engine::with(Engine::Ast, || {
+        let mut host = super::super::stdlib::LogOnly::default();
+        let p = front(&short).unwrap();
+        let done = super::super::interp::elaborate(&p, &mut host, &Limits::CLI);
+        done.unwrap().usage.steps
+    });
+    let out = same(&short, steps(total));
+    assert!(out.starts_with("ok"), "{out}");
+    for max in (0..total).step_by(total as usize / 150) {
+        let limits = steps(max);
+        same(&short, limits);
+        for bad in [0, 150] {
+            let mut host = super::super::stdlib::LogOnly::default();
+            let mut machine = Machine::new(&mut host, &limits, m.layouts.clone());
+            let r = jit.call(id("work"), args(bad), &mut machine);
+            assert!(r.is_err() || max > 100);
+            drop((r, machine));
+            assert_eq!(Rc::strong_count(&arr), 1, "{max} {bad}");
+        }
+    }
+}
