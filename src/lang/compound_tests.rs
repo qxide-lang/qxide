@@ -49,6 +49,19 @@ fn compound_stores_agree_on_native_code() {
     assert!(WANT.iter().all(|w| out.contains(w)), "{out}");
 }
 
+#[test]
+fn zero_signs_and_powers_follow_java() {
+    let out = run("import std.math;
+void main() {
+    println(\"{} {} {} {}\", math.max(0.0, -0.0), math.max(-0.0, 0.0), math.min(0.0, -0.0), math.min(-0.0, 0.0));
+    println(\"{} {} {}\", math.max(-0.0, -0.0), math.min(-2.5, 3.0), math.max(-2.5, -2.5));
+    println(\"p{} {} {} {} {}\", math.powInt(-1, 4294967296L), math.powInt(-1, 4294967297L), math.powInt(1, 4294967296L), math.powInt(0, 0), math.powInt(0, 4294967296L));
+}");
+    for line in ["0.0 0.0 -0.0 -0.0", "-0.0 -2.5 -2.5", "p1 -1 1 1 0"] {
+        assert!(out.contains(line), "want {line}\n{out}");
+    }
+}
+
 // Many arrays and many instructions that can fail: compiling took nine seconds with 200 rows.
 // A regression makes the time grow with the square, so the bound is far from both.
 #[cfg(feature = "jit")]

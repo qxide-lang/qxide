@@ -141,11 +141,14 @@ pub fn math(function: &str, args: &[HostValue], span: Span) -> R<HostValue> {
         ("pow", 2) => d(x(0)?.powf(x(1)?)),
         ("atan2", 2) => d(x(0)?.atan2(x(1)?)),
         ("hypot", 2) => d(x(0)?.hypot(x(1)?)),
-        // Java `Math.min`/`max`: NaN if either argument is NaN.
+        // Java `Math.min`/`max`: NaN if either argument is NaN, and -0.0 is below 0.0.
         ("min", 2) => {
             let (a, b) = (x(0)?, x(1)?);
             d(if a.is_nan() || b.is_nan() {
                 f64::NAN
+            } else if a == b {
+                // Equal values differ at most in the sign of zero.
+                f64::from_bits(a.to_bits() | b.to_bits())
             } else {
                 a.min(b)
             })
@@ -154,6 +157,8 @@ pub fn math(function: &str, args: &[HostValue], span: Span) -> R<HostValue> {
             let (a, b) = (x(0)?, x(1)?);
             d(if a.is_nan() || b.is_nan() {
                 f64::NAN
+            } else if a == b {
+                f64::from_bits(a.to_bits() & b.to_bits())
             } else {
                 a.max(b)
             })
@@ -175,16 +180,13 @@ pub fn math(function: &str, args: &[HostValue], span: Span) -> R<HostValue> {
                     msg::negative_exponent(e),
                 ));
             }
-            let e = u32::try_from(e).unwrap_or(u32::MAX);
-            b.checked_pow(e)
-                .or(match b {
-                    // 0, 1 and -1 never overflow, whatever the exponent.
-                    0 | 1 => Some(b),
-                    -1 => Some(if e % 2 == 0 { 1 } else { -1 }),
-                    _ => None,
-                })
-                .map(HostValue::Int)
-                .ok_or_else(|| overflow(span))
+            // 0, 1 and -1 never overflow, whatever the exponent.
+            let power = match b {
+                -1 => Some(if e % 2 == 0 { 1 } else { -1 }),
+                0 | 1 if e > 0 => Some(b),
+                _ => b.checked_pow(u32::try_from(e).unwrap_or(u32::MAX)),
+            };
+            power.map(HostValue::Int).ok_or_else(|| overflow(span))
         }
         // Two's-complement arithmetic that wraps instead of stopping (hashes, PRNGs).
         ("wrappingAdd", 2) => Ok(HostValue::Int(n(0)?.wrapping_add(n(1)?))),
