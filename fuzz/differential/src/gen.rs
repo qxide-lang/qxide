@@ -104,6 +104,10 @@ struct Gen {
     // Functions below this index can be called.
     limit: usize,
     no_call: bool,
+    /// The function sums what it stored in `si` (integers) and `sf`, and gives that back.
+    sums: bool,
+    /// The statement that adds the last store to a sum.
+    after: Option<Stmt>,
     in_loop: bool,
     ret: Ty,
 }
@@ -142,6 +146,8 @@ pub fn program(seed: u64) -> Program {
         names: 0,
         limit: 0,
         no_call: false,
+        sums: false,
+        after: None,
         in_loop: false,
         ret: Ty::I32,
     };
@@ -227,7 +233,12 @@ impl Gen {
         let first = self.p.funs.len();
         for i in 0..1 + self.rng.below(3) {
             let ps = (0..1 + self.rng.below(3)).map(|_| self.prim()).collect();
-            let ret = self.prim();
+            // The wide types show a value that was not cut to its own type.
+            let ret = match self.rng.below(10) {
+                0..=2 => Ty::I64,
+                3..=6 => Ty::F64,
+                _ => self.prim(),
+            };
             self.fun(&format!("t{i}"), None, ps, ret, first + i);
         }
         self.vars = vec![Local {
@@ -273,8 +284,27 @@ impl Gen {
             });
         }
         let n = 2 + self.rng.below(5);
-        let mut body = self.stmts(n, 2);
-        let last = self.wide(&ret, 3);
+        let sums = [
+            ("si", Ty::I64, Kind::Int(0)),
+            ("sf", Ty::F64, Kind::Float(0.0)),
+        ];
+        self.sums = matches!(ret, Ty::I64 | Ty::F64) && self.rng.chance(80);
+        let mut body = Vec::new();
+        if self.sums {
+            for (n, t, zero) in &sums {
+                let x = e(t.clone(), zero.clone());
+                body.push(Stmt::Decl(n.to_string(), x, t.clone()));
+            }
+        }
+        body.extend(self.stmts(n, 2));
+        let mut last = self.wide(&ret, 3);
+        if std::mem::take(&mut self.sums) {
+            for (n, t, _) in &sums[..if ret == Ty::F64 { 2 } else { 1 }] {
+                let sum = e(t.clone(), Kind::Var(n.to_string()));
+                let both = promote(&last.ty, t);
+                last = e(both, Kind::Bin(Op::Add, Box::new(last), Box::new(sum)));
+            }
+        }
         body.push(Stmt::Return(last));
         self.p.funs.push(Fun {
             name: name.into(),
@@ -297,7 +327,12 @@ impl Gen {
 
     // The caller forgets the variables they declare, or not: a function's result can use them.
     fn stmts(&mut self, n: usize, depth: usize) -> Vec<Stmt> {
-        (0..n).map(|_| self.stmt(depth)).collect()
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(self.stmt(depth));
+            out.extend(self.after.take());
+        }
+        out
     }
 
     fn block(&mut self, depth: usize) -> Vec<Stmt> {
@@ -445,6 +480,15 @@ impl Gen {
             Stmt::Set(place, None, r)
         };
         self.no_call = outer;
+        if let (true, Stmt::Set(p, ..)) = (self.sums && t.is_num(), &out) {
+            let (n, st) = if t.is_int() {
+                ("si", Ty::I64)
+            } else {
+                ("sf", Ty::F64)
+            };
+            let sum = e(st, Kind::Var(n.into()));
+            self.after = Some(Stmt::Set(sum, Some(Op::Add), p.clone()));
+        }
         Some(out)
     }
 

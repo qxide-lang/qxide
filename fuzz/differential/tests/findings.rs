@@ -75,7 +75,7 @@ fn a_statement_can_start_with_new() {
 }
 
 // `numbers::lower` folds `-` of an integer literal in 64 bits, and the parser already made
-// `-2147483648` a literal: the result is no `int`. Found by seed 13868.
+// `-2147483648` a literal: the result is no `int`. Found by seeds 489 and 1056.
 #[test]
 #[ignore = "-(-2147483648) is 2147483648"]
 fn negating_the_smallest_int_literal_wraps() {
