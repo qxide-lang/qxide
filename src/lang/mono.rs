@@ -43,6 +43,8 @@ struct Mono<'a> {
     // The value structs (generic ones by their base), and the types whose copy function is used.
     values: HashSet<Ty>,
     copied: Vec<Ty>,
+    // The types whose store function is used.
+    stored: Vec<Ty>,
 }
 
 pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
@@ -96,6 +98,7 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         defaults: Vec::new(),
         values,
         copied: Vec::new(),
+        stored: Vec::new(),
     };
     // Concrete declarations may use instances too (`struct S { Pair<int, int> p; }`).
     let none = Subst::new();
@@ -135,7 +138,7 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         out.push(f);
     }
     m.check_defaults()?;
-    if !m.copied.is_empty() {
+    if !m.copied.is_empty() || !m.stored.is_empty() {
         let decls = m.structs.iter();
         let decls: HashMap<Ty, StructDecl> = decls
             .map(|s| (Ty::struct_named(&s.name.name), s.clone()))
@@ -144,6 +147,13 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         while let Some(t) = m.copied.pop() {
             if done.insert(t) {
                 out.extend(super::copies::function(t, &decls, &mut m.copied));
+            }
+        }
+        done.clear();
+        while let Some(t) = m.stored.pop() {
+            if done.insert(t) {
+                let f = super::copies::store_function(t, &decls, &mut m.stored);
+                out.extend(f);
             }
         }
     }
@@ -400,6 +410,23 @@ impl Mono<'_> {
     }
 
     fn stmt(&mut self, s: &mut Stmt, map: &Subst) -> R<()> {
+        self.stmt_parts(s, map)?;
+        let (Stmt::SetField { span, .. } | Stmt::SetIndex { span, .. }) = s else {
+            return Ok(());
+        };
+        let stores = &self.inferred.copies.stores;
+        if let Some(&slot) = stores.get(&(span.start, span.end)) {
+            let t = self.ty(slot, map, *span)?;
+            let base = t.generic_args().map_or(t, |(b, _)| b);
+            if self.values.contains(&base) {
+                self.stored.push(t);
+                super::copies::store(s, t);
+            }
+        }
+        Ok(())
+    }
+
+    fn stmt_parts(&mut self, s: &mut Stmt, map: &Subst) -> R<()> {
         match s {
             Stmt::Decl {
                 ty, ty_span, init, ..

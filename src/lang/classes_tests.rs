@@ -515,3 +515,39 @@ fn match_arms_do_not_share_null_checks() {
         assert!(out.contains(want), "{body}\n{out}");
     }
 }
+
+// A field or element of a value struct type is one place: a store that began, or a method that
+// runs on it, still means that place after another value was put there. The values are those of the
+// same program in C#.
+#[test]
+fn stores_reach_a_place_whose_value_was_replaced() {
+    prints(
+        "struct V { int x; int y; void swapped(E e) { e.pos = new V(50, 60); this.x += 1; } }
+struct W { V a; V b; int n; }
+struct Pair<T> { T first; T second; }
+class E { V pos; W w; V[] vs;
+    int reset() { this.pos = new V(50, 60); this.w = new W(new V(7, 8), new V(9, 10), 11); return 7; }
+    int set() { this.pos.x = this.reset(); return this.pos.x * 100 + this.pos.y; }
+    int add() { this.pos.x += this.reset(); return this.pos.x * 100 + this.pos.y; }
+    int deep() { this.w.b.y = this.reset(); return this.w.a.x * 1000 + this.w.b.x * 100 + this.w.b.y; } }
+E make() { V[] vs = {new V(1, 2), new V(3, 4)}; return new E(new V(1, 2), new W(new V(1, 2), new V(3, 4), 5), vs); }
+int swap(V[] a) { a[0] = new V(50, 60); return 7; }
+int elem() { V[] a = new V[1]; a[0].x = swap(a); return a[0].x * 100 + a[0].y; }
+int method() { E e = make(); e.pos.swapped(e); return e.pos.x * 100 + e.pos.y; }
+int apart() { E e = make(); V v = e.pos; e.pos = e.vs[1]; e.vs[1].x = 9; e.vs[0] = e.pos; e.pos.y = 8; v.x += 5; return v.x * 10000 + e.pos.x * 1000 + e.pos.y * 100 + e.vs[0].x * 10 + e.vs[0].y; }
+int nested() { E e = make(); W w = new W(new V(6, 6), new V(7, 7), 8); e.w = w; w.a.x = 1; e.w.a = e.w.b; e.w.b.x = 2; return e.w.a.x * 100 + e.w.b.x * 10 + w.a.x; }
+int moved(E e) { e.vs = new V[2]; return 1; }
+int order() { E e = make(); V[] old = e.vs; e.vs[moved(e)] = new V(40, 41); return old[1].x * 100 + e.vs[1].x; }
+<T> void put(T[] to, int i, T v) { to[i] = v; }
+int generic() { V[] a = {new V(1, 1), new V(2, 2)}; put(a, 0, a[1]); a[1].x = 5; int[] n = {1}; put(n, 0, 3); Pair<V> p = new Pair(a[0], a[1]); p.first = p.second; p.second.x = 6; return a[0].x * 1000 + n[0] * 100 + p.first.x * 10 + p.second.x; }
+void main() { println(\"<{} {} {} {} {}>\", make().set(), make().add(), make().deep(), elem(), method()); println(\"<{} {} {} {} {}>\", apart(), nested(), order(), generic(), 0); }",
+        &["<760 860 7907 760 5160>", "<63834 721 4000 2356 0>"],
+    );
+    reports(
+        "struct V { int x; } int f(int z) { return 1 / z; }",
+        &[
+            ("V[] a = new V[1]; a[3] = new V(f(0));", "Q0402"),
+            ("V[] a = new V[1]; a[3] = new V(f(1));", "Q0403"),
+        ],
+    );
+}

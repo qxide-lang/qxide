@@ -3371,7 +3371,19 @@ impl Checker {
                 return;
             }
         };
+        self.replaces(elem, op, span);
         self.store(elem, op, v, value);
+    }
+
+    // `place = v` for a value struct: `copies` needs to know the place's type.
+    fn replaces(&mut self, slot: Ty, op: Option<BinOp>, span: Span) {
+        if op.is_none()
+            && features::classes()
+            && (matches!(slot, Ty::Param(_)) || self.is_value(slot))
+        {
+            let stores = &mut self.inferred.copies.stores;
+            stores.insert((span.start, span.end), slot);
+        }
     }
 
     // The type `p.f` has, or `Q0226`.
@@ -3743,6 +3755,7 @@ impl Checker {
             let slot = numbers::key(&numbers::slot_marker(name));
             self.inferred.numbers.exprs.insert(slot, ft);
         }
+        self.replaces(ft, op, span);
         self.store(ft, op, v, value);
     }
 

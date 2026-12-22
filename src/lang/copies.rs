@@ -3,6 +3,10 @@
 // result) is copied. This pass marks those reads (`ExprKind::Copy`) where the checker saw a struct
 // or a type parameter; `mono` knows the type and calls a function that makes the copy, or drops
 // the mark. `p.pos.x`, `ps[i].move()` and `p.pos.x = v` only pass through a struct: no copy.
+//
+// A field or element of a value struct type keeps the same struct for as long as it exists, and
+// `p.pos = v` stores into its fields. So a `this`, or the `p.pos` of `p.pos.x = f()`, is still the
+// place in `p` after `f` stored another value there, as a C# reference to it is.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +19,8 @@ use super::{features, names, numbers};
 pub struct Copies {
     pub exprs: HashMap<numbers::Key, Ty>,
     pub binds: HashMap<(usize, usize), Ty>,
+    /// The type of the field or element of each `place = v` that may be a value struct's.
+    pub stores: HashMap<(usize, usize), Ty>,
 }
 
 pub fn mark(p: &mut Program, copies: &Copies) {
@@ -221,6 +227,152 @@ pub fn function(ty: Ty, structs: &HashMap<Ty, StructDecl>, more: &mut Vec<Ty>) -
         modern: false,
         constant: false,
     })
+}
+
+/// `#store:S(from, to)`, which gives the struct `to` the values of the fields of `from`.
+pub fn store_function(
+    ty: Ty,
+    structs: &HashMap<Ty, StructDecl>,
+    more: &mut Vec<Ty>,
+) -> Option<FnDecl> {
+    let span = Span::default();
+    let ident = |n: &str| Ident {
+        name: n.to_string(),
+        span,
+    };
+    let var = |n: &str| Expr {
+        kind: ExprKind::Var(n.to_string()),
+        span,
+    };
+    let stmts = structs.get(&ty)?.fields.iter().map(|f| {
+        let field = |of: &str| Expr {
+            kind: ExprKind::Field {
+                recv: Box::new(var(of)),
+                name: ident(&f.name.name),
+            },
+            span,
+        };
+        if structs.get(&f.ty).is_some_and(|s| s.value) {
+            more.push(f.ty);
+            return store_call(f.ty, field("from"), field("to"), span);
+        }
+        Stmt::SetField {
+            base: var("to"),
+            name: ident(&f.name.name),
+            op: None,
+            value: field("from"),
+            span,
+        }
+    });
+    let stmts = stmts.collect();
+    let param = |n: &str| Param {
+        consume: None,
+        inout: None,
+        name: ident(n),
+        ty,
+        ty_span: span,
+    };
+    Some(FnDecl {
+        public: None,
+        tparams: Vec::new(),
+        bounds: Vec::new(),
+        name: ident(&store_name(ty)),
+        params: vec![param("from"), param("to")],
+        ret: Ty::Void,
+        ret_span: span,
+        body: Block { stmts, close: span },
+        method: None,
+        mutating: None,
+        modern: false,
+        constant: false,
+    })
+}
+
+fn store_name(ty: Ty) -> String {
+    format!("#store:{}", ty.key_name())
+}
+
+fn store_call(ty: Ty, from: Expr, to: Expr, span: Span) -> Stmt {
+    Stmt::Expr(Expr {
+        kind: ExprKind::Call {
+            name: Ident {
+                name: store_name(ty),
+                span,
+            },
+            args: vec![from, to],
+        },
+        span,
+    })
+}
+
+/// Turns the statement `place = v`, whose place holds a value struct of type `ty`, into a call of
+/// `#store:S`. The parts of the place are evaluated first, then `v`, then `a[i]` with its check
+/// (JLS 15.26.1). `v` need not be copied: nothing runs between reading it and storing it.
+pub fn store(s: &mut Stmt, ty: Ty) {
+    let mut stmts = Vec::with_capacity(3);
+    // A variable of the function does not change while `v` is evaluated.
+    let mut keep = |name: &str, e: &mut Expr| {
+        let span = e.span;
+        let var = Expr {
+            kind: ExprKind::Var(name.to_string()),
+            span,
+        };
+        if matches!(e.kind, ExprKind::Var(_) | ExprKind::Int(_)) {
+            return e.clone();
+        }
+        stmts.push(Stmt::Decl {
+            ty: None,
+            ty_span: span,
+            name: Ident {
+                name: name.to_string(),
+                span,
+            },
+            is_final: true,
+            init: std::mem::replace(e, var.clone()),
+        });
+        var
+    };
+    let (place, value, span) = match s {
+        Stmt::SetField {
+            base,
+            name,
+            op: None,
+            value,
+            span,
+        } => {
+            let recv = Box::new(keep("#base", base));
+            let name = name.clone();
+            (ExprKind::Field { recv, name }, value, *span)
+        }
+        Stmt::SetIndex {
+            base,
+            index,
+            op: None,
+            value,
+            span,
+        } => {
+            let base = Box::new(keep("#base", base));
+            let index = Box::new(keep("#index", index));
+            (ExprKind::Index { base, index }, value, *span)
+        }
+        _ => return,
+    };
+    let mut from = std::mem::replace(
+        value,
+        Expr {
+            kind: ExprKind::Null,
+            span,
+        },
+    );
+    if let ExprKind::Call { name: f, args } = &mut from.kind {
+        if f.name == name(ty) {
+            if let Some(x) = args.pop() {
+                from = x;
+            }
+        }
+    }
+    stmts.push(store_call(ty, from, Expr { kind: place, span }, span));
+    *s = Stmt::Checked(Block { stmts, close: span });
 }
 
 pub fn name(ty: Ty) -> String {
