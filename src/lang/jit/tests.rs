@@ -1166,6 +1166,105 @@ void main() {
     assert!(same(src, Limits::CLI).contains("Q0403"));
 }
 
+// References that change hands at their last use (`moved_regs`) and enums built and read in place:
+// stores, arguments, results and payloads, values defined before a loop and used inside it, a value used
+// twice, and errors raised while a moved value is on its way. Every count comes back to one.
+#[test]
+fn moved_references_balance_in_native_code() {
+    use super::super::array::ArrayData;
+    use std::cell::RefCell;
+    let src = "enum T { Leaf, Node(T l, T r), Val(int[] xs, String s, int n, double d, boolean b) }
+struct S { T t; int[] xs; }
+T make(int[] a, String s, int n) {
+    if n == 0 { return T.Val(a, s, 3, 4, true); }
+    if n == 1 { return T.Leaf; }
+    return T.Node(make(a, s, n - 1), make(a, s, n - 2));
+}
+double sum(T t, int at) {
+    match t {
+        Leaf => { return 1.0; }
+        Node(l, r) => { return sum(l, at) + sum(r, at) + sum(l, at); }
+        Val(xs, s, n, d, b) => {
+            if b { return xs[at] + len(s) + n + d; }
+            return 0.0;
+        }
+    }
+}
+int[] pick(int[] a, int[] b) { return b; }
+double work(int[] a, String s, int at) {
+    double out = 0.0;
+    T kept = make(a, s, 4);
+    int[] same = pick(a, a);
+    for i in 0..3 {
+        S v = new S(kept, same);
+        v.t = make(v.xs, s + i, i);
+        T twice = T.Node(v.t, v.t);
+        out += sum(twice, at) + sum(kept, at);
+        same = pick(new int[1], v.xs);
+    }
+    return out;
+}
+void main() {
+    int[] a = {5, 6};
+    println(\"{}\", work(a, \"t\", 1));
+    println(\"{}\", work(a, \"t\", 2));
+}
+";
+    let m = module(src);
+    let mut jit = Jit::new(&m).expect("Cranelift supports this machine");
+    let id = |n: &str| m.index[n];
+    for f in ["make", "sum", "pick", "work"] {
+        assert!(jit.has(id(f)), "{f}");
+    }
+    let moved = |n: &str| {
+        let f = &m.funcs[id(n) as usize];
+        let r = moved_regs(&m, f, &borrowed_loads(f));
+        r.iter().filter(|x| **x).count()
+    };
+    assert!(moved("make") > 0 && moved("work") > 0);
+    let arr = Rc::new(RefCell::new(ArrayData::Int(vec![5, 6])));
+    let text: Rc<str> = Rc::from("t");
+    let mut host = super::super::stdlib::LogOnly::default();
+    let mut machine = Machine::new(&mut host, &Limits::CLI, m.layouts.clone());
+    let args = |last| {
+        vec![
+            Value::Array(arr.clone()),
+            Value::Str(text.clone()),
+            Value::Int(last),
+        ]
+    };
+    jit.call(id("work"), args(1), &mut machine).unwrap();
+    assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
+    let err = jit.call(id("work"), args(2), &mut machine).unwrap_err();
+    assert_eq!(err.code, Code::IndexOutOfBounds);
+    assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
+    let tree = jit.call(id("make"), args(3), &mut machine).unwrap();
+    let Value::Enum(root) = &tree else {
+        panic!("{tree:?}");
+    };
+    assert_eq!(Rc::strong_count(root), 1);
+    assert!(Rc::strong_count(&arr) > 1);
+    drop(tree);
+    assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
+    // The depth limit, the step limits and every engine's result.
+    let err = jit.call(id("make"), args(250), &mut machine).unwrap_err();
+    assert_eq!(err.code, Code::RecursionLimit);
+    assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
+    assert!(same(src, Limits::CLI).contains("Q0403"));
+    for max in (0..12_000).step_by(97) {
+        let small = Limits {
+            max_steps: max,
+            ..Limits::CLI
+        };
+        same(src, small);
+        let mut host = super::super::stdlib::LogOnly::default();
+        let mut machine = Machine::new(&mut host, &small, m.layouts.clone());
+        let _ = jit.call(id("work"), args(1), &mut machine);
+        drop(machine);
+        assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
+    }
+}
+
 // Interface values in native code (roadmap 3c): upcasts, calls through an interface on structs and
 // enums, interface-typed arrays, fields and `List` elements, run-time errors inside a dynamically
 // called method, every step-limit position, and balanced reference counts.

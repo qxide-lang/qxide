@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::mem::{offset_of, size_of};
 
 use super::super::interp::{value_tag, Value};
-use super::super::record::StructVal;
+use super::super::record::{EnumVal, StructVal};
 use super::{ARRAY, ENUM, NATIVE, STRUCT};
 
 /// Bytes from one `Value` of a buffer to the next.
@@ -21,6 +21,10 @@ pub const BOOL: i32 = 1;
 pub struct Layout {
     /// The fields buffer pointer in a `StructVal`.
     pub struct_fields: i32,
+    /// The payload buffer pointer in an `EnumVal`.
+    pub enum_fields: i32,
+    /// The variant (`u32`) in an `EnumVal`.
+    pub enum_tag: i32,
 }
 
 // Byte offset of the buffer pointer in a `Vec<Value>`.
@@ -50,6 +54,8 @@ impl Layout {
         let inner = cell.as_ptr() as usize - std::ptr::from_ref(&cell) as usize;
         Some(Layout {
             struct_fields: (offset_of!(StructVal, fields) + inner + ptr) as i32,
+            enum_fields: (offset_of!(EnumVal, fields) + ptr) as i32,
+            enum_tag: offset_of!(EnumVal, tag) as i32,
         })
     }
 }

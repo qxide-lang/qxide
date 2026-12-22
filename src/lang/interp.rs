@@ -95,9 +95,9 @@ pub struct Usage {
 #[derive(Debug, Clone)]
 #[repr(u8)]
 pub enum Value {
-    Int(i64),
-    Double(f64),
-    Bool(bool),
+    Int(i64) = value_tag::INT,
+    Double(f64) = value_tag::DOUBLE,
+    Bool(bool) = value_tag::BOOL,
     Str(Rc<str>),
     Bit(Bit),
     Bits(Rc<[Bit]>),
@@ -117,6 +117,9 @@ pub enum Value {
 
 /// The tag bytes native code compares with.
 pub mod value_tag {
+    pub const INT: u8 = 0;
+    pub const DOUBLE: u8 = 1;
+    pub const BOOL: u8 = 2;
     pub const ARRAY: u8 = 32;
     pub const STRUCT: u8 = 33;
     pub const NATIVE: u8 = 34;

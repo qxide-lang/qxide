@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use super::ir::exec::{heap_inst, Native};
 use super::ir::{Const, Func, FuncId, Inst, IrTy, Module, Reg, Term};
-use super::machine::{coerce, internal, Machine, MAX_CALL_DEPTH, R};
+use super::machine::{coerce, internal, Machine, MAX_CALL_DEPTH, R, STR_BYTE_STEPS};
 use super::msg;
 use super::pure;
 use super::stdlib::HostValue;
@@ -72,6 +72,8 @@ struct HeapSite {
     regs: Vec<(Reg, IrTy)>,
     dst: Option<(Reg, IrTy)>,
     span: Span,
+    // `qx_new`: which operands give their count to the new value (`moved_regs`).
+    moved: Vec<bool>,
 }
 
 // One `std.math` call of native code: the function and the IR types of its arguments.
@@ -501,6 +503,73 @@ extern "C" fn qx_heap(ctx: *mut Ctx, site: u32, ops: *const u64) -> u8 {
     0
 }
 
+// `new P(...)` and `E.V(...)` once charged and with operands of the declared types
+// (`builds_directly`): the new value's word, or 0 after an internal error. Operands marked `moved`
+// give up their count to it.
+extern "C" fn qx_new(ctx: *mut Ctx, site: u32, ops: *const u64) -> u64 {
+    use super::record::{EnumVal, StructVal};
+    // SAFETY: as in `qx_heap`.
+    let rt = unsafe { &mut *(*ctx).rt };
+    let s = unsafe { &(&*rt.heaps)[site as usize] };
+    let words = unsafe { std::slice::from_raw_parts(ops, s.regs.len()) };
+    let null = |(w, (_, t)): (&u64, &(Reg, IrTy))| is_ref(*t) && *w == 0;
+    if words.iter().zip(&s.regs).any(null) {
+        rt.err = Some(internal(s.span));
+        return 0;
+    }
+    let mut fields = Vec::with_capacity(words.len());
+    for ((w, (_, t)), moved) in words.iter().zip(&s.regs).zip(&s.moved) {
+        // SAFETY: nonzero words of the listed types; native code forgets the moved ones.
+        let v = unsafe {
+            if *moved {
+                take_word(*w, *t)
+            } else {
+                from_word(*w, *t)
+            }
+        };
+        fields.push(v.unwrap_or(Value::Unit));
+    }
+    match s.inst {
+        Inst::NewEnum {
+            ty: Ty::Enum(ty),
+            tag,
+            ..
+        } => Rc::into_raw(Rc::new(EnumVal { ty, tag, fields })) as u64,
+        Inst::NewStruct {
+            ty: Ty::Struct(ty), ..
+        } => Rc::into_raw(Rc::new(StructVal {
+            ty,
+            fields: std::cell::RefCell::new(fields),
+        })) as u64,
+        _ => {
+            rt.err = Some(internal(s.span));
+            0
+        }
+    }
+}
+
+// Whether `qx_new` can build the value of `i`: a struct or enum whose operands already have the
+// declared types, so nothing converts.
+fn builds_directly(m: &Module, f: &Func, i: &Inst) -> bool {
+    let (args, declared) = match i {
+        Inst::NewEnum { ty, tag, args, .. } => (args, m.layouts.payload(*ty, *tag)),
+        Inst::NewStruct { ty, args, .. } => (
+            args,
+            m.layouts
+                .fields(*ty)
+                .map(|l| l.iter().map(|(_, t)| *t).collect()),
+        ),
+        _ => return false,
+    };
+    declared.is_some_and(|d| {
+        d.len() == args.len()
+            && args
+                .iter()
+                .zip(d)
+                .all(|(r, t)| f.regs[*r as usize] == IrTy::of(t) && cl_ty(IrTy::of(t)).is_some())
+    })
+}
+
 // The address of element `i` of an `int` (`kind` 0), `double` (1) or `boolean` (2) array, for
 // native code to load or store the element itself; 0 when the index is out of bounds, the array
 // holds another element type or is borrowed, and native code takes `qx_heap`, which reports the
@@ -818,7 +887,8 @@ unsafe fn store_fast(
 }
 
 // Registers loaded from a slot (`Load`) only to be read by the next heap instruction that uses
-// them, as the array of `Index`, `SetIndex` or `Len` or the struct of `GetField` or `SetField`:
+// them, as the array of `Index`, `SetIndex` or `Len`, the struct of `GetField` or `SetField` or
+// the enum of `EnumTag` or `EnumField`:
 // one definition, one use later in the same block, and no `Store` to the slot in between. Such
 // a register borrows the slot's count of the value instead of taking one (a `qx_retain` and a
 // `qx_release` call less per access), since the slot keeps the value alive until the use and
@@ -898,6 +968,36 @@ fn use_counts(f: &Func) -> Vec<u32> {
     uses
 }
 
+// Registers that give their count away at their only use instead of taking another one: a
+// reference defined once and used once, later in the same block, by a store to a slot, as an
+// argument, as an operand of a new struct or enum, or as the result. Outside the instructions
+// between the two the register holds nothing.
+fn moved_regs(m: &Module, f: &Func, borrowed: &[bool]) -> Vec<bool> {
+    let uses = use_counts(f);
+    let mut defs = vec![0u32; f.regs.len()];
+    for r in f.blocks.iter().flat_map(|b| &b.insts).filter_map(defined) {
+        defs[r as usize] += 1;
+    }
+    let mut out = vec![false; f.regs.len()];
+    for b in &f.blocks {
+        for (k, i) in b.insts.iter().enumerate() {
+            let Some(d) = defined(i) else { continue };
+            let r = d as usize;
+            if ref_kind(f.regs[r]).is_none() || borrowed[r] || defs[r] != 1 || uses[r] != 1 {
+                continue;
+            }
+            out[r] = match b.insts[k + 1..].iter().find(|x| read_regs(x).contains(&d)) {
+                Some(Inst::Store { .. } | Inst::Call { .. }) => true,
+                // The receiver is unboxed into a new word.
+                Some(Inst::CallDyn { args, .. }) => args[0] != d,
+                Some(i) => builds_directly(m, f, i),
+                None => matches!(b.term, Term::Ret(Some(x)) if x == d),
+            };
+        }
+    }
+    out
+}
+
 fn borrowed_loads(f: &Func) -> Vec<bool> {
     let n = f.regs.len();
     let mut defs = vec![0u32; n];
@@ -935,7 +1035,9 @@ fn borrowed_loads(f: &Func) -> Vec<bool> {
                     Inst::Index { base, .. } | Inst::SetIndex { base, .. } => Some(*base),
                     Inst::SetField { base, .. } => Some(*base),
                     Inst::GetField { recv, .. } => Some(*recv),
-                    Inst::Len { src, .. } => Some(*src),
+                    Inst::Len { src, .. }
+                    | Inst::EnumTag { src, .. }
+                    | Inst::EnumField { src, .. } => Some(*src),
                     _ => None,
                 };
                 if read_regs(later).contains(dst) {
@@ -1255,7 +1357,7 @@ pub struct Jit<'m> {
     // Cranelift ids of each compiled function's body and of its entry trampoline.
     ids: Vec<Option<(ClId, ClId)>>,
     entries: Vec<Option<Entry>>,
-    helpers: [ClId; 16],
+    helpers: [ClId; 17],
     charges: Vec<ChargeSite>,
     fails: Vec<Diagnostic>,
     maths: Vec<MathSite>,
@@ -1326,6 +1428,7 @@ impl<'m> Jit<'m> {
         b.symbol("qx_elem_ref", qx_elem_ref as *const u8);
         b.symbol("qx_fields", qx_fields as *const u8);
         b.symbol("qx_elem_field", qx_elem_field as *const u8);
+        b.symbol("qx_new", qx_new as *const u8);
         let mut cl = JITModule::new(b);
         let ptr = cl.target_config().pointer_type();
         let mut sig = cl.make_signature();
@@ -1433,6 +1536,14 @@ impl<'m> Jit<'m> {
         let elem_field = cl
             .declare_function("qx_elem_field", Linkage::Import, &efsig)
             .ok()?;
+        let mut nsig = cl.make_signature();
+        nsig.params = vec![
+            AbiParam::new(ptr),
+            AbiParam::new(types::I32),
+            AbiParam::new(ptr),
+        ];
+        nsig.returns = vec![AbiParam::new(types::I64)];
+        let new = cl.declare_function("qx_new", Linkage::Import, &nsig).ok()?;
         Some(Jit {
             ir,
             cl: Some(cl),
@@ -1441,7 +1552,7 @@ impl<'m> Jit<'m> {
             entries: vec![None; ir.funcs.len()],
             helpers: [
                 charge, fail, fmod, math, heap, retain, release, upcast, unbox, dynf, elem, field,
-                span, elem_ref, fields, elem_field,
+                span, elem_ref, fields, elem_field, new,
             ],
             charges: Vec::new(),
             fails: Vec::new(),
@@ -1588,6 +1699,7 @@ impl<'m> Jit<'m> {
             }
         }
         let helpers = self.helpers.map(|h| cl.declare_func_in_func(h, func));
+        let borrowed = borrowed_loads(src);
         let g = Gen {
             config: cl.target_config(),
             b: FunctionBuilder::new(func, &mut self.fctx),
@@ -1610,6 +1722,7 @@ impl<'m> Jit<'m> {
             elem_ref: helpers[13],
             fields: helpers[14],
             elem_field: helpers[15],
+            new: helpers[16],
             charges: &mut self.charges,
             fails: &mut self.fails,
             maths: &mut self.maths,
@@ -1620,7 +1733,8 @@ impl<'m> Jit<'m> {
             slots: Vec::new(),
             regs: Vec::new(),
             owned: Vec::new(),
-            borrowed: borrowed_loads(src),
+            moved: moved_regs(ir, src, &borrowed),
+            borrowed,
             cache: std::collections::HashMap::new(),
             uses: use_counts(src),
             pending_sets: std::collections::HashMap::new(),
@@ -1746,6 +1860,7 @@ struct Gen<'a, 'b> {
     elem_ref: cl::FuncRef,
     fields: cl::FuncRef,
     elem_field: cl::FuncRef,
+    new: cl::FuncRef,
     charges: &'a mut Vec<ChargeSite>,
     fails: &'a mut Vec<Diagnostic>,
     maths: &'a mut Vec<MathSite>,
@@ -1758,9 +1873,11 @@ struct Gen<'a, 'b> {
     regs: Vec<Option<Variable>>,
     // Slots and registers holding reference words: each owns one count of its value, given up
     // when it is overwritten and when the function returns or fails.
-    owned: Vec<(Variable, u8)>,
+    owned: Vec<(Variable, u8, bool)>,
     // Registers that borrow the count of the slot they are loaded from (`borrowed_loads`).
     borrowed: Vec<bool>,
+    // Registers that give their count to their only use (`moved_regs`).
+    moved: Vec<bool>,
     cache: std::collections::HashMap<u32, SlotCache>,
     // How many instructions and terminators read each register.
     uses: Vec<u32>,
@@ -1799,7 +1916,7 @@ impl Gen<'_, '_> {
             self.b.def_var(v, zero);
             self.slots.push(v);
             if let Some(kind) = ref_kind(s.ty) {
-                self.owned.push((v, kind));
+                self.owned.push((v, kind, false));
             }
         }
         for (k, r) in src.regs.iter().enumerate() {
@@ -1815,7 +1932,7 @@ impl Gen<'_, '_> {
             if let (Some(v), Some(kind)) = (var, ref_kind(*r)) {
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.b.def_var(v, zero);
-                self.owned.push((v, kind));
+                self.owned.push((v, kind, self.moved[k]));
             }
             self.regs.push(var);
         }
@@ -1854,7 +1971,7 @@ impl Gen<'_, '_> {
             self.term(&blk.term, &blocks)?;
         }
         self.b.switch_to_block(self.err);
-        self.release_all();
+        self.release_all(true);
         let one = self.b.ins().iconst(types::I8, 1);
         self.b.ins().return_(&[one]);
         self.b.seal_all_blocks();
@@ -1883,13 +2000,35 @@ impl Gen<'_, '_> {
             self.b.def_var(var, v);
             return Ok(());
         }
-        if let Some(kind) = ref_kind(self.src.regs[r as usize]) {
-            let old = self.b.use_var(var);
-            self.b.def_var(var, v);
-            self.count(old, kind, false);
-        } else {
-            self.b.def_var(var, v);
+        match ref_kind(self.src.regs[r as usize]) {
+            // A moved register was emptied by its use.
+            Some(kind) if !self.moved[r as usize] => {
+                let old = self.b.use_var(var);
+                self.b.def_var(var, v);
+                self.count(old, kind, false);
+            }
+            _ => self.b.def_var(var, v),
         }
+        Ok(())
+    }
+
+    // The value of `r` with a count for whoever receives it: the register's own if this is its
+    // last use, else a new one.
+    fn give(&mut self, r: u32) -> Result<cl::Value, String> {
+        let v = self.get(r)?;
+        if self.moved[r as usize] {
+            self.forget(r)?;
+        } else if let Some(kind) = ref_kind(self.src.regs[r as usize]) {
+            self.count(v, kind, true);
+        }
+        Ok(v)
+    }
+
+    // Empties a moved register, whose count now belongs to another value.
+    fn forget(&mut self, r: u32) -> Result<(), String> {
+        let var = self.regs[r as usize].ok_or("unit register moved")?;
+        let zero = self.b.ins().iconst(types::I64, 0);
+        self.b.def_var(var, zero);
         Ok(())
     }
 
@@ -1928,10 +2067,14 @@ impl Gen<'_, '_> {
         self.b.switch_to_block(done);
     }
 
-    // Gives up the counts of every reference variable (when the function returns or fails).
-    fn release_all(&mut self) {
+    // Gives up the counts of every reference variable when the function returns or, with `failed`,
+    // fails: only then can a moved register still hold a count.
+    fn release_all(&mut self, failed: bool) {
         for k in 0..self.owned.len() {
-            let (var, kind) = self.owned[k];
+            let (var, kind, moved) = self.owned[k];
+            if moved && !failed {
+                continue;
+            }
             let v = self.b.use_var(var);
             self.count(v, kind, false);
         }
@@ -2048,10 +2191,9 @@ impl Gen<'_, '_> {
                 self.set(*dst, v)?;
             }
             Inst::Store { slot, src: r } => {
-                let v = self.get(*r)?;
+                let v = self.give(*r)?;
                 let var = self.slots[*slot as usize];
                 if let Some(kind) = ref_kind(src.slots[*slot as usize].ty) {
-                    self.count(v, kind, true);
                     let old = self.b.use_var(var);
                     self.b.def_var(var, v);
                     self.count(old, kind, false);
@@ -2150,7 +2292,8 @@ impl Gen<'_, '_> {
                 args,
                 span,
             } => self.math(name, *dst, args, *span)?,
-            i if self.elem(i)? => {}
+            i if self.elem(i)? || self.enum_read(i)? => {}
+            i if builds_directly(self.ir, src, i) => self.new_value(i)?,
             i => match heap_operands(i) {
                 Some((regs, dst, span)) => self.heap(i, regs, dst, span)?,
                 None => return Err(format!("unsupported instruction {i:?}")),
@@ -2336,12 +2479,8 @@ impl Gen<'_, '_> {
         self.b.ins().store(flags, deeper, ctx, DEPTH);
         let mut vals = vec![ctx];
         for a in args {
-            let v = self.get(*a)?;
             // The callee owns its reference arguments.
-            if let Some(kind) = ref_kind(self.src.regs[*a as usize]) {
-                self.count(v, kind, true);
-            }
-            vals.push(v);
+            vals.push(self.give(*a)?);
         }
         Ok(vals)
     }
@@ -2992,15 +3131,108 @@ impl Gen<'_, '_> {
         Ok(true)
     }
 
-    // An instruction on reference values through `qx_heap`: the operand words in a stack slot,
-    // the defined register (owned) from `ctx.ret`.
-    fn heap(
-        &mut self,
-        i: &Inst,
-        regs: Vec<Reg>,
-        dst: Option<Reg>,
-        span: Span,
-    ) -> Result<(), String> {
+    // The variant of an enum value and its payload fields, read in place. A null word or a payload
+    // of another type goes to `qx_heap`; `false` for any other instruction.
+    fn enum_read(&mut self, i: &Inst) -> Result<bool, String> {
+        let Some(l) = self.layout else {
+            return Ok(false);
+        };
+        // The register read and defined, the payload index, its tag byte and offset.
+        let (from, dst, field) = match i {
+            Inst::EnumTag { dst, src, .. } => (*src, *dst, None),
+            Inst::EnumField {
+                dst, src, index, ..
+            } => {
+                use super::interp::value_tag as tags;
+                let t = self.src.regs[*dst as usize];
+                let (tag, at) = match (t, ref_kind(t).and_then(layout::tag)) {
+                    (IrTy::I64, _) => (tags::INT, layout::WORD),
+                    (IrTy::F64, _) => (tags::DOUBLE, layout::WORD),
+                    (IrTy::Bool, _) => (tags::BOOL, layout::BOOL),
+                    (_, Some(tag)) => (tag, layout::WORD),
+                    _ => return Ok(false),
+                };
+                (*src, *dst, Some((*index, tag, at)))
+            }
+            _ => return Ok(false),
+        };
+        let (regs, d, span) = heap_operands(i).ok_or("enum operands")?;
+        let flags = MemFlagsData::trusted();
+        let w = self.get(from)?;
+        let (live, slow, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.ins().brif(w, live, &[], slow, &[]);
+        self.b.switch_to_block(live);
+        let v = match field {
+            None => self.b.ins().uload32(flags, w, l.enum_tag),
+            Some((index, tag, at)) => {
+                let buf = self.b.ins().load(types::I64, flags, w, l.enum_fields);
+                let off = i64::from(index) * layout::VALUE_BYTES;
+                let p = self.b.ins().iadd_imm_s(buf, off);
+                let t = self.b.ins().uload8(types::I32, flags, p, 0);
+                let same = self.b.ins().icmp_imm_u(IntCC::Equal, t, i64::from(tag));
+                let fast = self.b.create_block();
+                self.b.ins().brif(same, fast, &[], slow, &[]);
+                self.b.switch_to_block(fast);
+                let t = self.src.regs[dst as usize];
+                match ref_kind(t) {
+                    Some(kind) => {
+                        let v = self.reference(p);
+                        self.count(v, kind, true);
+                        v
+                    }
+                    None => {
+                        let ct = cl_ty(t).ok_or("payload type")?;
+                        self.b.ins().load(ct, flags, p, at)
+                    }
+                }
+            }
+        };
+        self.set(dst, v)?;
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(slow);
+        self.heap(i, regs, d, span)?;
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok(true)
+    }
+
+    // `new P(...)` or `E.V(...)` through `qx_new`, charged first like `Machine::charge_struct`.
+    fn new_value(&mut self, i: &Inst) -> Result<(), String> {
+        let (regs, dst, span) = heap_operands(i).ok_or("new operands")?;
+        let dst = dst.ok_or("new result")?;
+        let steps = regs.len() as u64 * layout::VALUE_BYTES as u64 * STR_BYTE_STEPS;
+        if steps > 0 {
+            self.charge(steps, vec![(steps, span)]);
+        }
+        let (addr, tys) = self.operands(&regs)?;
+        self.heaps.push(HeapSite {
+            inst: i.clone(),
+            regs: tys,
+            dst: None,
+            span,
+            moved: regs.iter().map(|r| self.moved[*r as usize]).collect(),
+        });
+        let site = self.heaps.len() - 1;
+        let site = self.b.ins().iconst(types::I32, site as i64);
+        let call = self.b.ins().call(self.new, &[self.ctx, site, addr]);
+        let v = self.b.inst_results(call)[0];
+        let made = self.b.create_block();
+        self.b.ins().brif(v, made, &[], self.err, &[]);
+        self.b.switch_to_block(made);
+        for r in regs {
+            if self.moved[r as usize] {
+                self.forget(r)?;
+            }
+        }
+        self.set(dst, v)
+    }
+
+    // The words of `regs` in a new stack slot: its address, and the registers with their types.
+    fn operands(&mut self, regs: &[Reg]) -> Result<(cl::Value, Vec<(Reg, IrTy)>), String> {
         let slot = self.b.create_sized_stack_slot(cl::StackSlotData::new(
             cl::StackSlotKind::ExplicitSlot,
             8 * regs.len().max(1) as u32,
@@ -3019,19 +3251,33 @@ impl Gen<'_, '_> {
             self.b.ins().stack_store(ptr, w, slot, 8 * k as i32);
             tys.push((*r, t));
         }
+        let ptr = self.config.pointer_type();
+        let addr = self.b.ins().stack_addr(ptr, slot, 0);
+        Ok((addr, tys))
+    }
+
+    // An instruction on reference values through `qx_heap`: the operand words in a stack slot,
+    // the defined register (owned) from `ctx.ret`.
+    fn heap(
+        &mut self,
+        i: &Inst,
+        regs: Vec<Reg>,
+        dst: Option<Reg>,
+        span: Span,
+    ) -> Result<(), String> {
+        let (addr, tys) = self.operands(&regs)?;
         let dst = dst.map(|d| (d, self.src.regs[d as usize]));
         self.heaps.push(HeapSite {
             inst: i.clone(),
             regs: tys,
             dst,
             span,
+            moved: Vec::new(),
         });
         let site = self
             .b
             .ins()
             .iconst(types::I32, (self.heaps.len() - 1) as i64);
-        let ptr = self.config.pointer_type();
-        let addr = self.b.ins().stack_addr(ptr, slot, 0);
         self.store_budget();
         let call = self.b.ins().call(self.heap, &[self.ctx, site, addr]);
         let st = self.b.inst_results(call)[0];
@@ -3064,16 +3310,13 @@ impl Gen<'_, '_> {
             }
             Term::Ret(r) => {
                 if let Some(r) = r {
-                    let v = self.get(*r)?;
                     // The caller gets its own count of a returned reference.
-                    if let Some(kind) = ref_kind(self.src.regs[*r as usize]) {
-                        self.count(v, kind, true);
-                    }
+                    let v = self.give(*r)?;
                     self.b
                         .ins()
                         .store(MemFlagsData::trusted(), v, self.ctx, RET);
                 }
-                self.release_all();
+                self.release_all(false);
                 self.store_budget();
                 let zero = self.b.ins().iconst(types::I8, 0);
                 self.b.ins().return_(&[zero]);
