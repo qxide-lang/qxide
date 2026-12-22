@@ -382,7 +382,9 @@ impl Lower<'_> {
             }
             ExprKind::Field { recv: x, .. }
             | ExprKind::Try { expr: x, .. }
+            | ExprKind::NonNull { expr: x }
             | ExprKind::Inout { expr: x } => self.expr(x),
+            ExprKind::Null => {}
             ExprKind::Lambda { body, .. } => self.block(body),
             ExprKind::NewArray { dims: xs, .. } | ExprKind::ArrayLit { elems: xs, .. } => {
                 for x in xs {

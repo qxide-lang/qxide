@@ -370,7 +370,9 @@ impl<'p, 'a> FnLower<'p, 'a> {
             let dst = self.reg(IrTy::F64);
             self.emit(Inst::Widen { dst, src: r });
             dst
-        } else if matches!(want, IrTy::Iface(_)) && matches!(have, IrTy::Struct(_) | IrTy::Enum(_))
+        } else if (matches!(want, IrTy::Iface(_))
+            && matches!(have, IrTy::Struct(_) | IrTy::Enum(_)))
+            || (matches!(want, IrTy::Opt(_)) && have != want)
         {
             let dst = self.reg(want);
             self.emit(Inst::Upcast { dst, src: r });
@@ -483,7 +485,8 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 | IrTy::Struct(_)
                 | IrTy::Enum(_)
                 | IrTy::Iface(_)
-                | IrTy::Native(_)) => t,
+                | IrTy::Native(_)
+                | IrTy::Opt(_)) => t,
                 _ => IrTy::I64,
             },
         };
@@ -1011,6 +1014,25 @@ impl<'p, 'a> FnLower<'p, 'a> {
             ExprKind::Try { expr, .. } => self.try_expr(expr, e.span),
             // `values::lower` removes `inout` markers; an argument is its place.
             ExprKind::Inout { expr } => self.expr(expr),
+            ExprKind::Null => {
+                let dst = self.reg(IrTy::of(Ty::null()));
+                self.emit(Inst::Null { dst });
+                dst
+            }
+            ExprKind::NonNull { expr } => {
+                let src = self.expr(expr);
+                let IrTy::Opt(id) = self.ty(src) else {
+                    return src;
+                };
+                let inner = Ty::Opt(id).opt().unwrap_or(Ty::Error);
+                let dst = self.reg(IrTy::of(inner));
+                self.emit(Inst::NonNull {
+                    dst,
+                    src,
+                    span: e.span,
+                });
+                dst
+            }
             ExprKind::Lambda { .. } => unreachable!("`lambdas::lift` removes lambdas"),
             ExprKind::ArrayLit { ty, elems } => {
                 let elems: Box<[Reg]> = elems.iter().map(|x| self.expr(x)).collect();
@@ -1190,6 +1212,12 @@ impl<'p, 'a> FnLower<'p, 'a> {
             Float,
             Bool,
             Dyn,
+        }
+        if matches!(op, Same | NotSame) {
+            let dst = self.reg(IrTy::Bool);
+            let (a, b) = (l, r);
+            self.emit(Inst::Same { op, dst, a, b });
+            return dst;
         }
         let (lt, rt) = (self.ty(l), self.ty(r));
         let cmp = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);

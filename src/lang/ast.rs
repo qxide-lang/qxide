@@ -16,6 +16,7 @@ pub struct TyId(u32);
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     Array(Ty),
+    Opt(Ty),
     Named(String),
     Param(String),
     // `List`, `Map<String, int>`: built-in types and their instances, apart from any program
@@ -104,6 +105,8 @@ pub enum Ty {
     Iface(TyId),
     // `List<int>`, `Map<String, int>`, `Random`: built-in reference types (src/lang/native.rs).
     Native(TyId),
+    // `Body?`: a reference or `null` (docs/design/classes.md).
+    Opt(TyId),
 }
 
 impl Ty {
@@ -112,6 +115,36 @@ impl Ty {
         let name = format!("{}[]", elem.key_name());
         let modern = format!("{}[]", elem.modern_name());
         Ty::Array(intern_as(Key::Array(elem), Some(elem), name, Some(modern)))
+    }
+
+    /// `t?`: `t` or `null`.
+    pub fn opt_of(t: Ty) -> Ty {
+        let name = format!("{}?", t.key_name());
+        let modern = format!("{}?", t.modern_name());
+        Ty::Opt(intern_as(Key::Opt(t), Some(t), name, Some(modern)))
+    }
+
+    /// The type of `null` itself, which any `T?` takes.
+    pub fn null() -> Ty {
+        let t = Ty::Error;
+        Ty::Opt(intern_as(Key::Opt(t), Some(t), "null".to_string(), None))
+    }
+
+    /// `T` of `T?`.
+    pub fn opt(self) -> Option<Ty> {
+        match self {
+            Ty::Opt(TyId(i)) => types().entries.get(i as usize).and_then(|(e, ..)| *e),
+            _ => None,
+        }
+    }
+
+    /// The type without the arrays and `?` around it.
+    pub fn innermost(self) -> Ty {
+        let mut t = self;
+        while let Some(e) = t.elem().or_else(|| t.opt()) {
+            t = e;
+        }
+        t
     }
 
     /// The type of the `struct` named `name`.
@@ -189,6 +222,10 @@ impl Ty {
                 Some(e) => Ty::array_of(e.subst(f)),
                 None => self,
             },
+            Ty::Opt(_) => match self.opt() {
+                Some(e) => Ty::opt_of(e.subst(f)),
+                None => self,
+            },
             _ => match self.generic_args() {
                 Some((base, args)) => {
                     let args: Vec<Ty> = args.iter().map(|a| a.subst(f)).collect();
@@ -204,6 +241,7 @@ impl Ty {
         match self {
             Ty::Param(_) => true,
             Ty::Array(_) => self.elem().is_some_and(Ty::has_param),
+            Ty::Opt(_) => self.opt().is_some_and(Ty::has_param),
             Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_) | Ty::Native(_) => self
                 .generic_args()
                 .is_some_and(|(_, a)| a.iter().any(|t| t.has_param())),
@@ -215,6 +253,7 @@ impl Ty {
     pub fn size(self) -> usize {
         match self {
             Ty::Array(_) => 1 + self.elem().map_or(0, Ty::size),
+            Ty::Opt(_) => 1 + self.opt().map_or(0, Ty::size),
             Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_) | Ty::Native(_) => {
                 1 + self
                     .generic_args()
@@ -251,6 +290,7 @@ impl Ty {
                 | Ty::Param(_)
                 | Ty::Iface(_)
                 | Ty::Native(_)
+                | Ty::Opt(_)
         )
     }
 
@@ -270,7 +310,8 @@ impl Ty {
             | Ty::Enum(TyId(i))
             | Ty::Param(TyId(i))
             | Ty::Iface(TyId(i))
-            | Ty::Native(TyId(i)) => types()
+            | Ty::Native(TyId(i))
+            | Ty::Opt(TyId(i)) => types()
                 .entries
                 .get(i as usize)
                 .map_or("{error}", |(_, n, m)| if modern { *m } else { *n }),
@@ -291,7 +332,8 @@ impl Ty {
             | Ty::Enum(_)
             | Ty::Param(_)
             | Ty::Iface(_)
-            | Ty::Native(_) => self.entry_name(true),
+            | Ty::Native(_)
+            | Ty::Opt(_) => self.entry_name(true),
             _ => self.key_name(),
         }
     }
@@ -305,7 +347,8 @@ impl Ty {
             | Ty::Enum(_)
             | Ty::Param(_)
             | Ty::Iface(_)
-            | Ty::Native(_) => self.entry_name(false),
+            | Ty::Native(_)
+            | Ty::Opt(_) => self.entry_name(false),
             Ty::I32 => "int:32",
             Ty::I16 => "int:16",
             Ty::I8 => "int:8",
@@ -505,6 +548,8 @@ pub struct Variant {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub name: Ident,
+    // `class` of `--experimental classes`: a shared object; its fields may lead back to it.
+    pub class: bool,
     // Type parameters (`<A, B>`), empty for an ordinary struct.
     pub params: Vec<Ident>,
     // `implements Shape, Ordered<Money>`: the interfaces and where each is written.
@@ -700,6 +745,9 @@ pub enum UnOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
+    // `==` and `!=` of references and `null`: the same object? `nulls::lower` makes them.
+    Same,
+    NotSame,
     Add,
     Sub,
     Mul,
@@ -821,6 +869,11 @@ pub enum ExprKind {
     NewStruct {
         ty: Ty,
         args: Vec<Expr>,
+    },
+    // `null`, and `x!`: the value of a `T?`, which must not be `null` (`Q0423`).
+    Null,
+    NonNull {
+        expr: Box<Expr>,
     },
     // `(x, y) -> x * y` (`value`: the body is `return x * y;`) or `() -> { ... }` of the 2026
     // edition; `lambdas::lift` removes it after the check.

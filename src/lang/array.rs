@@ -124,6 +124,7 @@ impl Machine<'_> {
                 let inner = ty.elem().ok_or_else(|| internal(span))?;
                 Value::Array(Rc::new(RefCell::new(empty(inner))))
             }
+            Ty::Opt(_) => Value::Unit,
             Ty::Struct(_) => self.default_struct(ty, span)?,
             Ty::Enum(_) => self.default_enum(ty, span)?,
             Ty::Native(_) => self.default_native(ty, span)?,

@@ -20,6 +20,9 @@ pub enum Tok {
     Final,
     Var,
     Struct,
+    // `class` and `null`: keywords only with `--experimental classes`.
+    Class,
+    Null,
     Enum,
     Match,
     Consume,
@@ -98,6 +101,8 @@ impl Tok {
             Final => "final",
             Var => "var",
             Struct => "struct",
+            Class => "class",
+            Null => "null",
             Enum => "enum",
             Match => "match",
             Consume => "consume",
@@ -325,6 +330,8 @@ pub fn lex_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Span>), Diagnosti
             match word {
                 "final" => Tok::Final,
                 "struct" => Tok::Struct,
+                "class" if modern && features::classes() => Tok::Class,
+                "null" if modern && features::classes() => Tok::Null,
                 "enum" => Tok::Enum,
                 "match" => Tok::Match,
                 "var" => Tok::Var,

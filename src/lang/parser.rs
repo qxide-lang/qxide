@@ -59,7 +59,7 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
                 depth = depth.saturating_sub(1);
                 continue;
             }
-            Tok::Struct if depth == 0 => &mut structs,
+            Tok::Struct | Tok::Class if depth == 0 => &mut structs,
             Tok::Enum if depth == 0 => &mut enums,
             Tok::Ident(w) if depth == 0 && w == INTERFACE => &mut ifaces,
             _ => continue,
@@ -121,7 +121,7 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
                 msg::misplaced_import(),
             ));
         }
-        if p.peek() == &Tok::Struct {
+        if matches!(p.peek(), Tok::Struct | Tok::Class) {
             structs.push(p.struct_decl()?);
         } else if p.peek() == &Tok::Enum {
             enums.push(p.enum_decl()?);
@@ -348,17 +348,33 @@ impl Parser {
                     end = close;
                 }
                 // `int[]`, `double[][]`: each `[]` wraps the type in an array.
-                while self.peek() == &Tok::LBracket && self.peek_at(1) == &Tok::RBracket {
-                    self.enter()?;
-                    self.bump();
-                    end = self.bump().span;
-                    t = Ty::array_of(t);
+                // `Body?`: or `null`.
+                let mut wraps = 0;
+                loop {
+                    if self.peek() == &Tok::LBracket && self.peek_at(1) == &Tok::RBracket {
+                        self.enter()?;
+                        self.bump();
+                        end = self.bump().span;
+                        t = Ty::array_of(t);
+                    } else if self.at_nullable() {
+                        self.enter()?;
+                        end = self.bump().span;
+                        t = Ty::opt_of(t);
+                    } else {
+                        break;
+                    }
+                    wraps += 1;
                 }
-                self.depth -= array_depth(t);
+                self.depth -= wraps;
                 Ok((t, span.to(end)))
             }
             t => Err(self.unexpected(msg::expected_type(&t.describe()))),
         }
+    }
+
+    // The `?` of a type, with `--experimental classes`.
+    fn at_nullable(&self) -> bool {
+        self.peek() == &Tok::Question && features::modern() && features::classes()
     }
 
     // `<int, String>`: type arguments, through the closing `>`.
@@ -861,7 +877,7 @@ impl Parser {
     // `struct Name<A, B> implements I { Type field; ... Ret method(...) { ... } ... }`: fields
     // and methods, in any order.
     fn struct_decl(&mut self) -> PResult<StructDecl> {
-        self.bump();
+        let class = self.bump().tok == Tok::Class;
         let name = self.name()?;
         let params = self.type_params()?;
         self.tparams = params.iter().map(|p| p.name.clone()).collect();
@@ -884,6 +900,7 @@ impl Parser {
         self.tparams.clear();
         Ok(StructDecl {
             name,
+            class,
             params,
             implements,
             fields,
@@ -1083,6 +1100,14 @@ impl Parser {
         })
     }
 
+    // `Body? x =` or `Body?[] xs =`: `e?` as a statement never goes on like that.
+    fn at_nullable_decl(&self) -> bool {
+        features::classes()
+            && features::modern()
+            && self.peek_at(1) == &Tok::Question
+            && matches!(self.peek_at(2), Tok::Ident(_) | Tok::LBracket)
+    }
+
     fn block(&mut self) -> PResult<Block> {
         self.enter()?;
         self.expect(Tok::LBrace)?;
@@ -1095,6 +1120,7 @@ impl Parser {
                 // `Type[]`.
                 Tok::Ident(n)
                     if matches!(self.peek_at(1), Tok::Ident(_))
+                        || self.at_nullable_decl()
                         || (self.peek_at(1) == &Tok::LBracket
                             && self.peek_at(2) == &Tok::RBracket)
                         || (self.peek_at(1) == &Tok::Lt
@@ -1557,6 +1583,14 @@ impl Parser {
                     },
                     span,
                 };
+            } else if self.peek() == &Tok::Bang && features::modern() && features::classes() {
+                self.enter()?;
+                grown += 1;
+                let span = e.span.to(self.bump().span);
+                e = Expr {
+                    kind: ExprKind::NonNull { expr: Box::new(e) },
+                    span,
+                };
             } else if self.peek() == &Tok::Question {
                 let op = self.bump().span;
                 let span = e.span.to(op);
@@ -1628,6 +1662,13 @@ impl Parser {
                 )
             }
             Tok::LParen | Tok::Ident(_) if self.at_lambda() => return self.lambda(),
+            Tok::Null => {
+                self.bump();
+                return Ok(Expr {
+                    kind: ExprKind::Null,
+                    span,
+                });
+            }
             Tok::LParen => {
                 self.bump();
                 let e = self.expr()?;

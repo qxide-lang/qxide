@@ -165,10 +165,8 @@ impl Mono<'_> {
     // Creates the declarations of the instance types `t` mentions.
     fn need(&mut self, t: Ty, at: Span) -> R<()> {
         let mut stack = vec![t];
-        while let Some(mut t) = stack.pop() {
-            while let Some(e) = t.elem() {
-                t = e;
-            }
+        while let Some(t) = stack.pop() {
+            let t = t.innermost();
             // `List<T>` and `Map<K, V>` declare nothing themselves, but their type arguments
             // and the `Option` their `get`, `pop` and `remove` return are needed.
             if let Some((base, args)) = super::native::kind(t) {
@@ -284,7 +282,7 @@ impl Mono<'_> {
                 Ty::Iface(_) => false,
                 Ty::Struct(_) => s
                     .get(&t)
-                    .is_none_or(|x| x.fields.iter().all(|f| ok(f.ty, s, e, d + 1))),
+                    .is_none_or(|x| !x.class && x.fields.iter().all(|f| ok(f.ty, s, e, d + 1))),
                 Ty::Enum(_) => e.get(&t).is_none_or(|x| {
                     x.variants
                         .first()
@@ -507,7 +505,8 @@ impl Mono<'_> {
                 }
                 self.exprs(elems, map)
             }
-            ExprKind::Inout { expr } => self.expr(expr, map),
+            ExprKind::NonNull { expr } | ExprKind::Inout { expr } => self.expr(expr, map),
+            ExprKind::Null => Ok(()),
             // `lambdas::lift` runs first.
             ExprKind::Lambda { .. } => Ok(()),
         }

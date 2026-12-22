@@ -1144,6 +1144,9 @@ fn defined(i: &Inst) -> Option<Reg> {
         | Str { dst, .. }
         | Load { dst, .. }
         | Widen { dst, .. }
+        | Null { dst }
+        | NonNull { dst, .. }
+        | Same { dst, .. }
         | Upcast { dst, .. }
         | IntOp { dst, .. }
         | FloatOp { dst, .. }
@@ -1190,9 +1193,13 @@ fn defined(i: &Inst) -> Option<Reg> {
 fn read_regs(i: &Inst) -> Vec<Reg> {
     use Inst::*;
     match i {
-        Charge { .. } | Const { .. } | Str { .. } | Load { .. } | QAlloc { .. } => Vec::new(),
+        Charge { .. } | Const { .. } | Str { .. } | Load { .. } | Null { .. } | QAlloc { .. } => {
+            Vec::new()
+        }
+        Same { a, b, .. } => vec![*a, *b],
         Store { src, .. }
         | Widen { src, .. }
+        | NonNull { src, .. }
         | Upcast { src, .. }
         | Unary { src, .. }
         | Cast { src, .. }

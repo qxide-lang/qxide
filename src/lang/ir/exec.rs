@@ -209,6 +209,15 @@ impl<'m> Exec<'m, '_, '_> {
                 let v = coerce(fr.get(*src), Ty::Double);
                 fr.set(*dst, v);
             }
+            Inst::Null { dst } => fr.set(*dst, Value::Unit),
+            Inst::NonNull { dst, src, span } => {
+                let v = machine::non_null(fr.get(*src), *span)?;
+                fr.set(*dst, v);
+            }
+            Inst::Same { op, dst, a, b } => {
+                let v = machine::same(*op, &fr.get(*a), &fr.get(*b));
+                fr.set(*dst, v);
+            }
             Inst::Upcast { dst, src } => {
                 let v = fr.get(*src);
                 fr.set(*dst, v);

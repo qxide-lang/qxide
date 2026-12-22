@@ -34,6 +34,34 @@ pub fn constant_type(ty: &str) -> String {
     format!("a top-level constant is a number, `boolean` or `String`; found `{ty}`")
 }
 
+pub fn null_value() -> String {
+    "this value is `null`".into()
+}
+
+pub fn maybe_null(ty: &str) -> String {
+    format!("a value of type `{ty}` may be `null` here")
+}
+
+pub fn help_maybe_null() -> String {
+    "test it first (`if x != null { ... }`; a field goes into a variable), or write `x!` to stop the program if it is `null`".into()
+}
+
+pub fn bad_nullable(ty: &str) -> String {
+    format!("`{ty}?` is not a type: only classes, interfaces, arrays, `String`, `List` and `Map` can be `null`")
+}
+
+pub fn null_needs_type() -> String {
+    "`null` needs a declared type such as `Body? x = null;`".into()
+}
+
+pub fn no_default_class(ty: &str) -> String {
+    format!("elements of class `{ty}` have no default value")
+}
+
+pub fn help_no_default_class(ty: &str) -> String {
+    format!("make each one, `fill(n, i -> new {ty}(...))`, or start with `null`: `new {ty}?[n]`")
+}
+
 pub fn lambda_target(found: Option<&str>) -> String {
     match found {
         Some(t) => format!("a lambda needs an interface with exactly one method here, not `{t}`"),

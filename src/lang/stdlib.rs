@@ -165,6 +165,21 @@ pub const SHARED_PRELUDE: &str = "struct Shared<T> {
 }
 ";
 
+/// `fill(n, i -> new Body(i))` of `--experimental classes`, in the 2026 edition: an array whose
+/// elements a function makes, for types without a default value.
+pub const CLASSES_PRELUDE: &str = "interface FillFunction<T> {
+    T at(int index);
+}
+
+<T> T[] fill(int n, FillFunction<T> make) {
+    List<T> items = new List();
+    for i in 0..n {
+        items.add(make.at(i));
+    }
+    return items.toArray();
+}
+";
+
 pub const PRELUDE: &str = "enum Result<T, E> {
     Ok(T value),
     Err(E error);

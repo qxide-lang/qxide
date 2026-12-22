@@ -32,6 +32,7 @@ mod mono;
 mod msg;
 mod names;
 mod native;
+mod nulls;
 mod numbers;
 mod parser;
 mod pure;
@@ -64,6 +65,8 @@ mod limits_tests;
 #[cfg(test)]
 mod app_limits_tests;
 
+#[cfg(test)]
+mod classes_tests;
 #[cfg(test)]
 mod edition_tests;
 #[cfg(test)]
@@ -180,6 +183,7 @@ fn front_in_edition(
         names::rename(&mut program, &inferred.renames);
         let _modern = numbers::lower(&mut program, &mut inferred.numbers);
         constants::inline(&mut program, &inferred.consts).map_err(|d| vec![d])?;
+        nulls::lower(&mut program, &inferred);
         lambdas::lift(&mut program, &inferred.lambdas);
         let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
         // An instance such as `Wrap<Shape>` may reach itself through an interface.

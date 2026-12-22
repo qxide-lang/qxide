@@ -202,6 +202,7 @@ impl Lower<'_, '_> {
         let name = self.fresh("Ref");
         let span = Span::default();
         self.new_structs.push(StructDecl {
+            class: false,
             name: ident(&name, span),
             params: Vec::new(),
             implements: Vec::new(),
@@ -382,7 +383,7 @@ impl Lower<'_, '_> {
                 }
             }
             // Value semantics does not take programs of the 2026 edition.
-            ExprKind::Lambda { .. } => {}
+            ExprKind::Lambda { .. } | ExprKind::Null | ExprKind::NonNull { .. } => {}
             ExprKind::Inout { expr } => {
                 let mut inner = std::mem::replace(expr.as_mut(), int(0, e.span));
                 self.expr(&mut inner, h);

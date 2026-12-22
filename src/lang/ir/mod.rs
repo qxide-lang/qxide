@@ -48,6 +48,9 @@ pub enum IrTy {
     Iface(TyId),
     // A `List`, `Map` or `Random` (src/lang/native.rs).
     Native(TyId),
+    // A reference or `null` (`Value::Unit`). Native code leaves functions that hold one to the
+    // interpreter.
+    Opt(TyId),
 }
 
 impl IrTy {
@@ -65,6 +68,7 @@ impl IrTy {
             Ty::QReg => IrTy::QReg,
             Ty::Array(id) => IrTy::Array(id),
             Ty::Struct(id) => IrTy::Struct(id),
+            Ty::Opt(id) => IrTy::Opt(id),
             Ty::Enum(id) => IrTy::Enum(id),
             Ty::Iface(id) => IrTy::Iface(id),
             Ty::Native(id) => IrTy::Native(id),
@@ -99,6 +103,7 @@ impl IrTy {
             IrTy::Enum(id) => Ty::Enum(id).name(),
             IrTy::Iface(id) => Ty::Iface(id).name(),
             IrTy::Native(id) => Ty::Native(id).name(),
+            IrTy::Opt(id) => Ty::Opt(id).name(),
         }
     }
 
@@ -159,6 +164,21 @@ pub enum Inst {
         src: Reg,
     },
     /// A struct or enum value used where an interface is expected: the same value.
+    // `null`, `x!` (`Q0423`), and `==` or `!=` of references.
+    Null {
+        dst: Reg,
+    },
+    NonNull {
+        dst: Reg,
+        src: Reg,
+        span: Span,
+    },
+    Same {
+        op: BinOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
     Upcast {
         dst: Reg,
         src: Reg,
@@ -524,6 +544,8 @@ fn op_name(op: BinOp) -> &'static str {
         BinOp::Div => "div",
         BinOp::Rem => "rem",
         BinOp::Eq => "eq",
+        BinOp::Same => "same",
+        BinOp::NotSame => "notsame",
         BinOp::Ne => "ne",
         BinOp::Lt => "lt",
         BinOp::Le => "le",
@@ -628,6 +650,11 @@ impl Func {
             Inst::Load { dst, slot } => format!("{} = load {}", r(*dst), self.slot(*slot)),
             Inst::Store { slot, src } => format!("store {}, {}", self.slot(*slot), r(*src)),
             Inst::Widen { dst, src } => format!("{} = widen {}", r(*dst), r(*src)),
+            Inst::Null { dst } => format!("{} = null", r(*dst)),
+            Inst::NonNull { dst, src, .. } => format!("{} = nonnull {}", r(*dst), r(*src)),
+            Inst::Same { op, dst, a, b } => {
+                format!("{} = {} {}, {}", r(*dst), op_name(*op), r(*a), r(*b))
+            }
             Inst::Upcast { dst, src } => format!("{} = upcast {}", r(*dst), r(*src)),
             Inst::IntOp { op, dst, a, b, .. } => {
                 format!("{} = {}.i64 {}, {}", r(*dst), op_name(*op), r(*a), r(*b))

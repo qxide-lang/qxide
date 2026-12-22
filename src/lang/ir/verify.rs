@@ -194,6 +194,14 @@ impl Checker<'_> {
                 self.want(*src, IrTy::I64)?;
                 self.want(*dst, IrTy::F64)?;
             }
+            Inst::Null { dst } | Inst::NonNull { src: dst, .. } => {
+                if !matches!(self.ty(*dst)?, IrTy::Opt(_)) {
+                    return Err(format!("%{dst} is not nullable"));
+                }
+            }
+            Inst::Same { dst, .. } => self.want(*dst, IrTy::Bool)?,
+            // A reference where `null` could stand.
+            Inst::Upcast { dst, .. } if matches!(self.ty(*dst)?, IrTy::Opt(_)) => {}
             Inst::Upcast { dst, src } => {
                 if !matches!(self.ty(*src)?, IrTy::Struct(_) | IrTy::Enum(_)) {
                     return Err(format!("%{src} is not a struct or enum"));

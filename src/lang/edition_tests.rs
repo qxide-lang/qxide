@@ -20,7 +20,7 @@ fn on(e: Engine, src: &str) -> String {
 }
 
 // What `src` prints or reports in the 2026 edition: the same on every engine, steps included.
-fn run(src: &str) -> String {
+pub fn run(src: &str) -> String {
     features::with_edition(true, || {
         let want = on(Engine::Ast, src);
         assert_eq!(on(Engine::Ir, src), want, "ir: {src}");

@@ -12,8 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The name of the value-semantics feature on the command line and in `QXIDE_EXPERIMENTAL`.
 pub const VALUE_SEMANTICS: &str = "value-semantics";
 
+/// `class`, `struct` values, inheritance and `T?` in the 2026 edition (docs/design/classes.md).
+pub const CLASSES: &str = "classes";
+
 /// Every experimental feature this build knows.
-pub const ALL: &[&str] = &[VALUE_SEMANTICS];
+pub const ALL: &[&str] = &[VALUE_SEMANTICS, CLASSES];
 
 thread_local! {
     static VALUES: Cell<Option<bool>> = const { Cell::new(None) };
@@ -46,6 +49,7 @@ pub fn take_cli_flags(args: Vec<String>) -> Result<Vec<String>, String> {
         }
         match rest.next() {
             Some(name) if name == VALUE_SEMANTICS => CLI_VALUES.store(true, Ordering::Relaxed),
+            Some(name) if name == CLASSES => CLI_CLASSES.store(true, Ordering::Relaxed),
             Some(name) => return Err(name),
             None => return Err(String::new()),
         }
@@ -76,6 +80,9 @@ pub fn value_semantics() -> bool {
 /// CLI calls this, after it has handled a bundled program: bundles, the desktop app runtime and
 /// the Rust API never read the variable.
 pub fn take_env() {
+    if from_env(CLASSES) {
+        CLI_CLASSES.store(true, Ordering::Relaxed);
+    }
     if from_env(VALUE_SEMANTICS) {
         CLI_VALUES.store(true, Ordering::Relaxed);
     }
@@ -84,6 +91,26 @@ pub fn take_env() {
 // `QXIDE_EXPERIMENTAL=a,b` names the features to turn on.
 fn from_env(name: &str) -> bool {
     std::env::var("QXIDE_EXPERIMENTAL").is_ok_and(|s| s.split(',').any(|f| f.trim() == name))
+}
+
+thread_local! {
+    static CLASSES_ON: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+// `--experimental classes` on the command line.
+static CLI_CLASSES: AtomicBool = AtomicBool::new(false);
+
+/// Turns classes on or off for programs of this thread (tests).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn set_classes(on: bool) {
+    CLASSES_ON.with(|c| c.set(Some(on)));
+}
+
+/// Whether `--experimental classes` is on. Only sources of the 2026 edition can use its syntax.
+pub fn classes() -> bool {
+    CLASSES_ON
+        .with(|c| c.get())
+        .unwrap_or_else(|| CLI_CLASSES.load(Ordering::Relaxed))
 }
 
 thread_local! {

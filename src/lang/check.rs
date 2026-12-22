@@ -116,6 +116,8 @@ pub struct Inferred {
     /// Names that stand for a constant: the `Program::consts` no variable hides.
     pub consts: constants::Uses,
     pub lambdas: lambdas::Lambdas,
+    /// Uses of `T?` variables that cannot be `null` there, by span.
+    pub nonnull: HashSet<(usize, usize)>,
 }
 
 fn key(s: Span) -> (usize, usize) {
@@ -135,7 +137,7 @@ fn mentions(t: Ty, p: Ty) -> bool {
     if t == p {
         return true;
     }
-    if let Some(e) = t.elem() {
+    if let Some(e) = t.elem().or_else(|| t.opt()) {
         return mentions(e, p);
     }
     t.generic_args()
@@ -213,6 +215,33 @@ const NOT_CONDITIONAL: &[&str] = &["qubit", "qreg", "measure", "discard", "print
 
 // The type parameters and the field types of a struct.
 type StructShape = (Vec<Ty>, Vec<Ty>);
+
+// The variables assigned in `b`, nested blocks included.
+fn assigned_names<'b>(b: &'b Block, out: &mut HashSet<&'b str>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Assign { name, .. } => {
+                out.insert(&name.name);
+            }
+            Stmt::If(i) => {
+                let mut next = Some(i);
+                while let Some(i) = next.take() {
+                    assigned_names(&i.then, out);
+                    match &i.els {
+                        Some(Else::Block(b)) => assigned_names(b, out),
+                        Some(Else::If(inner)) => next = Some(inner),
+                        None => {}
+                    }
+                }
+            }
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Checked(body) => {
+                assigned_names(body, out)
+            }
+            Stmt::Match { arms, .. } => arms.iter().for_each(|a| assigned_names(&a.body, out)),
+            _ => {}
+        }
+    }
+}
 
 #[derive(Default)]
 struct Scan {
@@ -343,7 +372,9 @@ fn scan_expr(e: &Expr, out: &mut Scan) {
         }
         ExprKind::Field { recv, .. }
         | ExprKind::Try { expr: recv, .. }
+        | ExprKind::NonNull { expr: recv }
         | ExprKind::Inout { expr: recv } => scan_expr(recv, out),
+        ExprKind::Null => {}
         ExprKind::Lambda { body, .. } => {
             let mut inner = Scan::default();
             scan_block(body, &mut inner);
@@ -419,6 +450,12 @@ struct Checker {
     in_lambdas: Vec<(usize, (usize, usize))>,
     // Type parameters and field types of every struct, where structs can be `Map` keys.
     key_structs: Option<HashMap<Ty, StructShape>>,
+    // `T?` variables known not to be `null` here.
+    narrow: HashSet<usize>,
+    // `class` types (generic ones by their base).
+    classes: HashSet<Ty>,
+    // The type expected of the call being checked.
+    ret_hint: Option<Ty>,
     captured: Vec<(usize, Span)>,
     assigned: HashSet<usize>,
     // `Program::consts`, and the qualified names of the constants, which are no functions to call.
@@ -511,6 +548,9 @@ impl Checker {
             constant_fns: HashSet::new(),
             in_lambdas: Vec::new(),
             key_structs: None,
+            narrow: HashSet::new(),
+            classes: HashSet::new(),
+            ret_hint: None,
             captured: Vec::new(),
             assigned: HashSet::new(),
             ints: HashMap::new(),
@@ -586,6 +626,9 @@ impl Checker {
         let mut names = HashSet::new();
         for s in &p.structs {
             let ty = Ty::struct_named(&s.name.name);
+            if s.class {
+                self.classes.insert(ty);
+            }
             if !names.insert(s.name.name.as_str()) {
                 self.err(
                     Code::Duplicate,
@@ -605,10 +648,7 @@ impl Checker {
                     );
                     continue;
                 }
-                let mut inner = f.ty;
-                while let Some(e) = inner.elem() {
-                    inner = e;
-                }
+                let inner = f.ty.innermost();
                 let ty = if !inner.is_element() {
                     self.err(
                         Code::BadFieldType,
@@ -813,6 +853,83 @@ impl Checker {
         }
     }
 
+    // Whether `l == r` compares references: two that can be the same object, or `null`.
+    fn references(&self, l: Ty, r: Ty) -> bool {
+        if !features::classes() || (l.opt().is_none() && r.opt().is_none()) {
+            let object = |t| self.is_class(t) || matches!(t, Ty::Iface(_));
+            if !features::classes() || !object(l) || !object(r) {
+                return false;
+            }
+        }
+        let (a, b) = (l.opt().unwrap_or(l), r.opt().unwrap_or(r));
+        a == Ty::Error || b == Ty::Error || self.implements(a, b) || self.implements(b, a)
+    }
+
+    fn is_class(&self, t: Ty) -> bool {
+        let base = t.generic_args().map_or(t, |(b, _)| b);
+        matches!(t, Ty::Struct(_)) && self.classes.contains(&base)
+    }
+
+    // The type of a value that is used: a `T?` must be tested first (`Q0236`).
+    fn used(&mut self, at: Span, t: Ty) -> Ty {
+        if t.opt().is_none() {
+            return t;
+        }
+        self.err(Code::NullableUse, at, msg::maybe_null(t.name()))
+            .help = Some(msg::help_maybe_null());
+        Ty::Error
+    }
+
+    // The variables a condition shows not to be `null`: where it is true, and where it is false.
+    fn null_facts(&self, cond: &Expr) -> (Vec<usize>, Vec<usize>) {
+        match &cond.kind {
+            ExprKind::Unary {
+                op: UnOp::Not,
+                expr,
+            } => {
+                let (yes, no) = self.null_facts(expr);
+                (no, yes)
+            }
+            ExprKind::Binary { op, lhs, rhs } => match (op, &lhs.kind, &rhs.kind) {
+                (BinOp::Eq | BinOp::Ne, ExprKind::Var(n), ExprKind::Null)
+                | (BinOp::Eq | BinOp::Ne, ExprKind::Null, ExprKind::Var(n)) => {
+                    let ids: Vec<usize> = self.lookup(n).into_iter().collect();
+                    if *op == BinOp::Ne {
+                        (ids, Vec::new())
+                    } else {
+                        (Vec::new(), ids)
+                    }
+                }
+                (BinOp::And, ..) => {
+                    let (mut a, b) = (self.null_facts(lhs).0, self.null_facts(rhs).0);
+                    a.extend(b);
+                    (a, Vec::new())
+                }
+                (BinOp::Or, ..) => {
+                    let (mut a, b) = (self.null_facts(lhs).1, self.null_facts(rhs).1);
+                    a.extend(b);
+                    (Vec::new(), a)
+                }
+                _ => (Vec::new(), Vec::new()),
+            },
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    // Forgets what is known of the variables `blocks` assign: they run again, or maybe not.
+    fn forget_assigned<'b>(&mut self, blocks: impl IntoIterator<Item = &'b Block>) {
+        if self.narrow.is_empty() {
+            return;
+        }
+        let mut names = HashSet::new();
+        for b in blocks {
+            assigned_names(b, &mut names);
+        }
+        let vars = &self.vars;
+        self.narrow
+            .retain(|&id| !names.contains(vars[id].name.as_str()));
+    }
+
     // Whether `new T[n]` can fill elements of type `t`: interface values have no default, and
     // neither has a struct with such a field or an enum whose first variant holds one.
     fn has_default(&self, t: Ty, depth: usize) -> bool {
@@ -822,6 +939,7 @@ impl Checker {
         }
         match t {
             Ty::Iface(_) => false,
+            Ty::Struct(_) if self.is_class(t) => false,
             Ty::Native(_) => native::kind(t).is_none_or(|(b, _)| native::has_default(b)),
             Ty::Struct(_) => self
                 .field_types(t)
@@ -895,6 +1013,14 @@ impl Checker {
     //   cycle never freed). One error per such strongly connected component.
     fn struct_cycles(&mut self, p: &Program) {
         let ns = p.structs.len();
+        // Objects may refer to each other (docs/design/classes.md): only a value that would
+        // contain itself directly is left.
+        let shared: HashSet<Ty> = if features::classes() {
+            let classes = p.structs.iter().filter(|s| s.class);
+            classes.map(|s| Ty::struct_named(&s.name.name)).collect()
+        } else {
+            HashSet::new()
+        };
         // Interfaces are nodes too (after the structs and enums), linked to every type that
         // implements them: a struct can reach itself through an interface-typed field.
         let typed = ns + p.enums.len();
@@ -916,8 +1042,11 @@ impl Checker {
             let mut out = Vec::new();
             let mut stack = vec![(f.ty, false)];
             while let Some((mut t, mut array)) = stack.pop() {
-                while let Some(e) = t.elem() {
+                while let Some(e) = t.elem().or_else(|| t.opt()) {
                     t = e;
+                    array = true;
+                }
+                if shared.contains(&t.generic_args().map_or(t, |(b, _)| b)) {
                     array = true;
                 }
                 // A monomorphized program declares its instances: they are nodes themselves.
@@ -945,12 +1074,15 @@ impl Checker {
             .map(|fs| {
                 fs.iter()
                     .flat_map(edge)
-                    .filter(|&(v, _, _)| v < typed)
+                    .filter(|&(v, _, through)| v < typed && !(through && features::classes()))
                     .map(|(v, s, _)| (v, s))
                     .collect()
             })
             .collect();
         let reported = self.default_cycles(p, &edges);
+        if features::classes() {
+            return;
+        }
         let all: Vec<Vec<(usize, Span, bool)>> = p
             .structs
             .iter()
@@ -1242,6 +1374,7 @@ impl Checker {
 
     fn function(&mut self, f: &FnDecl) {
         self.modern = f.modern;
+        self.narrow.clear();
         self.ints.clear();
         features::with_edition(f.modern, || {
             if f.constant {
@@ -1590,6 +1723,11 @@ impl Checker {
                         | Ty::Iface(_)
                         | Ty::Native(_)
                         | Ty::Error => found,
+                        Ty::Opt(_) if found == Ty::null() => {
+                            self.err(Code::NullableUse, init.span, msg::null_needs_type());
+                            Ty::Error
+                        }
+                        Ty::Opt(_) => found,
                         other => {
                             self.err(Code::VarInfer, *ty_span, msg::var_infer(other.name()));
                             Ty::Error
@@ -1631,6 +1769,9 @@ impl Checker {
                     self.vars[id].state = State::Consumed(name.span);
                 }
                 self.declare(name, var_ty, !is_final);
+                if var_ty.opt().is_some() && found.opt().is_none() {
+                    self.narrow.insert(self.vars.len() - 1);
+                }
                 false
             }
             Stmt::Assign { name, value } => {
@@ -1651,6 +1792,11 @@ impl Checker {
                     return false;
                 };
                 self.assigned.insert(id);
+                if found.opt().is_some() {
+                    self.narrow.remove(&id);
+                } else if self.vars[id].ty.opt().is_some() {
+                    self.narrow.insert(id);
+                }
                 let (ty, mutable, depth) = {
                     let v = &self.vars[id];
                     (v.ty, v.mutable, v.bit_if_depth)
@@ -1703,7 +1849,10 @@ impl Checker {
                 self.enter_loop(before.clone());
                 self.scopes.push(Vec::new());
                 self.declare(var, var_ty, false);
+                self.forget_assigned([body]);
+                let known = self.narrow.clone();
                 let diverges = self.block(body);
+                self.narrow = known;
                 self.scopes.pop();
                 self.loops.pop();
                 if !diverges {
@@ -1717,6 +1866,7 @@ impl Checker {
             Stmt::While { cond, body, .. } => {
                 // The condition runs on every iteration, so it belongs to the loop.
                 let before = self.states();
+                self.forget_assigned([body]);
                 let t = self.expr(cond);
                 if !matches!(t, Ty::Boolean | Ty::Error) {
                     self.err(
@@ -1726,8 +1876,15 @@ impl Checker {
                     );
                 }
                 self.enter_loop(before.clone());
+                let known = self.narrow.clone();
+                let (yes, no) = self.null_facts(cond);
+                self.narrow.extend(yes);
                 let diverges = self.block(body);
+                self.narrow = known;
                 let breaks = self.loops.pop().is_some_and(|l| l.breaks);
+                if !breaks {
+                    self.narrow.extend(no);
+                }
                 if !diverges {
                     self.consumed_in_loop(&before);
                 }
@@ -1759,7 +1916,11 @@ impl Checker {
                 scrutinee,
                 arms,
                 span,
-            } => self.match_stmt(scrutinee, arms, *span),
+            } => {
+                // What an arm learns stays in it.
+                self.forget_assigned(arms.iter().map(|a| &a.body));
+                self.match_stmt(scrutinee, arms, *span)
+            }
             Stmt::Break { span } => self.loop_exit("break", *span),
             Stmt::Continue { span } => self.loop_exit("continue", *span),
             Stmt::Return { value, span } => {
@@ -1903,15 +2064,25 @@ impl Checker {
                     );
                 }
                 let before = self.states();
+                let known = self.narrow.clone();
+                let (yes, no) = self.null_facts(&i.cond);
+                self.narrow.extend(yes);
                 let d1 = self.block(&i.then);
                 let s1 = self.states();
                 self.restore(&before);
+                let after_then = std::mem::replace(&mut self.narrow, known);
+                self.narrow.extend(no);
                 let d2 = match &i.els {
                     Some(Else::Block(b)) => self.block(b),
                     Some(Else::If(inner)) => self.if_stmt(inner),
                     None => false,
                 };
                 let s2 = self.states();
+                if d2 {
+                    self.narrow = after_then;
+                } else if !d1 {
+                    self.narrow.retain(|id| after_then.contains(id));
+                }
                 match (d1, d2) {
                     (true, false) => self.restore(&s2),
                     (false, true) | (true, true) => self.restore(&s1),
@@ -2031,6 +2202,7 @@ impl Checker {
             || want.widens_from(found)
             || (self.modern && found == Ty::I32 && self.const_fits(at, want))
             || (matches!(want, Ty::Iface(_)) && self.implements(found, want))
+            || self.fits_nullable(want, found)
         {
             return;
         }
@@ -2055,6 +2227,13 @@ impl Checker {
                 }
             }
         }
+    }
+
+    // `T?` takes `null` and what `T` takes.
+    fn fits_nullable(&self, want: Ty, found: Ty) -> bool {
+        let Some(w) = want.opt() else { return false };
+        let f = found.opt().unwrap_or(found);
+        f == w || f == Ty::Error || (matches!(w, Ty::Iface(_)) && self.implements(f, w))
     }
 
     // Whether the expression at `at` is an `int` constant that a `short` or `byte` can hold.
@@ -2215,8 +2394,18 @@ impl Checker {
     }
 
     fn expr_kind(&mut self, e: &Expr) -> Ty {
-        let hint = self.hint.take();
+        // Where `T?` is expected, a new value is a `T`.
+        let hint = self.hint.take().map(|t| t.opt().unwrap_or(t));
         match &e.kind {
+            ExprKind::Null => Ty::null(),
+            ExprKind::NonNull { expr } => {
+                let t = self.expr(expr);
+                if t == Ty::null() {
+                    self.err(Code::NullableUse, e.span, msg::null_needs_type());
+                    return Ty::Error;
+                }
+                t.opt().unwrap_or(t)
+            }
             // `f(inout x)` (`--experimental value-semantics`): `values::check` checks the place.
             ExprKind::Lambda {
                 params,
@@ -2248,7 +2437,14 @@ impl Checker {
                     if self.vars[id].ty.is_quantum() {
                         self.use_var(id, e.span);
                     }
-                    self.vars[id].ty
+                    let t = self.vars[id].ty;
+                    match t.opt() {
+                        Some(inner) if self.narrow.contains(&id) => {
+                            self.inferred.nonnull.insert((e.span.start, e.span.end));
+                            inner
+                        }
+                        _ => t,
+                    }
                 }
                 None if self.consts.contains_key(&(e.span.start, e.span.end)) => {
                     let at = (e.span.start, e.span.end);
@@ -2263,9 +2459,13 @@ impl Checker {
                     Ty::Error
                 }
             },
-            ExprKind::Call { name, args } => self.call(name, args, e.span),
+            ExprKind::Call { name, args } => {
+                self.ret_hint = hint;
+                self.call(name, args, e.span)
+            }
             ExprKind::Index { base, index } => {
                 let b = self.expr(base);
+                let b = self.used(base.span, b);
                 self.forbid_temp(base, b);
                 let i = self.expr(index);
                 self.expect_ty(index.span, Ty::Int, i);
@@ -2301,6 +2501,12 @@ impl Checker {
                 for _ in 0..dims.len() {
                     elem = elem.elem().unwrap_or(Ty::Error);
                 }
+                if self.is_class(elem) {
+                    let text = msg::no_default_class(elem.name());
+                    self.err(Code::BadArrayElement, e.span, text).help =
+                        Some(msg::help_no_default_class(elem.name()));
+                    return Ty::Error;
+                }
                 if !self.has_default(elem, 0) {
                     self.err(Code::BadArrayElement, e.span, msg::no_default(elem.name()))
                         .help = Some(msg::help_no_default());
@@ -2313,11 +2519,13 @@ impl Checker {
             ExprKind::Variant { ty, name, args } => self.variant(*ty, name, args, e.span, hint),
             ExprKind::Field { recv, name } => {
                 let t = self.expr(recv);
+                let t = self.used(recv.span, t);
                 self.field_ty(t, name)
             }
             ExprKind::Try { expr, op } => self.try_expr(expr, *op),
             ExprKind::Method { recv, name, args } => {
                 let t = self.expr(recv);
+                let t = self.used(recv.span, t);
                 if let Some(copied) = self.copy_method(t, name, args) {
                     return copied;
                 }
@@ -2463,7 +2671,13 @@ impl Checker {
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.expr(lhs);
                 let r = if matches!(op, BinOp::And | BinOp::Or) {
-                    self.short_circuit_rhs(*op, rhs)
+                    // The right side runs only if the left one did not decide.
+                    let known = self.narrow.clone();
+                    let (yes, no) = self.null_facts(lhs);
+                    self.narrow.extend(if *op == BinOp::And { yes } else { no });
+                    let r = self.short_circuit_rhs(*op, rhs);
+                    self.narrow = known;
+                    r
                 } else {
                     self.expr(rhs)
                 };
@@ -2496,7 +2710,7 @@ impl Checker {
                         Ty::Boolean
                     }
                     // Only `numbers::lower` makes these, after the check.
-                    In(..) => Ty::Error,
+                    In(..) | Same | NotSame => Ty::Error,
                     BitAnd | BitOr | BitXor | Shl | Shr | UShr => {
                         self.expect_ty(lhs.span, Ty::Int, l);
                         self.expect_ty(rhs.span, Ty::Int, r);
@@ -2509,7 +2723,9 @@ impl Checker {
                         }
                     }
                     Eq | Ne => {
-                        if matches!(l, Ty::Boolean | Ty::String) {
+                        if self.references(l, r) {
+                            // The same object, or `null`.
+                        } else if matches!(l, Ty::Boolean | Ty::String) {
                             self.expect_ty(rhs.span, l, r);
                         } else if r == Ty::String {
                             self.expect_ty(lhs.span, Ty::String, l);
@@ -2529,10 +2745,7 @@ impl Checker {
     // The right operand of `&&`/`||` may be skipped at run time, like a one-armed `if`.
     // Arrays hold build-time classical values only (`Q0225`); reported once at the type.
     fn array_ty_ok(&mut self, t: Ty, span: Span) -> bool {
-        let mut e = t;
-        while let Some(inner) = e.elem() {
-            e = inner;
-        }
+        let e = t.innermost();
         if t.elem().is_some() && !e.is_element() {
             self.err(
                 Code::BadArrayElement,
@@ -2548,7 +2761,16 @@ impl Checker {
     // type without them; reported once at the type (`Q0230`).
     fn generic_ok(&mut self, t: Ty, span: Span) -> bool {
         let mut t = t;
-        while let Some(e) = t.elem() {
+        while let Some(e) = t.elem().or_else(|| t.opt()) {
+            let object = match e {
+                Ty::Struct(_) => self.is_class(e),
+                Ty::Native(_) => native::kind(e).is_some_and(|(b, _)| b != "Json"),
+                _ => matches!(e, Ty::Iface(_) | Ty::Array(_) | Ty::String | Ty::Error),
+            };
+            if t.opt().is_some() && !object {
+                self.err(Code::NullableUse, span, msg::bad_nullable(e.name()));
+                return false;
+            }
             t = e;
         }
         if let Some((base, args)) = native::kind(t) {
@@ -2600,11 +2822,8 @@ impl Checker {
     }
 
     fn type_arg_ok(&mut self, a: Ty, span: Span) -> bool {
-        let mut inner = a;
-        while let Some(e) = inner.elem() {
-            inner = e;
-        }
-        if !inner.is_element() {
+        let inner = a.innermost();
+        if !inner.is_element() || a == Ty::null() {
             self.err(Code::TypeArgs, span, msg::bad_type_arg(a.name()));
             return false;
         }
@@ -3179,6 +3398,7 @@ impl Checker {
         span: Span,
     ) {
         let b = self.expr(base);
+        let b = self.used(base.span, b);
         self.hint = self.field_named(b, &name.name);
         let v = self.expr(value);
         self.hint = None;
@@ -3591,6 +3811,8 @@ impl Checker {
         // Generic calls: type parameters bound from the arguments, then their types checked.
         let mut map = HashMap::new();
         let mut deferred = Vec::new();
+        let ret_hint = self.ret_hint.take();
+        let mut later = Vec::new();
         if let Some(&cond) = self.bit_ifs.last() {
             if let Some((at, why)) = uncond {
                 let d = self.err(Code::ConditionalCall, span, msg::conditional_call(n));
@@ -3622,7 +3844,9 @@ impl Checker {
                 .enumerate()
             {
                 if !want.is_quantum() {
-                    if want.has_param() {
+                    if want.has_param() && matches!(a.kind, ExprKind::Lambda { .. }) {
+                        later.push((a, want));
+                    } else if want.has_param() {
                         let t = self.expr(a);
                         unify(want, t, &mut map);
                         deferred.push((a.span, want, t));
@@ -3653,6 +3877,22 @@ impl Checker {
                 } else {
                     self.borrow(a, want);
                 }
+            }
+        }
+        // A lambda takes its types from the other arguments and the expected result.
+        if !later.is_empty() {
+            if let Some(t) = ret_hint {
+                let mut more = HashMap::new();
+                unify(ret, t, &mut more);
+                for (p, t) in more {
+                    map.entry(p).or_insert(t);
+                }
+            }
+            for (a, want) in later {
+                let want = want.subst(&|p| map.get(&p).copied());
+                let own = tparams.iter().any(|p| mentions(want, *p));
+                let t = self.expr_hint(a, if own { Ty::Void } else { want });
+                self.expect_ty(a.span, if own { Ty::Error } else { want }, t);
             }
         }
         self.release(mark);
@@ -3743,6 +3983,7 @@ impl Checker {
             "len" => {
                 if self.arity(name, args, 1, span) {
                     let t = self.expr(&args[0]);
+                    let t = self.used(args[0].span, t);
                     self.forbid_temp(&args[0], t);
                     let list = native::kind(t).is_some_and(|(k, _)| k == "List");
                     // `for x in xs` reads `len(#it)` of a hidden variable (`parser::for_stmt`).

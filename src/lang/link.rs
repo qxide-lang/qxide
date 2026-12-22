@@ -251,6 +251,18 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
                 || (*n == "Option" && (map.mentions("List") || map.mentions("Map")))
         })
         .collect();
+    if features::classes()
+        && map.mentions("fill")
+        && !p.fns.iter().any(|f| f.name.name == "fill")
+        && !p.ifaces.iter().any(|i| i.name.name == "FillFunction")
+    {
+        let base = map.add("std/classes.qx", stdlib::CLASSES_PRELUDE);
+        let parsed = features::with_edition(true, || parse_at(stdlib::CLASSES_PRELUDE, base));
+        if let Ok(fill) = parsed {
+            p.fns.extend(fill.fns);
+            p.ifaces.extend(fill.ifaces);
+        }
+    }
     // `Shared<T>` with `--experimental value-semantics`: a handle that shares one value.
     if let Some(name) = parser::values_prelude_struct() {
         if !declared(p, name) && map.mentions(name) {
@@ -909,7 +921,9 @@ impl Linker<'_> {
             }
             ExprKind::Field { recv, .. }
             | ExprKind::Try { expr: recv, .. }
+            | ExprKind::NonNull { expr: recv }
             | ExprKind::Inout { expr: recv } => self.rewrite_expr(scope, recv),
+            ExprKind::Null => {}
             ExprKind::Lambda { body, .. } => self.rewrite_block(scope, body),
             ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {}
             ExprKind::Var(n) => {

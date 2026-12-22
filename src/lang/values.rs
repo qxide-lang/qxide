@@ -935,7 +935,7 @@ impl Walker<'_, '_> {
                 }
             }
             ExprKind::Try { expr, .. } => self.value(expr),
-            ExprKind::Lambda { .. } => {}
+            ExprKind::Lambda { .. } | ExprKind::Null | ExprKind::NonNull { .. } => {}
             ExprKind::Inout { expr } => {
                 let d = Diagnostic::new(Code::InoutArgument, e.span, msg::vs_inout_not_argument());
                 let word = Span::new(e.span.start, expr.span.start);

@@ -507,6 +507,8 @@ impl<'p> Interp<'p, '_> {
             // `values::lower` removes `inout` markers; an argument is its place.
             ExprKind::Inout { expr } => self.expr(c, f, expr),
             ExprKind::Lambda { .. } => Err(machine::internal(e.span)),
+            ExprKind::Null => Ok(Value::Unit),
+            ExprKind::NonNull { expr } => machine::non_null(self.expr(c, f, expr)?, e.span),
         }
     }
 
@@ -814,6 +816,9 @@ impl<'p> Interp<'p, '_> {
             _ => {}
         }
         let r = self.expr(c, f, rhs)?;
+        if matches!(op, BinOp::Same | BinOp::NotSame) {
+            return Ok(machine::same(*op, &l, &r));
+        }
         if matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)) {
             return self.m.str_binary(*op, l, r, span);
         }

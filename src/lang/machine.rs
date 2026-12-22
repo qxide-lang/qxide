@@ -934,6 +934,31 @@ pub fn unary(op: super::ast::UnOp, v: Value, span: Span) -> R<Value> {
     }
 }
 
+/// `==` and `!=` of references: the same object, or both `null`. Strings compare by their text.
+pub fn same(op: BinOp, l: &Value, r: &Value) -> Value {
+    let same = match (l, r) {
+        (Value::Unit, Value::Unit) => true,
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Struct(a), Value::Struct(b)) => Rc::ptr_eq(a, b),
+        (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+        (Value::Native(a), Value::Native(b)) => Rc::ptr_eq(a, b),
+        // A variant without a payload is one value, however often it is made.
+        (Value::Enum(a), Value::Enum(b)) => {
+            Rc::ptr_eq(a, b) || (a.ty == b.ty && a.tag == b.tag && a.fields.is_empty())
+        }
+        _ => false,
+    };
+    Value::Bool(same == (op == BinOp::Same))
+}
+
+/// `x!`: `null` stops the program.
+pub fn non_null(v: Value, at: Span) -> R<Value> {
+    match v {
+        Value::Unit => Err(Diagnostic::new(Code::NullValue, at, msg::null_value())),
+        v => Ok(v),
+    }
+}
+
 pub fn binary(op: BinOp, l: Value, r: Value, at: Span) -> R<Value> {
     use BinOp::*;
     Ok(match (l, r) {
@@ -987,7 +1012,7 @@ pub fn int_op(op: BinOp, a: i64, b: i64, at: Span) -> R<Value> {
             })
         }
         In(num, o) => Value::Int(int_in(num, o, (a, b), at)?),
-        And | Or => return Err(internal(at)),
+        And | Or | Same | NotSame => return Err(internal(at)),
     })
 }
 

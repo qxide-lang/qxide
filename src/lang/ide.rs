@@ -443,7 +443,9 @@ impl Scopes {
             }
             ExprKind::Field { recv, .. }
             | ExprKind::Try { expr: recv, .. }
+            | ExprKind::NonNull { expr: recv }
             | ExprKind::Inout { expr: recv } => self.expr(recv),
+            ExprKind::Null => {}
             // The names in a lambda are not indexed yet.
             ExprKind::Lambda { .. } => {}
             ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {}

@@ -1183,6 +1183,32 @@ void main() {
 }
 ```
 
+## Q0236: a value that may be `null`
+
+With `--experimental classes`, only a type written `T?` can hold `null`, where `T` is a class, an interface, an array, `String`, `List` or `Map`. A field, method or element of a `T?` cannot be used before the program has ruled `null` out.
+
+Erroneous code example:
+
+```java
+class Node { int value; Node? next; }
+
+int second(Node first) {
+    return first.next.value;  // error[Q0236]
+}
+```
+
+Test a variable first; the compiler remembers the result until the variable is assigned again. Or write `x!`, which stops the program with `Q0423` if `x` is `null`.
+
+```java
+int second(Node first) {
+    Node? next = first.next;
+    if next == null {
+        return 0;
+    }
+    return next.value;
+}
+```
+
 ## Q0301: use of a consumed qubit
 
 A `Qubit` was used after it had already been consumed by being measured, discarded, or moved. In `.qx`, qubits have linear types checked at compile time, so once a qubit is consumed it is no longer available for further operations. This prevents a program from applying gates or other operations to a qubit whose quantum state has already been measured, discarded, or transferred.
@@ -2345,6 +2371,32 @@ int square(int x) {
 
 void main() {
     test.assertEquals("9", "" + square(3));
+}
+```
+
+## Q0423: `null` where a value is needed
+
+`x!` (with `--experimental classes`) turns a `T?` into a `T`, and the value was `null`. 
+Erroneous code example:
+
+```java
+class Node { int value; Node? next; }
+
+void main() {
+    Node last = new Node(1, null);
+    println("{}", last.next!.value);  // error[Q0423]
+}
+```
+
+Test the value where `null` can happen.
+
+```java
+void main() {
+    Node last = new Node(1, null);
+    Node? next = last.next;
+    if next != null {
+        println("{}", next.value);
+    }
 }
 ```
 
