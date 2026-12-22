@@ -324,9 +324,14 @@ impl Lower<'_> {
             ExprKind::Unary { op, expr } => {
                 let neg = *op == UnOp::Neg && t.is_int();
                 if let (true, ExprKind::Int(n)) = (neg, &expr.kind) {
-                    // The checker accepts only literals whose negation is in range.
-                    e.kind = ExprKind::Int(n.wrapping_neg());
-                    return;
+                    // `-2147483648` is a literal too. Its negation is no `int`, so it is left to
+                    // the operation below, which wraps or reports it.
+                    let v = n.checked_neg();
+                    let v = v.filter(|v| t != Ty::I32 || i32::try_from(*v).is_ok());
+                    if let Some(v) = v {
+                        e.kind = ExprKind::Int(v);
+                        return;
+                    }
                 }
                 self.expr(expr);
                 if neg {

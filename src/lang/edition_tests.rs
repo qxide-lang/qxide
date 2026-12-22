@@ -489,3 +489,33 @@ void main() {
 }");
     assert!(out.contains("42949672960 11 12 11"), "{out}");
 }
+
+// JLS 15.15.4: the negation of the smallest `int` is itself.
+#[test]
+fn negating_the_smallest_int_literal_wraps() {
+    let out = run("final int K = -(-2147483648);
+int wrapped() { return -(-2147483648); }
+boolean negative() { return -(-2147483648) < 0; }
+int half() { return -(-2147483648) / 2; }
+long wide() { return -(-2147483648); }
+double real() { return -(-2147483648); }
+int thrice() { return -(-(-2147483648)); }
+long fits() { return -(-2147483648L); }
+void main() { println(\"{} {} {} {}\", wrapped(), negative(), half(), wide()); println(\"{} {} {} {}\", real(), thrice(), fits(), K); int x = -(-2147483648); println(\"{} {}\", x, x > 0); }");
+    for line in [
+        "-2147483648 true -1073741824 -2147483648",
+        "-2147483648.0 -2147483648 2147483648 -2147483648",
+        "-2147483648 false",
+    ] {
+        assert!(out.contains(line), "want {line}\n{out}");
+    }
+    for body in [
+        "checked { return -(-2147483648); }",
+        "checked { long n = -(-2147483648); return 1; }",
+    ] {
+        let out = run(&format!(
+            "int f() {{ {body} }}\nvoid main() {{ println(\"{{}}\", f()); }}"
+        ));
+        assert!(out.contains("Q0401"), "{body}: {out}");
+    }
+}
