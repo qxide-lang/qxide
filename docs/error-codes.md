@@ -1145,6 +1145,23 @@ To fix it, declare the function with `int` and `double` values only.
 extern "m" double pow(double x, double y);
 ```
 
+## Q0234: invalid constant
+
+A top-level constant (`final int SEA = 63;`, edition 2026) has a value that is not known when the program is checked, a type other than a number, `boolean` or `String`, or a value that depends on itself. Constants are computed once during the check and their uses become plain values, so an initializer may only use literals, operators, casts and other constants.
+
+Erroneous code example:
+
+```java
+final int SIZE = readSize();  // error[Q0234]
+```
+
+To fix it, write the value out, or compute it in a function or a local `final` variable.
+
+```java
+final int SIDE = 16;
+final int SIZE = SIDE * SIDE;
+```
+
 ## Q0301: use of a consumed qubit
 
 A `Qubit` was used after it had already been consumed by being measured, discarded, or moved. In `.qx`, qubits have linear types checked at compile time, so once a qubit is consumed it is no longer available for further operations. This prevents a program from applying gates or other operations to a qubit whose quantum state has already been measured, discarded, or transferred.

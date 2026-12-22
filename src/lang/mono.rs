@@ -129,6 +129,7 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
     }
     m.check_defaults()?;
     Ok(Program {
+        consts: Default::default(),
         imports: p.imports,
         structs: m.structs,
         enums: m.enums,

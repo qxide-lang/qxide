@@ -84,6 +84,17 @@ fn cast(e: &mut Expr, ty: Ty) {
     e.kind = ExprKind::Cast { ty, expr };
 }
 
+// Puts `x` in the place of `e` as the operand of an operation that reports errors at `e`. The
+// operand keeps its own span, by which uses of constants are found later (`constants::inline`).
+fn replace(e: &mut Expr, x: Expr, op: impl FnOnce(&mut Expr)) {
+    let span = e.span;
+    *e = x;
+    op(e);
+    if !matches!(e.kind, ExprKind::Var(_)) {
+        e.span = span;
+    }
+}
+
 // `e` as an operand of `op` with the constant `n`: `0 - e` or `e + 0`.
 fn with_const(e: &mut Expr, op: BinOp, n: i64, first: bool) {
     let span = e.span;
@@ -315,25 +326,20 @@ impl Lower<'_> {
                 }
                 self.expr(expr);
                 if neg {
-                    let span = e.span;
                     let op = self.op(BinOp::Sub, t, t);
                     let ExprKind::Unary { expr, .. } = &mut e.kind else {
                         return;
                     };
-                    let mut x = *boxed(expr);
-                    x.span = span;
-                    with_const(&mut x, op, 0, true);
-                    *e = x;
+                    let x = *boxed(expr);
+                    replace(e, x, |e| with_const(e, op, 0, true));
                 }
             }
             ExprKind::Cast { ty, expr } => {
                 let (to, from) = (*ty, self.ty(expr));
                 self.expr(expr);
                 if self.modern {
-                    let mut x = *boxed(expr);
-                    x.span = e.span;
-                    *e = x;
-                    self.narrow(e, to, from);
+                    let x = *boxed(expr);
+                    replace(e, x, |e| self.narrow(e, to, from));
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {

@@ -86,6 +86,7 @@ codes! {
     BadTry => "Q0231",
     Interface => "Q0232",
     BadExtern => "Q0233",
+    BadConst => "Q0234",
     UseAfterConsume => "Q0301",
     NeverConsumed => "Q0302",
     DuplicateQubit => "Q0303",

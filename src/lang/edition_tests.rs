@@ -233,3 +233,47 @@ fn the_first_edition_is_unchanged() {
         .contains("2147483648"));
     });
 }
+
+#[test]
+fn constants_are_computed_once_and_become_values() {
+    let out = run("final int SEA = 63; final long SEED = 0x5DEECE66DL; final float STEP = 1 / 3f;
+final byte AIR = 0; final int AREA = SIDE * SIDE; final int SIDE = 1 << 4;
+final String NAME = \"a\" + \"b\"; final boolean BIG = AREA > 100 && SEA != 3; final int WRAP = 2147483647 + SEA;
+int above(int y) { return y - SEA; }
+int hidden(int SEA) { SEA += 1; return SEA; }
+void main() {
+    byte[] row = new byte[SIDE]; row[3] = AIR; float f = SEA;
+    println(\"{} {} {} {}\", above(70), hidden(1), len(row), f);
+    println(\"{} {} {} {} {} {}\", SEED, STEP, NAME + AREA, BIG, WRAP, -SEA);
+    for i in SEA..SEA + 2 { println(\"{}\", i); }
+}");
+    for line in [
+        "7 2 16 63.0",
+        "25214903917 0.33333334 ab256 true -2147483586 -63",
+        "63\\n",
+        "64\\n",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+    for (src, want) in [
+        ("final int A = B; final int B = A; void main() {}", "Q0234"),
+        ("final int A = 1 / 0; void main() {}", "Q0402"),
+        (
+            "int f() { return 1; } final int A = f(); void main() {}",
+            "Q0234",
+        ),
+        ("final int[] A = {1}; void main() {}", "Q0234"),
+        ("final int A = 5L; void main() {}", "Q0204"),
+        ("final int A = 1; void main() { A = 2; }", "Q0201"),
+        (
+            "final int A = 1; void main() { println(\"{}\", A()); }",
+            "Q0202",
+        ),
+        ("final int A = 1; final int A = 2; void main() {}", "Q0205"),
+        ("final int main = 1;", "Q0234"),
+        ("final int A = Z; void main() {}", "Q0201"),
+    ] {
+        let out = run(src);
+        assert!(out.contains(want), "{src}: want {want}\n{out}");
+    }
+}

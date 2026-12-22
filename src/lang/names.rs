@@ -102,11 +102,24 @@ pub fn rename(p: &mut Program, renames: &HashMap<(usize, usize), String>) {
         return;
     }
     for f in &mut p.fns {
-        block(&mut f.body, renames);
+        visit(&mut f.body, &mut |e| {
+            if let ExprKind::Call { name, .. } | ExprKind::Method { name, .. } = &mut e.kind {
+                if let Some(new) = renames.get(&(name.span.start, name.span.end)) {
+                    name.name = new.clone();
+                }
+            }
+        });
     }
 }
 
-fn block(b: &mut Block, r: &HashMap<(usize, usize), String>) {
+/// Calls `r` with every expression of `b`, an expression before its operands.
+pub fn visit(b: &mut Block, r: Visit<'_>) {
+    block(b, r);
+}
+
+type Visit<'a> = &'a mut dyn FnMut(&mut Expr);
+
+fn block(b: &mut Block, r: Visit<'_>) {
     for s in &mut b.stmts {
         match s {
             Stmt::Decl { init: e, .. } | Stmt::Assign { value: e, .. } | Stmt::Expr(e) => {
@@ -154,7 +167,7 @@ fn block(b: &mut Block, r: &HashMap<(usize, usize), String>) {
     }
 }
 
-fn if_stmt(i: &mut IfStmt, r: &HashMap<(usize, usize), String>) {
+fn if_stmt(i: &mut IfStmt, r: Visit<'_>) {
     expr(&mut i.cond, r);
     block(&mut i.then, r);
     match &mut i.els {
@@ -164,20 +177,15 @@ fn if_stmt(i: &mut IfStmt, r: &HashMap<(usize, usize), String>) {
     }
 }
 
-fn expr(e: &mut Expr, r: &HashMap<(usize, usize), String>) {
+fn expr(e: &mut Expr, r: Visit<'_>) {
+    r(e);
     match &mut e.kind {
-        ExprKind::Call { name, args } => {
-            if let Some(new) = r.get(&(name.span.start, name.span.end)) {
-                name.name = new.clone();
-            }
+        ExprKind::Call { args, .. } => {
             for a in args {
                 expr(a, r);
             }
         }
-        ExprKind::Method { recv, name, args } => {
-            if let Some(new) = r.get(&(name.span.start, name.span.end)) {
-                name.name = new.clone();
-            }
+        ExprKind::Method { recv, args, .. } => {
             expr(recv, r);
             for a in args {
                 expr(a, r);

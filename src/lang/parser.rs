@@ -127,6 +127,8 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
             enums.push(p.enum_decl()?);
         } else if p.at_interface() {
             ifaces.push(p.iface_decl()?);
+        } else if p.at_constant() {
+            fns.push(p.constant()?);
         } else if p.at_extern() {
             let (wrapper, stub) = p.extern_decl()?;
             fns.push(wrapper);
@@ -141,6 +143,7 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
         enums,
         ifaces,
         fns,
+        consts: Default::default(),
     })
 }
 
@@ -464,6 +467,51 @@ impl Parser {
         })
     }
 
+    // `final` or `public final` between declarations of the 2026 edition.
+    fn at_constant(&self) -> bool {
+        features::modern()
+            && (self.peek() == &Tok::Final
+                || (self.peek() == &Tok::Public && self.peek_at(1) == &Tok::Final))
+    }
+
+    // `public final int SEA = 63;`
+    fn constant(&mut self) -> PResult<FnDecl> {
+        let public = (self.peek() == &Tok::Public).then(|| self.bump().span);
+        let start = self.expect(Tok::Final)?;
+        let (ret, ret_span) = self.ty()?;
+        let name = self.name()?;
+        self.expect(Tok::Eq)?;
+        if self.peek() == &Tok::LBrace {
+            return Err(Diagnostic::new(
+                Code::BadConst,
+                ret_span,
+                msg::constant_type(ret.name()),
+            ));
+        }
+        let value = self.expr()?;
+        let close = self.expect(Tok::Semi)?;
+        Ok(FnDecl {
+            public,
+            tparams: Vec::new(),
+            bounds: Vec::new(),
+            name,
+            params: Vec::new(),
+            ret,
+            ret_span,
+            body: Block {
+                stmts: vec![Stmt::Return {
+                    value: Some(value),
+                    span: start.to(close),
+                }],
+                close,
+            },
+            method: None,
+            mutating: None,
+            modern: true,
+            constant: true,
+        })
+    }
+
     fn at_extern(&self) -> bool {
         matches!(self.peek(), Tok::Ident(n) if n == EXTERN)
             && matches!(self.peek_at(1), Tok::Str(_))
@@ -541,6 +589,7 @@ impl Parser {
             method: None,
             mutating: None,
             modern: features::modern(),
+            constant: false,
         };
         let wrapper = FnDecl {
             public: None,
@@ -557,6 +606,7 @@ impl Parser {
             method: None,
             mutating: None,
             modern: features::modern(),
+            constant: false,
         };
         Ok((wrapper, stub))
     }
@@ -602,6 +652,7 @@ impl Parser {
         let body = self.block()?;
         Ok(FnDecl {
             modern: features::modern(),
+            constant: false,
             public: None,
             tparams: Vec::new(),
             bounds: Vec::new(),
@@ -974,6 +1025,7 @@ impl Parser {
             method: None,
             mutating: None,
             modern: features::modern(),
+            constant: false,
         })
     }
 

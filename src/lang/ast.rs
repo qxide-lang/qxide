@@ -397,6 +397,9 @@ pub struct Program {
     pub enums: Vec<EnumDecl>,
     pub ifaces: Vec<IfaceDecl>,
     pub fns: Vec<FnDecl>,
+    // Names that stand for a constant unless a variable in scope hides it, found when linking:
+    // their span and the constant's qualified name.
+    pub consts: super::constants::Uses,
 }
 
 impl Program {
@@ -551,6 +554,8 @@ pub struct FnDecl {
     pub mutating: Option<Span>,
     // Written in the 2026 edition, until `numbers::lower` has made its operations explicit.
     pub modern: bool,
+    // A top-level constant (src/lang/constants.rs): no parameters, and `return value;` as the body.
+    pub constant: bool,
 }
 
 #[derive(Debug, Clone)]

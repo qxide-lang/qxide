@@ -333,6 +333,7 @@ impl Lower<'_, '_> {
             method: None,
             mutating: None,
             modern: false,
+            constant: false,
         });
         name
     }

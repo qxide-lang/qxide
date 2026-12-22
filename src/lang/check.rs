@@ -9,7 +9,7 @@ use super::msg;
 use super::names;
 use super::native;
 use super::pure;
-use super::{features, numbers, values};
+use super::{constants, features, numbers, values};
 
 pub const BUILTINS: &[&str] = &[
     "qubit", "qreg", "h", "x", "z", "s", "sdg", "t", "tdg", "reset", "rx", "ry", "rz", "cx", "ccx",
@@ -113,6 +113,8 @@ pub struct Inferred {
     pub values: Option<values::Types>,
     /// Types in the functions of the 2026 edition, for `numbers::lower`.
     pub numbers: numbers::Types,
+    /// Names that stand for a constant: the `Program::consts` no variable hides.
+    pub consts: constants::Uses,
 }
 
 fn key(s: Span) -> (usize, usize) {
@@ -401,8 +403,11 @@ struct Checker {
     errors: Vec<Diagnostic>,
     // The function being checked is written in the 2026 edition.
     modern: bool,
+    // `Program::consts`, and the qualified names of the constants, which are no functions to call.
+    consts: constants::Uses,
+    constant_fns: HashSet<String>,
     // Values of the `int` literals of its body, by span: they may initialize a `short` or `byte`.
-    consts: HashMap<(usize, usize), i64>,
+    ints: HashMap<(usize, usize), i64>,
 }
 
 /// `require_main: false` checks a library module, which has no `main`.
@@ -434,6 +439,9 @@ pub fn check_infer(p: &Program, require_main: bool) -> (Vec<Diagnostic>, Inferre
         .filter(|e| e.prelude)
         .map(|e| Ty::enum_named(&e.name.name))
         .collect();
+    c.consts = p.consts.clone();
+    let constants = p.fns.iter().filter(|f| f.constant);
+    c.constant_fns = constants.map(|f| f.name.name.clone()).collect();
     c.struct_decls(p);
     c.signatures(p, require_main);
     c.conformance(p);
@@ -482,6 +490,8 @@ impl Checker {
             errors: Vec::new(),
             modern: false,
             consts: HashMap::new(),
+            constant_fns: HashSet::new(),
+            ints: HashMap::new(),
         }
     }
 
@@ -1173,8 +1183,42 @@ impl Checker {
 
     fn function(&mut self, f: &FnDecl) {
         self.modern = f.modern;
-        self.consts.clear();
-        features::with_edition(f.modern, || self.function_body(f));
+        self.ints.clear();
+        features::with_edition(f.modern, || {
+            if f.constant {
+                self.constant_decl(f);
+            }
+            self.function_body(f)
+        });
+    }
+
+    // `final T NAME = value;` at the top level: a number, `boolean` or `String` made of literals,
+    // operators and other constants.
+    fn constant_decl(&mut self, f: &FnDecl) {
+        if !f.ret.is_numeric() && !matches!(f.ret, Ty::Boolean | Ty::String) {
+            let text = msg::constant_type(f.ret.name());
+            self.err(Code::BadConst, f.ret_span, text);
+        }
+        if f.name.name == "main" {
+            self.err(Code::BadConst, f.name.span, msg::constant_main());
+        }
+        if let Some(at) = constants::init(f).and_then(|e| self.not_constant(e)) {
+            self.err(Code::BadConst, at, msg::not_constant());
+        }
+    }
+
+    // The first part of `e` that is not constant.
+    fn not_constant(&self, e: &Expr) -> Option<Span> {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => None,
+            // Anything else named here is reported as unknown.
+            ExprKind::Var(_) => None,
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => self.not_constant(expr),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.not_constant(lhs).or_else(|| self.not_constant(rhs))
+            }
+            _ => Some(e.span),
+        }
     }
 
     // The type of lengths and positions: `int` in either edition.
@@ -1841,7 +1885,7 @@ impl Checker {
 
     // Whether the expression at `at` is an `int` constant that a `short` or `byte` can hold.
     fn const_fits(&self, at: Span, want: Ty) -> bool {
-        let Some(&n) = self.consts.get(&(at.start, at.end)) else {
+        let Some(&n) = self.ints.get(&(at.start, at.end)) else {
             return false;
         };
         match want {
@@ -2005,7 +2049,7 @@ impl Checker {
                 self.expr(expr)
             }
             ExprKind::Int(n) if self.modern => {
-                self.consts.insert((e.span.start, e.span.end), *n);
+                self.ints.insert((e.span.start, e.span.end), *n);
                 Ty::I32
             }
             ExprKind::Int(_) => Ty::Int,
@@ -2025,6 +2069,13 @@ impl Checker {
                         self.use_var(id, e.span);
                     }
                     self.vars[id].ty
+                }
+                None if self.consts.contains_key(&(e.span.start, e.span.end)) => {
+                    let at = (e.span.start, e.span.end);
+                    let q = self.consts[&at].clone();
+                    let t = self.fns.get(&q).map_or(Ty::Error, |f| f.ret);
+                    self.inferred.consts.insert(at, q);
+                    t
                 }
                 None if constant(name).is_some() => Ty::Double,
                 None => {
@@ -2207,11 +2258,11 @@ impl Checker {
                         }
                         self.numeric(expr.span, t);
                         if let Some(&n) = self
-                            .consts
+                            .ints
                             .get(&(expr.span.start, expr.span.end))
                             .filter(|_| self.modern)
                         {
-                            self.consts.insert((e.span.start, e.span.end), -n);
+                            self.ints.insert((e.span.start, e.span.end), -n);
                         }
                         self.promoted(t, t)
                     }
@@ -3295,7 +3346,8 @@ impl Checker {
                 self.deprecated(name, &short, Some(new));
             }
         }
-        let Some(sig) = self.fns.get(n) else {
+        let known = !self.constant_fns.contains(n);
+        let Some(sig) = self.fns.get(n).filter(|_| known) else {
             self.err(Code::UnknownFn, name.span, msg::unknown_fn(n));
             for a in args {
                 self.expr(a);

@@ -7,6 +7,7 @@ mod check;
 // The desktop runtime (crates/qxide-app-runtime) uses all of it; the CLI only checks commands.
 #[allow(dead_code)]
 pub mod command;
+mod constants;
 mod diag;
 // `qxide doc`: the CLI only.
 #[allow(dead_code)]
@@ -177,6 +178,7 @@ fn front_in_edition(
         // Deprecated aliases become their canonical names before any engine sees the program.
         names::rename(&mut program, &inferred.renames);
         let _modern = numbers::lower(&mut program, &mut inferred.numbers);
+        constants::inline(&mut program, &inferred.consts).map_err(|d| vec![d])?;
         let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
         // An instance such as `Wrap<Shape>` may reach itself through an interface.
         let cycles = check::type_cycles(&program);

@@ -645,6 +645,25 @@ void main() {
             run_editions(app, &lib, 1, [true, false, false]).as_deref(),
             Ok("4294967294 -2 -2 0.3333333333333333\n")
         );
+        // Constants are imported like functions, by either edition.
+        let lib = [(
+            "other/src/lib.qx",
+            "public final int SEA = LOW + 60; final int LOW = 3; public final float PART = 0.1f;",
+        )];
+        let app = "import other.*; void main() { println(\"{} {}\", SEA, PART); }";
+        for (modern, want) in [(true, "63 0.1\n"), (false, "63 0.10000000149011612\n")] {
+            assert_eq!(
+                run_editions(app, &lib, 1, [modern, false, true]).as_deref(),
+                Ok(want)
+            );
+        }
+        let private = "import other.LOW; void main() {}";
+        let err = run_editions(private, &lib, 1, [true, false, true]).unwrap_err();
+        assert!(err.contains("Q0504"), "{err}");
+        let lib = [(
+            "other/src/lib.qx",
+            "public int twice(int n) { return n * 2; }\npublic double third(double x) { return x / 3; }",
+        )];
         let over = "import other.twice; import other.third;
 void main() { println(\"{} {}\", twice(9223372036854775807L), third(1)); }";
         let err = run_editions(over, &lib, 1, [true, false, false]).unwrap_err();

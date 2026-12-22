@@ -26,6 +26,22 @@ pub fn edition_with_values() -> String {
     "edition 2026 does not work with `--experimental value-semantics`".into()
 }
 
+pub fn not_constant() -> String {
+    "a top-level constant must be made of literals, operators and other constants".into()
+}
+
+pub fn constant_type(ty: &str) -> String {
+    format!("a top-level constant is a number, `boolean` or `String`; found `{ty}`")
+}
+
+pub fn constant_main() -> String {
+    "`main` is the program's entry function and cannot be a constant".into()
+}
+
+pub fn constant_cycle(name: &str) -> String {
+    format!("the constant `{name}` depends on itself")
+}
+
 pub fn int32_too_large() -> String {
     "integer literal is too large for `int`; add `L` for a `long`".into()
 }

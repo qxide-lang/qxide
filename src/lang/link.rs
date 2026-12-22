@@ -4,7 +4,7 @@
 // the checker and interpreter see a single program and enforce linearity across modules
 // through ordinary function signatures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::ast::*;
@@ -74,6 +74,9 @@ struct Linker<'a> {
     // Imports on the current DFS path as (importing module, import span).
     path: Vec<(usize, Span)>,
     errors: Vec<Diagnostic>,
+    // Qualified names of the top-level constants, and where they may be named (`Program::consts`).
+    constants: HashSet<String>,
+    consts: super::constants::Uses,
 }
 
 /// Lexes, parses and links `src` plus every module it imports. The source map covers all files
@@ -95,6 +98,8 @@ pub fn link(
         visit: Vec::new(),
         path: Vec::new(),
         errors: Vec::new(),
+        constants: HashSet::new(),
+        consts: HashMap::new(),
     };
     let entry = project.and_then(|p| p.packages.get(p.entry_package));
     let modern = entry.map_or_else(features::modern, |p| p.modern);
@@ -102,8 +107,8 @@ pub fn link(
         Ok(p) => p,
         Err(d) => return (l.map, Err(vec![d])),
     };
-    // Single-file programs without imports take the old path unchanged.
-    if program.imports.is_empty() {
+    // Single-file programs without imports take the old path unchanged; constants need resolving.
+    if program.imports.is_empty() && !program.fns.iter().any(|f| f.constant) {
         let errors = extern_errors(&program, perms, true);
         if !errors.is_empty() {
             return (l.map, Err(errors));
@@ -160,6 +165,7 @@ pub fn link(
         enums,
         ifaces,
         fns,
+        consts: std::mem::take(&mut l.consts),
     };
     add_prelude(&mut l.map, &mut program);
     program.lift_methods();
@@ -626,6 +632,12 @@ impl Linker<'_> {
     fn resolve_names(&mut self) {
         // Every scope is built before any function is renamed, since scopes look up bare names.
         let scopes: Vec<Scope> = (0..self.modules.len()).map(|m| self.scope(m)).collect();
+        for m in &self.modules {
+            for f in m.program.fns.iter().filter(|f| f.constant) {
+                self.constants
+                    .insert(format!("{}{}", m.prefix, f.name.name));
+            }
+        }
         for (m, scope) in scopes.iter().enumerate() {
             let mut fns = std::mem::take(&mut self.modules[m].program.fns);
             for f in &mut fns {
@@ -898,11 +910,19 @@ impl Linker<'_> {
             ExprKind::Field { recv, .. }
             | ExprKind::Try { expr: recv, .. }
             | ExprKind::Inout { expr: recv } => self.rewrite_expr(scope, recv),
-            ExprKind::Int(_)
-            | ExprKind::Double(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Str(_)
-            | ExprKind::Var(_) => {}
+            ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {}
+            ExprKind::Var(n) => {
+                let q = match (
+                    scope.local.get(n).or_else(|| scope.explicit.get(n)),
+                    scope.wild.get(n).map(Vec::as_slice),
+                ) {
+                    (Some(q), _) | (None, Some([(q, _)])) => q,
+                    _ => return,
+                };
+                if self.constants.contains(q) {
+                    self.consts.insert((e.span.start, e.span.end), q.clone());
+                }
+            }
         }
     }
 }
