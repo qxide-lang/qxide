@@ -124,3 +124,35 @@ void main() {{ println(\"{{}}\", sum()); }}"
     assert!(out.contains("95"), "{out}");
     assert!(took.as_secs() < 20, "{took:?}");
 }
+
+// `a[i] op= v`: a wrong `i` is reported before anything `v` reports (JLS 15.26.2). `a[i] = v`
+// evaluates `v` first (JLS 15.26.1).
+#[test]
+fn a_compound_store_checks_its_index_first() {
+    let program = |store: &str| {
+        format!(
+            "int g(int z) {{ return 1 / z; }}
+int f(int[] a, String[] s, int i, int z) {{ {store} return a[0]; }}
+void main() {{ int[] a = {{1}}; String[] s = {{\"a\"}}; println(\"{{}}\", f(a, s, 5, 0)); }}"
+        )
+    };
+    for (store, want) in [
+        ("a[i] += 1 / z;", "Q0403"),
+        ("a[i] -= g(z);", "Q0403"),
+        ("a[i] *= a[i + 1];", "index is 5"),
+        ("a[-1] += a[i];", "index is -1"),
+        ("s[i] += 1 / z;", "Q0403"),
+        ("a[0] += 1 / z;", "Q0402"),
+        ("a[0] /= z;", "Q0402"),
+        ("a[i] = 1 / z;", "Q0402"),
+    ] {
+        let src = program(store);
+        let out = run(&src);
+        assert!(out.contains(want), "2026: {store}: want {want}\n{out}");
+        let first = on(Engine::Ast, &src);
+        assert!(first.contains(want), "{store}: want {want}\n{first}");
+        assert_eq!(on(Engine::Ir, &src), first, "{store}");
+        #[cfg(feature = "jit")]
+        assert_eq!(on(Engine::Jit, &src), first, "{store}");
+    }
+}

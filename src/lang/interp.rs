@@ -728,6 +728,11 @@ impl<'p> Interp<'p, '_> {
     ) -> R<Flow> {
         let a = self.expr(c, f, base)?;
         let i = self.int(c, f, index)?;
+        // `a[i] op= v` reads `a[i]` before it evaluates `v` (JLS 15.26.2). `v` calls nothing that
+        // could change the element (`compound::lower`), so only the error of the read shows.
+        if let (Some(_), Value::Array(a)) = (op, &a) {
+            machine::checked_index(i, a.borrow().len(), span)?;
+        }
         let v = self.expr(c, f, value)?;
         self.m.set_index(a, i, op, v, span)?;
         Ok(Flow::Next)

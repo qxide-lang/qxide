@@ -441,8 +441,34 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 value,
                 span,
             } => {
+                let array = base;
                 let base = self.expr(base);
                 let index = self.expr(index);
+                if op.is_some() {
+                    // Reads the element first, for the error alone (`interp::set_index`). A
+                    // variable is loaded again: native code borrows a register that is used once.
+                    let slot = match &array.kind {
+                        ExprKind::Var(name) => self.lookup(name).0,
+                        _ => None,
+                    };
+                    let base = match slot {
+                        Some(slot) => {
+                            let dst = self.reg(self.ty(base));
+                            self.emit(Inst::Load { dst, slot });
+                            dst
+                        }
+                        None => base,
+                    };
+                    if let Some(t) = self.ty(base).elem() {
+                        let dst = self.reg(t);
+                        self.emit(Inst::Index {
+                            dst,
+                            base,
+                            index,
+                            span: *span,
+                        });
+                    }
+                }
                 let value = self.expr(value);
                 self.emit(Inst::SetIndex {
                     base,
