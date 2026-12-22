@@ -8,6 +8,7 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
+mod shapes;
 #[cfg(test)]
 mod tests;
 

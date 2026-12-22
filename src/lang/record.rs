@@ -186,6 +186,23 @@ impl Layouts {
         Rc::new(Layouts { map, enums, above })
     }
 
+    /// Every struct with the types of its fields, and every enum with those of each variant, by
+    /// name.
+    pub fn objects(&self) -> Vec<(Ty, Vec<Vec<Ty>>)> {
+        let types = |l: &Layout| l.fields.iter().map(|(_, t)| *t).collect();
+        let structs = self
+            .map
+            .iter()
+            .map(|(id, l)| (Ty::Struct(*id), vec![types(l)]));
+        let enums = self.enums.iter().map(|(id, l)| {
+            let variants = l.variants.iter().map(|(_, l)| types(l));
+            (Ty::Enum(*id), variants.collect())
+        });
+        let mut all: Vec<_> = structs.chain(enums).collect();
+        all.sort_by_key(|(t, _)| t.key_name());
+        all
+    }
+
     /// `v instanceof want`; `null` is nothing.
     pub fn is(&self, v: &Value, want: Ty) -> bool {
         super::interp::dyn_type(v).is_some_and(|t| {

@@ -5,6 +5,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use super::super::ast::{Ty, TyId};
+use super::shapes::{self, Kind, Object, Shapes};
 use super::*;
 
 const LEAF: ShapeId = 1; // text or numbers
@@ -306,4 +308,110 @@ fn pauses_with_a_million_objects() {
     let ns = t.elapsed().as_secs_f64() * 1e9 / rounds as f64;
     println!("{ns:.1} ns per object, worst step {worst:.2} ms, worst start {start:.2} ms");
     println!("{:?}", h.stats);
+}
+
+fn shapes_of(src: &str) -> (Shapes, Vec<Refs>) {
+    use super::super::{features, front, record::Layouts};
+    features::set_classes(true);
+    let p = features::with_edition(true, || front(src));
+    features::set_classes(false);
+    Shapes::of(&Layouts::of(&p.unwrap())).unwrap()
+}
+
+fn id(t: Ty) -> TyId {
+    match t {
+        Ty::Struct(id) | Ty::Enum(id) => id,
+        _ => panic!("{t:?}"),
+    }
+}
+
+fn places(o: &Object) -> Vec<u32> {
+    o.slots.iter().map(|s| s.at).collect()
+}
+
+fn at(refs: &[Refs], o: &Object) -> Vec<u32> {
+    match &refs[o.shape as usize] {
+        Refs::None => Vec::new(),
+        Refs::At(at) => at.to_vec(),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
+fn fields_have_one_place_in_a_class_and_below_it() {
+    let (all, refs) = shapes_of(
+        "class Entity { byte kind; int id; boolean dead; Entity? target; }
+class Mob extends Entity { short hp; String name; double x; float y; }
+struct Vec3 { float x; float y; float z; }
+enum Tag { End, Num(byte n, long v), Items(List<Tag> tags, int[] sizes) }
+void main() { }",
+    );
+    let object = |n: &str| all.object(id(Ty::struct_named(n))).unwrap();
+    let (entity, mob, vec3) = (object("Entity"), object("Mob"), object("Vec3"));
+    assert_eq!(places(entity), [8, 12, 16, 24]);
+    assert_eq!(entity.body, 24);
+    assert_eq!(at(&refs, entity), [24]);
+    assert_eq!(places(mob), [8, 12, 16, 24, 32, 40, 48, 56]);
+    assert_eq!(at(&refs, mob), [24, 40]);
+    assert_eq!((places(vec3), vec3.body), (vec![8, 12, 16], 12));
+    assert!(at(&refs, vec3).is_empty());
+
+    let tag = Ty::enum_named("Tag");
+    let variant = |t: u32| all.variant(id(tag), t).unwrap();
+    assert_eq!((places(variant(0)), variant(0).body), (vec![], 0));
+    assert_eq!(places(variant(1)), [8, 16]);
+    assert!(at(&refs, variant(1)).is_empty());
+    assert_eq!(at(&refs, variant(2)), [8, 16]);
+    assert!(all.variant(id(tag), 3).is_none());
+
+    // Every shape is one type's, and says which.
+    for (o, want) in [
+        (mob, (Ty::struct_named("Mob"), 0)),
+        (variant(0), (tag, 0)),
+        (variant(2), (tag, 2)),
+    ] {
+        assert_eq!(all.type_of(o.shape), Some(want));
+    }
+    assert_eq!(all.type_of(shapes::TEXT), None);
+    assert_eq!(all.type_of(Shapes::array(Kind::Ref)), None);
+    assert!(matches!(
+        refs[Shapes::array(Kind::Ref) as usize],
+        Refs::Elements
+    ));
+    assert!(matches!(
+        refs[Shapes::array(Kind::Bool) as usize],
+        Refs::None
+    ));
+}
+
+#[test]
+fn objects_of_a_program_live_while_reached() {
+    let (all, refs) = shapes_of(
+        "class Node { byte b; Node? next; int[]? data; }
+void main() { }",
+    );
+    let node = all.object(id(Ty::struct_named("Node"))).unwrap();
+    let mut h = Heap::new(refs, 1 << 20, true);
+    let set = |h: &mut Heap, r: Ref, field: usize, v: Ref| {
+        let p = (r.0 as usize + node.slots[field].at as usize) as *mut u64;
+        unsafe {
+            h.barrier(*p);
+            *p = v.0;
+        }
+    };
+    // Two nodes that refer to each other, and the numbers only the second one reaches.
+    let a = h.alloc(node.shape, 0, node.body);
+    let b = h.alloc(node.shape, 0, node.body);
+    let data = h.alloc(Shapes::array(Kind::I32), 4, 16);
+    set(&mut h, a, 1, b);
+    set(&mut h, b, 1, a);
+    set(&mut h, b, 2, data);
+    h.collect(&mut |see| see(a));
+    for r in [a, b, data] {
+        assert_eq!(h.object_at(r.0), Some(r));
+    }
+    h.collect(&mut |_| {});
+    for r in [a, b, data] {
+        assert_eq!(h.object_at(r.0), None);
+    }
 }
