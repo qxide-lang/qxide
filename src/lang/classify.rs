@@ -72,7 +72,8 @@ impl Types {
         }
         Some(match t {
             Ty::Int | Ty::I32 | Ty::I16 | Ty::I8 => "0".into(),
-            Ty::Double | Ty::F32 => "0.0".into(),
+            Ty::Double => "0.0".into(),
+            Ty::F32 => "0.0f".into(),
             Ty::Boolean => "false".into(),
             Ty::String => "\"\"".into(),
             Ty::Array(_) => {

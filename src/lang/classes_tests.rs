@@ -315,17 +315,46 @@ fn structs_are_values_and_classes_are_not() {
     assert_eq!(shared.matches(&nines).count(), 3, "{shared}");
 }
 
+// An array is shared even where a struct would be copied: its elements stay the same places.
+#[test]
+fn arrays_of_structs_are_not_copied() {
+    prints(
+        "interface F { int at(int i); } <T> T same(T t) { return t; }
+struct V { int n;
+    void viaGeneric(V[] xs) { V[] ys = same(xs); this.n += 1; }
+    void viaLambda(V[] xs) { F f = i -> xs[i].n; this.n += 1; }
+    int seen(V[] xs) { F f = i -> xs[i].n; this.n += 1; return f.at(0); } }
+int a() { V[] xs = {new V(1)}; xs[0].viaGeneric(xs); return xs[0].n; }
+int b() { V[] xs = {new V(1)}; xs[0].viaLambda(xs); return xs[0].n; }
+int c() { V[] xs = {new V(1)}; return xs[0].seen(xs); }
+void main() { println(\"{} {} {}\", a(), b(), c()); }",
+        &["2 2 2"],
+    );
+}
+
+// A long chain is freed without recursion.
+#[test]
+fn long_chains_are_dropped() {
+    prints(
+        "class Node { int v; Node? next; }
+Node? chain(int n) { Node? h = null; for i in 0..n { h = new Node(i, h); } return h; }
+void main() { Node? h = chain(300000); println(\"{}\", h!.v); h = null; println(\"done\"); }",
+        &["299999", "done"],
+    );
+}
+
 // `qxide fix --classes` keeps what a program with shared structs prints.
 #[test]
 fn shared_structs_become_classes() {
     let src = "struct V { int n; double d; } enum Kind { One(V v), Two }
 struct B { V v; String s; int[][] g; List<int> l; Kind k; boolean on; long far;
     V[] more(int n) { return new V[n]; } }
+struct N { float f; short s; byte b; }
 int len2(int n) { return n + 1; }
 void main() {
     B[] bs = new B[3]; B b = bs[0]; b.v.n = 5; b.l.add(1); int k = 2;
     V[][] grid = new V[2][k]; grid[1][1].n = 7; V[] vs = bs[1].more(len2(len(new V[2]))); vs[0].n = 4;
-    Kind[] ks = new Kind[2]; match ks[0] { One(v) => { v.n = 6; } Two => { } } int[] plain = new int[2];
+    Kind[] ks = new Kind[2]; match ks[0] { One(v) => { v.n = 6; } Two => { } } int[] plain = new int[2]; N[] ns = new N[2]; ns[1].f += 0.5f;
     println(\"{} {} {} {}\", bs[0].v.n, bs[1].v.n, bs[0].l.size(), bs[1].l.size());
     println(\"{} {} {} {} {}\", grid[1][1].n, grid[0][1].n, len(vs), vs[0].n + vs[2].n, len(plain));
     match ks[0] { One(v) => { println(\"k{}\", v.n); } Two => { } }
@@ -356,7 +385,7 @@ void main() { println(\"{}\", go()); }",
         &["1484"],
     );
     reports(
-        "struct V { int n; } struct B { V v; } class C { V v; } V f() { return new V(1); } C c() { return new C(new V(1)); }",
+        "interface I { } struct W implements I { float f; } struct V { int n; } struct B { V v; } class C { V v; } V f() { return new V(1); } C c() { return new C(new V(1)); }",
         &[
             ("f().n = 2;", "Q0238"),
             ("List<B> l = new List<B>(); l.add(new B(f())); l.get(0).v.n = 2;", "Q0238"),
@@ -364,6 +393,8 @@ void main() { println(\"{}\", go()); }",
             ("V[] vs = {f()}; for v in vs { v.n = 2; }", "Q0238"),
             ("List<B> l = new List<B>(); for b in l { b.v.n = 2; }", "Q0238"),
             ("C[] cs = {c()}; for x in cs { x.v.n = 2; } println(\"ok{}\", cs[0].v.n);", "ok2"),
+            ("I i = new W(1.5f); if i instanceof W w { }", "not an object"),
+            ("I i = new W(1.5f); if i instanceof W { println(\"w{}\", ((W) i).f); }", "w1.5"),
             ("V? v = null;", "Q0236"),
         ],
     );

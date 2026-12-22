@@ -525,7 +525,8 @@ impl Mono<'_> {
                 self.exprs(elems, map)
             }
             ExprKind::NonNull { expr } | ExprKind::Inout { expr } => self.expr(expr, map),
-            ExprKind::Copy { ty, expr } => {
+            ExprKind::Copy { ty, elems, expr } => {
+                let elems = *elems;
                 let t = self.ty(*ty, map, e.span)?;
                 self.expr(expr, map)?;
                 let inner = std::mem::replace(
@@ -535,7 +536,7 @@ impl Mono<'_> {
                         span: e.span,
                     },
                 );
-                let s = t.elem().unwrap_or(t);
+                let s = t.elem().filter(|_| elems).unwrap_or(t);
                 let base = s.generic_args().map_or(s, |(b, _)| b);
                 if self.values.contains(&base) {
                     self.copied.push(t);

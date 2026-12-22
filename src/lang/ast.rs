@@ -962,10 +962,12 @@ pub enum ExprKind {
         ty: Ty,
         args: Vec<Expr>,
     },
-    // The value of `expr`, of type `ty`, for a second place: a copy of a value struct (and, from
-    // `toArray`, `keys` and `values`, of each element). `mono` removes it.
+    // The value of `expr`, of type `ty`, for a second place: a copy of a value struct or, with
+    // `elems`, the new array from `toArray`, `keys` or `values` with a copy of each element. Other
+    // arrays are shared: their elements stay the same places. `mono` removes it.
     Copy {
         ty: Ty,
+        elems: bool,
         expr: Box<Expr>,
     },
     // `x instanceof Player p`: whether the object is one. `p` is then the object, else `null`;

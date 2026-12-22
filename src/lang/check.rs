@@ -1888,6 +1888,17 @@ impl Checker {
                 name,
                 init,
             } => {
+                // `x instanceof V v`: `null` where the test fails is what a value cannot be.
+                if matches!(init.kind, ExprKind::Null) && init.span == name.span {
+                    let value = |t: &Ty| self.is_value(*t) || matches!(t, Ty::Enum(_));
+                    if let Some(t) = ty.and_then(Ty::opt).filter(value) {
+                        let text = msg::no_value_pattern(t.name());
+                        self.err(Code::NullableUse, name.span, text).help =
+                            Some(msg::help_no_value_pattern(t.name()));
+                        self.declare(name, Ty::Error, false);
+                        return false;
+                    }
+                }
                 self.hint = *ty;
                 let found = self.let_init(init);
                 self.hint = None;

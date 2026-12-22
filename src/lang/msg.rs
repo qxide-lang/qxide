@@ -38,6 +38,14 @@ pub fn null_value() -> String {
     "this value is `null`".into()
 }
 
+pub fn no_value_pattern(ty: &str) -> String {
+    format!("`instanceof` cannot name a `{ty}`: it is a value, not an object")
+}
+
+pub fn help_no_value_pattern(ty: &str) -> String {
+    format!("test with `x instanceof {ty}` and take a copy with `({ty}) x`")
+}
+
 pub fn store_to_copy(ty: &str) -> String {
     format!("this changes a copy: `{ty}` is a struct, and the value here is not kept")
 }

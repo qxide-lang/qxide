@@ -33,13 +33,14 @@ pub fn mark(p: &mut Program, copies: &Copies) {
 
 /// `e` as a copy, if `ty` may be a value struct.
 pub fn copy(e: Expr, ty: Ty) -> Expr {
-    if !features::classes() || !matches!(ty, Ty::Struct(_) | Ty::Param(_) | Ty::Array(_)) {
+    if !features::classes() || !matches!(ty, Ty::Struct(_) | Ty::Param(_)) {
         return e;
     }
     Expr {
         span: e.span,
         kind: ExprKind::Copy {
             ty,
+            elems: false,
             expr: Box::new(e),
         },
     }
@@ -73,6 +74,8 @@ impl Mark<'_> {
             let inner = Expr { kind: inner, span };
             e.kind = ExprKind::Copy {
                 ty,
+                // The checker records arrays only where they are new.
+                elems: matches!(ty, Ty::Array(_)),
                 expr: Box::new(inner),
             };
         }
