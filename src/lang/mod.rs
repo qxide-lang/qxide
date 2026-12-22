@@ -30,6 +30,7 @@ mod mono;
 mod msg;
 mod names;
 mod native;
+mod numbers;
 mod parser;
 mod pure;
 mod record;
@@ -61,6 +62,8 @@ mod limits_tests;
 #[cfg(test)]
 mod app_limits_tests;
 
+#[cfg(test)]
+mod edition_tests;
 #[cfg(test)]
 mod names_tests;
 
@@ -118,6 +121,13 @@ pub fn read_file(path: &Path) -> std::io::Result<String> {
 }
 
 impl<'a> Input<'a> {
+    /// Whether the source is in the 2026 edition: as its package says, else as the command line.
+    pub fn modern(&self) -> bool {
+        self.project
+            .and_then(|p| p.packages.get(p.entry_package))
+            .map_or_else(features::modern, |p| p.modern)
+    }
+
     /// A lone file: no project, so any `import` other than `std` is an error. Standard modules
     /// as in `qxide run` without `--allow`.
     pub fn file(name: &'a str, src: &'a str) -> Self {
@@ -140,17 +150,33 @@ fn front_input(
     input: &Input,
     require_main: bool,
 ) -> (SourceMap, Result<ast::Program, Vec<Diagnostic>>) {
+    features::with_edition(input.modern(), || front_in_edition(input, require_main))
+}
+
+// `front_input`, with diagnostics naming types as the entry's edition does.
+fn front_in_edition(
+    input: &Input,
+    require_main: bool,
+) -> (SourceMap, Result<ast::Program, Vec<Diagnostic>>) {
     let src = strip_bom(input.src);
     let (map, linked) = link::link(input.name, src, input.project, input.read, &input.perms);
     set_warnings(&map, &[]);
     let checked = linked.and_then(|mut program| {
-        let (errors, inferred) = check::check_infer(&program, require_main);
+        if features::value_semantics() {
+            if let Some(f) = program.fns.iter().find(|f| f.modern) {
+                let at = f.name.span;
+                let text = msg::edition_with_values();
+                return Err(vec![Diagnostic::new(Code::RemovedSyntax, at, text)]);
+            }
+        }
+        let (errors, mut inferred) = check::check_infer(&program, require_main);
         set_warnings(&map, &inferred.warnings);
         if !errors.is_empty() {
             return Err(errors);
         }
         // Deprecated aliases become their canonical names before any engine sees the program.
         names::rename(&mut program, &inferred.renames);
+        let _modern = numbers::lower(&mut program, &mut inferred.numbers);
         let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
         // An instance such as `Wrap<Shape>` may reach itself through an interface.
         let cycles = check::type_cycles(&program);
@@ -161,7 +187,7 @@ fn front_input(
         // value semantics the instances decide what the generic check left open, and
         // `values_lowered` reports what they find.
         #[cfg(debug_assertions)]
-        if !features::value_semantics() {
+        if !features::value_semantics() && !_modern {
             let again = check::check_with(&program, require_main);
             debug_assert!(again.is_empty(), "monomorphized program: {again:?}");
         }

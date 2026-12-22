@@ -18,6 +18,11 @@ pub enum ArrayData {
     Int(Vec<i64>),
     Double(Vec<f64>),
     Bool(Vec<bool>),
+    // `int[]`, `short[]`, `byte[]` and `float[]` of the 2026 edition.
+    I32(Vec<i32>),
+    I16(Vec<i16>),
+    I8(Vec<i8>),
+    F32(Vec<f32>),
     // `String` elements and inner arrays.
     Other(Vec<Value>),
 }
@@ -30,6 +35,10 @@ impl ArrayData {
             ArrayData::Int(v) => v.len(),
             ArrayData::Double(v) => v.len(),
             ArrayData::Bool(v) => v.len(),
+            ArrayData::I32(v) => v.len(),
+            ArrayData::I16(v) => v.len(),
+            ArrayData::I8(v) => v.len(),
+            ArrayData::F32(v) => v.len(),
             ArrayData::Other(v) => v.len(),
         }
     }
@@ -39,6 +48,10 @@ impl ArrayData {
             ArrayData::Int(v) => Value::Int(v[i]),
             ArrayData::Double(v) => Value::Double(v[i]),
             ArrayData::Bool(v) => Value::Bool(v[i]),
+            ArrayData::I32(v) => Value::Int(i64::from(v[i])),
+            ArrayData::I16(v) => Value::Int(i64::from(v[i])),
+            ArrayData::I8(v) => Value::Int(i64::from(v[i])),
+            ArrayData::F32(v) => Value::Double(f64::from(v[i])),
             ArrayData::Other(v) => v[i].clone(),
         }
     }
@@ -50,6 +63,12 @@ impl ArrayData {
             (ArrayData::Double(a), Value::Double(x)) => a[i] = x,
             (ArrayData::Double(a), Value::Int(n)) => a[i] = n as f64,
             (ArrayData::Bool(a), Value::Bool(b)) => a[i] = b,
+            // `a[i] op= v` may leave a wider result, which the element's type cuts off.
+            (ArrayData::I32(a), Value::Int(n)) => a[i] = n as i32,
+            (ArrayData::I16(a), Value::Int(n)) => a[i] = n as i16,
+            (ArrayData::I8(a), Value::Int(n)) => a[i] = n as i8,
+            (ArrayData::F32(a), Value::Double(x)) => a[i] = x as f32,
+            (ArrayData::F32(a), Value::Int(n)) => a[i] = n as f32,
             (
                 ArrayData::Other(a),
                 v @ (Value::Str(_)
@@ -68,7 +87,9 @@ impl ArrayData {
 fn elem_bytes(elem: Ty) -> u64 {
     match elem {
         Ty::Int | Ty::Double => 8,
-        Ty::Boolean => 1,
+        Ty::I32 | Ty::F32 => 4,
+        Ty::I16 => 2,
+        Ty::Boolean | Ty::I8 => 1,
         _ => std::mem::size_of::<Value>() as u64,
     }
 }
@@ -78,6 +99,10 @@ fn empty(elem: Ty) -> ArrayData {
         Ty::Int => ArrayData::Int(Vec::new()),
         Ty::Double => ArrayData::Double(Vec::new()),
         Ty::Boolean => ArrayData::Bool(Vec::new()),
+        Ty::I32 => ArrayData::I32(Vec::new()),
+        Ty::I16 => ArrayData::I16(Vec::new()),
+        Ty::I8 => ArrayData::I8(Vec::new()),
+        Ty::F32 => ArrayData::F32(Vec::new()),
         _ => ArrayData::Other(Vec::new()),
     }
 }
@@ -91,8 +116,8 @@ impl Machine<'_> {
     /// string, an empty array, or a struct of defaults (there is no `null`).
     pub fn default_value(&mut self, ty: Ty, span: Span) -> R<Value> {
         Ok(match ty {
-            Ty::Int => Value::Int(0),
-            Ty::Double => Value::Double(0.0),
+            Ty::Int | Ty::I32 | Ty::I16 | Ty::I8 => Value::Int(0),
+            Ty::Double | Ty::F32 => Value::Double(0.0),
             Ty::Boolean => Value::Bool(false),
             Ty::String => Value::Str(Rc::from("")),
             Ty::Array(_) => {
@@ -147,6 +172,10 @@ impl Machine<'_> {
             Ty::Int => ArrayData::Int(vec![0; n]),
             Ty::Double => ArrayData::Double(vec![0.0; n]),
             Ty::Boolean => ArrayData::Bool(vec![false; n]),
+            Ty::I32 => ArrayData::I32(vec![0; n]),
+            Ty::I16 => ArrayData::I16(vec![0; n]),
+            Ty::I8 => ArrayData::I8(vec![0; n]),
+            Ty::F32 => ArrayData::F32(vec![0.0; n]),
             Ty::Array(_) if !rest.is_empty() => {
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -170,39 +199,22 @@ impl Machine<'_> {
         let elem = ty.elem().ok_or_else(|| internal(span))?;
         self.charge_elems(vals.len(), elem, span)?;
         let mut data = empty(elem);
-        let ok = match &mut data {
-            ArrayData::Int(a) => vals.into_iter().all(|v| match v {
-                Value::Int(n) => {
-                    a.push(n);
-                    true
-                }
-                _ => false,
-            }),
-            ArrayData::Double(a) => vals.into_iter().all(|v| match v {
-                Value::Double(x) => {
-                    a.push(x);
-                    true
-                }
-                Value::Int(n) => {
-                    a.push(n as f64);
-                    true
-                }
-                _ => false,
-            }),
-            ArrayData::Bool(a) => vals.into_iter().all(|v| match v {
-                Value::Bool(b) => {
-                    a.push(b);
-                    true
-                }
-                _ => false,
-            }),
+        let n = vals.len();
+        match &mut data {
+            ArrayData::Int(a) => a.resize(n, 0),
+            ArrayData::Double(a) => a.resize(n, 0.0),
+            ArrayData::Bool(a) => a.resize(n, false),
+            ArrayData::I32(a) => a.resize(n, 0),
+            ArrayData::I16(a) => a.resize(n, 0),
+            ArrayData::I8(a) => a.resize(n, 0),
+            ArrayData::F32(a) => a.resize(n, 0.0),
             ArrayData::Other(a) => {
                 a.extend(vals);
-                true
+                return Ok(array(data));
             }
-        };
-        if !ok {
-            return Err(internal(span));
+        }
+        for (i, v) in vals.into_iter().enumerate() {
+            data.set(i, v, span)?;
         }
         Ok(array(data))
     }

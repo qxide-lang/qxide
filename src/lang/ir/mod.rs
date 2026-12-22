@@ -53,8 +53,8 @@ pub enum IrTy {
 impl IrTy {
     pub fn of(t: Ty) -> IrTy {
         match t {
-            Ty::Int => IrTy::I64,
-            Ty::Double => IrTy::F64,
+            Ty::Int | Ty::I32 | Ty::I16 | Ty::I8 => IrTy::I64,
+            Ty::Double | Ty::F32 => IrTy::F64,
             Ty::Boolean => IrTy::Bool,
             Ty::String => IrTy::Str,
             Ty::Bit => IrTy::Bit,
@@ -537,6 +537,34 @@ fn op_name(op: BinOp) -> &'static str {
         BinOp::Shl => "shl",
         BinOp::Shr => "shr",
         BinOp::UShr => "ushr",
+        BinOp::In(num, a) => {
+            const NAMES: [[&str; 8]; 6] = [
+                [
+                    "add.i64", "sub.i64", "mul.i64", "div.i64", "rem.i64", "shl.i64", "shr.i64",
+                    "ushr.i64",
+                ],
+                [
+                    "add.i32", "sub.i32", "mul.i32", "div.i32", "rem.i32", "shl.i32", "shr.i32",
+                    "ushr.i32",
+                ],
+                [
+                    "add.c32", "sub.c32", "mul.c32", "div.c32", "rem.c32", "shl.c32", "shr.c32",
+                    "ushr.c32",
+                ],
+                [
+                    "add.c16", "sub.c16", "mul.c16", "div.c16", "rem.c16", "shl.c16", "shr.c16",
+                    "ushr.c16",
+                ],
+                [
+                    "add.c8", "sub.c8", "mul.c8", "div.c8", "rem.c8", "shl.c8", "shr.c8", "ushr.c8",
+                ],
+                [
+                    "add.f32", "sub.f32", "mul.f32", "div.f32", "rem.f32", "shl.f32", "shr.f32",
+                    "ushr.f32",
+                ],
+            ];
+            NAMES[num as usize][a as usize]
+        }
     }
 }
 

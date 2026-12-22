@@ -314,6 +314,7 @@ impl<'p> Interp<'p, '_> {
                 end,
                 body,
             } => self.for_stmt(c, f, var, start, end, body),
+            Stmt::Checked(b) => self.block(c, f, b),
             Stmt::While { cond, body, span } => self.while_stmt(c, f, cond, body, *span),
             Stmt::SetIndex {
                 base,

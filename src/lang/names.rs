@@ -113,6 +113,7 @@ fn block(b: &mut Block, r: &HashMap<(usize, usize), String>) {
                 expr(e, r)
             }
             Stmt::If(i) => if_stmt(i, r),
+            Stmt::Checked(b) => block(b, r),
             Stmt::For {
                 start, end, body, ..
             } => {

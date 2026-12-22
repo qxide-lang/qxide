@@ -9,7 +9,7 @@ use super::msg;
 use super::names;
 use super::native;
 use super::pure;
-use super::{features, values};
+use super::{features, numbers, values};
 
 pub const BUILTINS: &[&str] = &[
     "qubit", "qreg", "h", "x", "z", "s", "sdg", "t", "tdg", "reset", "rx", "ry", "rz", "cx", "ccx",
@@ -111,6 +111,8 @@ pub struct Inferred {
     /// With `--experimental value-semantics`: the type of every checked expression (by span)
     /// and of every declared variable (by the span of its name), for `values::check`.
     pub values: Option<values::Types>,
+    /// Types in the functions of the 2026 edition, for `numbers::lower`.
+    pub numbers: numbers::Types,
 }
 
 fn key(s: Span) -> (usize, usize) {
@@ -138,14 +140,14 @@ fn mentions(t: Ty, p: Ty) -> bool {
 }
 
 // Binds the type parameters in `pat` (a callee's or a generic type's field type) by matching it
-// against the type `act` of a value. The first binding wins, except that `int` widens to
-// `double` (`pick(1, 2.5)` picks `double`).
+// against the type `act` of a value. The first binding wins, except that numbers
+// widen (`pick(1, 2.5)` picks `double`).
 fn unify(pat: Ty, act: Ty, map: &mut HashMap<Ty, Ty>) {
     match pat {
         Ty::Param(_) if act != Ty::Error => {
             let slot = map.entry(pat).or_insert(act);
-            if *slot == Ty::Int && act == Ty::Double {
-                *slot = Ty::Double;
+            if act.widens_from(*slot) {
+                *slot = act;
             }
         }
         Ty::Array(_) => {
@@ -225,6 +227,7 @@ fn scan_block(b: &Block, out: &mut Scan) {
                 scan_expr(end, out);
                 scan_block(body, out);
             }
+            Stmt::Checked(b) => scan_block(b, out),
             Stmt::While { cond, body, .. } => {
                 scan_expr(cond, out);
                 scan_block(body, out);
@@ -396,6 +399,10 @@ struct Checker {
     loops: Vec<Loop>,
     ret: Ty,
     errors: Vec<Diagnostic>,
+    // The function being checked is written in the 2026 edition.
+    modern: bool,
+    // Values of the `int` literals of its body, by span: they may initialize a `short` or `byte`.
+    consts: HashMap<(usize, usize), i64>,
 }
 
 /// `require_main: false` checks a library module, which has no `main`.
@@ -473,6 +480,8 @@ impl Checker {
             loops: Vec::new(),
             ret: Ty::Void,
             errors: Vec::new(),
+            modern: false,
+            consts: HashMap::new(),
         }
     }
 
@@ -1100,7 +1109,7 @@ impl Checker {
             }
             // `void main()`, `int main()` (the exit code), optionally with `String[] args`.
             Some(f)
-                if !matches!(f.ret, Ty::Void | Ty::Int)
+                if f.ret != Ty::Void && !f.ret.is_int()
                     || f.params.len() > 1
                     || f.params.first().is_some_and(|p| {
                         p.ty != Ty::array_of(Ty::String) || p.consume.is_some()
@@ -1163,6 +1172,30 @@ impl Checker {
     }
 
     fn function(&mut self, f: &FnDecl) {
+        self.modern = f.modern;
+        self.consts.clear();
+        features::with_edition(f.modern, || self.function_body(f));
+    }
+
+    // The type of lengths and positions: `int` in either edition.
+    fn length_ty(&self) -> Ty {
+        if self.modern {
+            Ty::I32
+        } else {
+            Ty::Int
+        }
+    }
+
+    // The type arithmetic on `l` and `r` is done in. The first edition knows only 64-bit numbers.
+    fn promoted(&self, l: Ty, r: Ty) -> Ty {
+        match numbers::promote(l, r) {
+            t if self.modern => t,
+            Ty::F32 | Ty::Double => Ty::Double,
+            _ => Ty::Int,
+        }
+    }
+
+    fn function_body(&mut self, f: &FnDecl) {
         self.vars.clear();
         self.loops.clear();
         self.scopes = vec![Vec::new()];
@@ -1324,7 +1357,12 @@ impl Checker {
                 let var_ty = match *ty {
                     // `var` infers classical types only; quantum and per-shot values need a type.
                     None => match found {
+                        t if t.is_numeric() && !self.modern => self.promoted(t, t),
                         Ty::Int
+                        | Ty::I32
+                        | Ty::I16
+                        | Ty::I8
+                        | Ty::F32
                         | Ty::Double
                         | Ty::Boolean
                         | Ty::String
@@ -1423,7 +1461,7 @@ impl Checker {
                     )
                     .notes
                     .push(note(at, msg::note_bit_if_here()));
-                } else {
+                } else if !(numbers::is_compound(name, value) && self.narrows(ty, found)) {
                     self.expect_ty(value.span, ty, found);
                 }
                 false
@@ -1435,14 +1473,18 @@ impl Checker {
                 end,
                 body,
             } => {
+                let mut var_ty = self.length_ty();
                 for e in [start, end] {
                     let t = self.expr(e);
                     self.expect_ty(e.span, Ty::Int, t);
+                    if t == Ty::Int {
+                        var_ty = Ty::Int;
+                    }
                 }
                 let before = self.states();
                 self.enter_loop(before.clone());
                 self.scopes.push(Vec::new());
-                self.declare(var, Ty::Int, false);
+                self.declare(var, var_ty, false);
                 let diverges = self.block(body);
                 self.scopes.pop();
                 self.loops.pop();
@@ -1453,6 +1495,7 @@ impl Checker {
                 self.restore(&before);
                 false
             }
+            Stmt::Checked(b) => self.block(b),
             Stmt::While { cond, body, .. } => {
                 // The condition runs on every iteration, so it belongs to the loop.
                 let before = self.states();
@@ -1750,11 +1793,25 @@ impl Checker {
     }
 
     fn expect_ty(&mut self, at: Span, want: Ty, found: Ty) {
+        // The first edition has only `int` (64 bits) and `double`, so what it gives to a function,
+        // field or collection of a package in the 2026 edition is converted there: a `double` is
+        // rounded to a `float`, and an integer that does not fit is `Q0401`.
+        let old = !self.modern
+            && ((want.is_int() && found.is_int() && found.widens_from(want))
+                || (want == Ty::F32 && found == Ty::Double));
+        if old || (want == Ty::F32 && found.is_int()) {
+            let convert = &mut self.inferred.numbers.convert;
+            convert.insert((at.start, at.end), want);
+        }
+        if old {
+            return;
+        }
         // Java-style widening: an `int` is accepted where a `double` is expected.
         if want == found
             || want == Ty::Error
             || found == Ty::Error
-            || (want == Ty::Double && found == Ty::Int)
+            || want.widens_from(found)
+            || (self.modern && found == Ty::I32 && self.const_fits(at, want))
             || (matches!(want, Ty::Iface(_)) && self.implements(found, want))
         {
             return;
@@ -1771,7 +1828,35 @@ impl Checker {
                 at,
                 msg::type_mismatch(want.name(), found.name()),
             );
+            if self.modern && want.is_numeric() && found.is_numeric() {
+                if let Some(d) = self.errors.last_mut() {
+                    d.help = Some(match (want, found) {
+                        (Ty::F32, Ty::Double) => msg::help_float_literal(),
+                        _ => msg::help_narrow(want.name()),
+                    });
+                }
+            }
         }
+    }
+
+    // Whether the expression at `at` is an `int` constant that a `short` or `byte` can hold.
+    fn const_fits(&self, at: Span, want: Ty) -> bool {
+        let Some(&n) = self.consts.get(&(at.start, at.end)) else {
+            return false;
+        };
+        match want {
+            Ty::I16 => i16::try_from(n).is_ok(),
+            Ty::I8 => i8::try_from(n).is_ok(),
+            _ => false,
+        }
+    }
+
+    // `slot op= v` converts a result of type `found` back to the type of `slot` (2026 edition).
+    // A real number is not cut down to an integer silently.
+    fn narrows(&self, slot: Ty, found: Ty) -> bool {
+        self.modern
+            && ((slot.is_int() && found.is_int())
+                || (slot == Ty::F32 && matches!(found, Ty::F32 | Ty::Double)))
     }
 
     // A quantum value that is only read (indexed, `len`) must live in a variable, or it is lost.
@@ -1845,7 +1930,8 @@ impl Checker {
         }
         seen.push(t);
         let found = match t {
-            Ty::Int | Ty::Double | Ty::Boolean | Ty::String | Ty::Param(_) => None,
+            Ty::Boolean | Ty::String | Ty::Param(_) => None,
+            t if t.is_numeric() => None,
             Ty::Array(_) => t.elem().and_then(|e| self.uncopyable(e, seen)),
             Ty::Struct(_) => self
                 .field_types(t)
@@ -1880,7 +1966,8 @@ impl Checker {
             .flat_map(|(_, tys)| tys)
             .collect();
         let ok = payload.into_iter().all(|p| match p {
-            Ty::Int | Ty::Double | Ty::Boolean | Ty::String => true,
+            Ty::Boolean | Ty::String => true,
+            p if p.is_numeric() => true,
             Ty::Enum(_) => self.frozen_enum(p, seen),
             Ty::Native(_) => native::kind(p).is_some_and(|(k, _)| k == "Json"),
             _ => false,
@@ -1903,6 +1990,9 @@ impl Checker {
         if let Some(v) = &mut self.inferred.values {
             v.exprs.insert((v.current, e.span.start, e.span.end), t);
         }
+        if self.modern {
+            self.inferred.numbers.exprs.insert(numbers::key(e), t);
+        }
         t
     }
 
@@ -1913,6 +2003,10 @@ impl Checker {
             ExprKind::Inout { expr } => {
                 self.hint = hint;
                 self.expr(expr)
+            }
+            ExprKind::Int(n) if self.modern => {
+                self.consts.insert((e.span.start, e.span.end), *n);
+                Ty::I32
             }
             ExprKind::Int(_) => Ty::Int,
             ExprKind::Double(_) => Ty::Double,
@@ -2055,7 +2149,7 @@ impl Checker {
                     return Ty::Error;
                 }
                 match (t, ty) {
-                    (_, Ty::Int | Ty::Double) if t.is_numeric() || t == Ty::Error => *ty,
+                    _ if ty.is_numeric() && (t.is_numeric() || t == Ty::Error) => *ty,
                     (Ty::Error, _) => Ty::Error,
                     _ if t.is_shot_time() => {
                         self.err(
@@ -2112,11 +2206,14 @@ impl Checker {
                             );
                         }
                         self.numeric(expr.span, t);
-                        if t == Ty::Double {
-                            Ty::Double
-                        } else {
-                            Ty::Int
+                        if let Some(&n) = self
+                            .consts
+                            .get(&(expr.span.start, expr.span.end))
+                            .filter(|_| self.modern)
+                        {
+                            self.consts.insert((e.span.start, e.span.end), -n);
                         }
+                        self.promoted(t, t)
                     }
                     UnOp::Not => {
                         self.expect_ty(expr.span, Ty::Boolean, t);
@@ -2124,7 +2221,11 @@ impl Checker {
                     }
                     UnOp::BitNot => {
                         self.expect_ty(expr.span, Ty::Int, t);
-                        Ty::Int
+                        if t.is_int() {
+                            self.promoted(t, t)
+                        } else {
+                            self.length_ty()
+                        }
                     }
                 }
             }
@@ -2142,10 +2243,7 @@ impl Checker {
                 // `+` with a `String` on either side concatenates any build-time value.
                 if *op == Add && (l == Ty::String || r == Ty::String) {
                     for (side, t) in [(lhs, l), (rhs, r)] {
-                        if !matches!(
-                            t,
-                            Ty::Int | Ty::Double | Ty::Boolean | Ty::String | Ty::Error
-                        ) {
+                        if !t.is_numeric() && !matches!(t, Ty::Boolean | Ty::String | Ty::Error) {
                             self.expect_ty(side.span, Ty::String, t);
                         }
                     }
@@ -2157,10 +2255,8 @@ impl Checker {
                         self.numeric(rhs.span, r);
                         if matches!(op, Lt | Le | Gt | Ge) {
                             Ty::Boolean
-                        } else if l == Ty::Double || r == Ty::Double {
-                            Ty::Double
                         } else {
-                            Ty::Int
+                            self.promoted(l, r)
                         }
                     }
                     And | Or => {
@@ -2168,12 +2264,15 @@ impl Checker {
                         self.expect_ty(rhs.span, Ty::Boolean, r);
                         Ty::Boolean
                     }
+                    // Only `numbers::lower` makes these, after the check.
+                    In(..) => Ty::Error,
                     BitAnd | BitOr | BitXor | Shl | Shr | UShr => {
                         self.expect_ty(lhs.span, Ty::Int, l);
                         self.expect_ty(rhs.span, Ty::Int, r);
                         // One report per mistake: a wrong operand does not also mistype the result.
-                        if l == Ty::Int && r == Ty::Int {
-                            Ty::Int
+                        if l.is_int() && r.is_int() {
+                            let shift = matches!(op, Shl | Shr | UShr);
+                            self.promoted(l, if shift { l } else { r })
                         } else {
                             Ty::Error
                         }
@@ -2613,7 +2712,14 @@ impl Checker {
         let t = self.expr(scrutinee);
         let kind_ok = matches!(
             t,
-            Ty::Enum(_) | Ty::Int | Ty::String | Ty::Boolean | Ty::Error
+            Ty::Enum(_)
+                | Ty::Int
+                | Ty::I32
+                | Ty::I16
+                | Ty::I8
+                | Ty::String
+                | Ty::Boolean
+                | Ty::Error
         );
         if !kind_ok {
             self.err(
@@ -2644,7 +2750,7 @@ impl Checker {
                     wild = true;
                     false
                 }
-                PatKind::Int(n) if matches!(t, Ty::Int | Ty::Error) => !ints.insert(*n),
+                PatKind::Int(n) if t.is_int() || t == Ty::Error => !ints.insert(*n),
                 PatKind::Bool(b) if matches!(t, Ty::Boolean | Ty::Error) => {
                     std::mem::replace(&mut bools[usize::from(*b)], true)
                 }
@@ -2758,7 +2864,7 @@ impl Checker {
                 .filter(|b| !bools[usize::from(*b)])
                 .map(|b| format!("`{b}`"))
                 .collect(),
-            Ty::Int | Ty::String => vec!["`_`".to_string()],
+            Ty::Int | Ty::I32 | Ty::I16 | Ty::I8 | Ty::String => vec!["`_`".to_string()],
             _ => Vec::new(),
         };
         let exhaustive = missing.is_empty();
@@ -2830,6 +2936,10 @@ impl Checker {
             return;
         }
         let ft = self.field_ty(b, name);
+        if self.modern {
+            let slot = numbers::key(&numbers::slot_marker(name));
+            self.inferred.numbers.exprs.insert(slot, ft);
+        }
         self.store(ft, op, v, value);
     }
 
@@ -2844,7 +2954,7 @@ impl Checker {
             Some(BinOp::Add) if elem == Ty::String => Ty::String,
             Some(op) if op.is_bitwise() => {
                 self.expect_ty(value.span, Ty::Int, v);
-                if elem != Ty::Int {
+                if !elem.is_int() {
                     self.err(
                         Code::TypeMismatch,
                         value.span,
@@ -2854,11 +2964,11 @@ impl Checker {
                 return;
             }
             Some(_) if elem.is_numeric() && v.is_numeric() => {
-                if elem == Ty::Double || v == Ty::Double {
-                    Ty::Double
-                } else {
-                    Ty::Int
+                let t = self.promoted(elem, v);
+                if self.narrows(elem, t) {
+                    return;
                 }
+                t
             }
             Some(_) => {
                 self.err(
@@ -2962,9 +3072,11 @@ impl Checker {
             }
             return Ty::Error;
         };
+        let mut long = false;
         for (a, want) in args.iter().zip(params) {
             let found = self.expr_hint(a, want);
             self.expect_ty(a.span, want, found);
+            long |= found == Ty::Int;
         }
         if mutates && !self.bit_ifs.is_empty() {
             self.err(
@@ -2989,11 +3101,26 @@ impl Checker {
                 return Ty::Error;
             }
         }
+        // Lengths, and random numbers below an `int`, are `int`.
+        if self.modern && (name.name == "size" || name.name == "nextInt" && !long) {
+            return Ty::I32;
+        }
         ret
     }
 
     // `s.substring(0, 3)` and the other methods of `String` (src/lang/pure.rs).
     fn string_method(&mut self, name: &Ident, args: &[Expr], span: Span) -> Ty {
+        // In the 2026 edition `parseInt` gives an `int` and `parseLong` what it gave before.
+        if self.modern && name.name == "parseLong" {
+            let mut id = name.clone();
+            id.name = "parseInt".to_string();
+            let at = (name.span.start, name.span.end);
+            self.inferred.renames.insert(at, id.name.clone());
+            return match self.string_method(&id, args, span) {
+                Ty::I32 => Ty::Int,
+                other => other,
+            };
+        }
         if pure::string_method(&name.name).is_none() {
             if let Some(new) = names::canonical("String", &name.name) {
                 let id = self.deprecated(name, new, None);
@@ -3040,6 +3167,9 @@ impl Checker {
                 );
                 return Ty::Error;
             }
+        }
+        if self.modern && matches!(name.name.as_str(), "length" | "indexOf" | "parseInt") {
+            return Ty::I32;
         }
         ret
     }
@@ -3379,7 +3509,7 @@ impl Checker {
                         );
                     }
                 }
-                Ty::Int
+                self.length_ty()
             }
             "println" => {
                 self.forbid_in_bit_if(span, "println");
@@ -3410,6 +3540,10 @@ impl Checker {
                     if !matches!(
                         t,
                         Ty::Int
+                            | Ty::I32
+                            | Ty::I16
+                            | Ty::I8
+                            | Ty::F32
                             | Ty::Double
                             | Ty::Boolean
                             | Ty::String

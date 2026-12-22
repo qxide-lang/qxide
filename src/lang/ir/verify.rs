@@ -155,7 +155,7 @@ impl Checker<'_> {
     fn numeric_op(op: BinOp) -> bool {
         matches!(
             op,
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::In(..)
         )
     }
 

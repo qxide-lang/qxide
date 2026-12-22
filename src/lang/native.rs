@@ -115,7 +115,7 @@ pub fn option_of(t: Ty) -> Ty {
 
 /// Types a `Map` key may have: they compare by value.
 pub fn key_ok(k: Ty) -> bool {
-    matches!(k, Ty::Int | Ty::String | Ty::Boolean | Ty::Error)
+    k.is_int() || matches!(k, Ty::String | Ty::Boolean | Ty::Error)
 }
 
 /// Parameter types, result type and whether the method changes the receiver.

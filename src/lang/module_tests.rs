@@ -51,6 +51,7 @@ fn project(entry_module: Option<Vec<String>>) -> Project {
         name: name.into(),
         src_dir: PathBuf::from(name).join("src"),
         deps,
+        modern: false,
     };
     Project {
         packages: vec![
@@ -106,9 +107,22 @@ fn errs_in(
 }
 
 fn run_files(entry: &str, files: &[(&str, &str)], shots: u64) -> Result<String, String> {
+    run_editions(entry, files, shots, [false; 3])
+}
+
+// `run_files` with the packages `app`, `bell_utils` and `other` in the 2026 edition or not.
+fn run_editions(
+    entry: &str,
+    files: &[(&str, &str)],
+    shots: u64,
+    modern: [bool; 3],
+) -> Result<String, String> {
     let files = Files::new(files);
     let read = |p: &Path| files.read(p);
-    let p = project(None);
+    let mut p = project(None);
+    for (pkg, on) in p.packages.iter_mut().zip(modern) {
+        pkg.modern = on;
+    }
     let input = Input {
         name: "main.qx",
         src: entry,
@@ -550,4 +564,91 @@ fn device_names_are_not_module_names() {
         );
     }
     assert!(errs("import app.console.f;\nvoid main() {}\n", &files).is_empty());
+}
+
+// Each package keeps the number rules of its own edition, on every engine.
+#[test]
+fn packages_of_different_editions_call_each_other() {
+    use super::engine::{self, Engine};
+    let new = "\
+struct Box { int n; float f; byte b; }
+public int next(int n) { return n + 1; }
+public long wide(long n) { return n + 1; }
+public float half(float x) { return x / 2; }
+public int[] ints(int n) { int[] a = new int[n]; for i in 0..n { a[i] = 2147483647; } return a; }
+public Box box(int n) { return new Box(n, 0.1f, 7); }
+public <T> T same(T x) { return x; }
+";
+    let old = "\
+import other.next; import other.wide; import other.half; import other.ints; import other.box;
+import other.same;
+int sum(int[] a) { int t = 0; for x in a { t += x; } return t; }
+void main() {
+    int big = 2147483647;
+    var a = next(big);
+    println(\"{} {} {}\", next(5), a, a - 1);
+    println(\"{} {}\", wide(9223372036854775807), half(3));
+    println(\"{} {}\", half(0.1), half(big));
+    println(\"{} {}\", ints(2)[1] + 1, ints(2)[0] * 2);
+    var b = box(3);
+    b.n = 9; b.f = 0.5; b.b = 100;
+    println(\"{} {} {} {}\", b.n + big, b.f, b.b, same(big) + 1);
+    int[] mine = {big, 1}; println(\"{}\", sum(mine));
+}
+";
+    let want = "\
+6 -2147483648 -2147483649
+-9223372036854775808 1.5
+0.05000000074505806 1073741824.0
+2147483648 4294967294
+2147483656 0.5 100 2147483648
+2147483648
+";
+    let files = [("other/src/lib.qx", new)];
+    let fails = [
+        ("next(big + 1)", "Q0401"),
+        ("next(0 - big - 2)", "Q0401"),
+        ("box(big + 1).n", "Q0401"),
+        ("big * big * big", "Q0401"),
+    ];
+    let engines = [
+        Engine::Ast,
+        Engine::Ir,
+        #[cfg(feature = "jit")]
+        Engine::Jit,
+    ];
+    for e in engines {
+        engine::set(e);
+        assert_eq!(
+            run_editions(old, &files, 1, [false, false, true]).as_deref(),
+            Ok(want)
+        );
+        for (x, code) in fails {
+            let src = format!(
+                "import other.next; import other.box;\nvoid main() {{ int big = 2147483647; println(\"{{}} {{}}\", next(1), {x}); }}"
+            );
+            let err = run_editions(&src, &files, 1, [false, false, true]).unwrap_err();
+            assert!(err.contains(code), "{x}: {err}");
+        }
+        // The other way: a new program calls a package of the first edition.
+        let lib = [(
+            "other/src/lib.qx",
+            "public int twice(int n) { return n * 2; }\npublic double third(double x) { return x / 3; }",
+        )];
+        let app = "import other.twice; import other.third;
+void main() {
+    int n = 2147483647;
+    long d = twice(n);
+    println(\"{} {} {} {}\", d, (int) twice(n), n * 2, third(1f));
+}";
+        assert_eq!(
+            run_editions(app, &lib, 1, [true, false, false]).as_deref(),
+            Ok("4294967294 -2 -2 0.3333333333333333\n")
+        );
+        let over = "import other.twice; import other.third;
+void main() { println(\"{} {}\", twice(9223372036854775807L), third(1)); }";
+        let err = run_editions(over, &lib, 1, [true, false, false]).unwrap_err();
+        assert!(err.contains("Q0401"), "{err}");
+    }
+    engine::set(Engine::Ast);
 }

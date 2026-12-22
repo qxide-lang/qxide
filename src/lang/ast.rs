@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::diag::Span;
+use super::features;
 
 /// A compound type registered in the process-wide interner: an array type (keyed by its
 /// element type) or a struct or enum name. Programs in one process (LSP, parallel tests) share ids
@@ -22,12 +23,12 @@ enum Key {
     Native(String),
 }
 
-// Append-only: (element type of an array, source name), with a hash index so N types intern in
+// Append-only: (element type of an array, name, name in the 2026 edition), with a hash index so N types intern in
 // O(N). Bounded by the distinct array types, struct and enum names (generic instances included:
 // `Pair<int, String>` is the named type of that text) and type parameters ever written.
 #[derive(Default)]
 struct Interner {
-    entries: Vec<(Option<Ty>, &'static str)>,
+    entries: Vec<(Option<Ty>, &'static str, &'static str)>,
     index: HashMap<Key, u32>,
     // Instance id -> (generic base type, type arguments).
     insts: HashMap<u32, (Ty, Vec<Ty>)>,
@@ -43,12 +44,22 @@ fn types() -> MutexGuard<'static, Interner> {
 
 // `name` runs before the lock is taken: naming an element type locks the interner too.
 fn intern(key: Key, elem: Option<Ty>, name: String) -> TyId {
+    intern_as(key, elem, name, None)
+}
+
+// `modern`: the name in the 2026 edition where it differs.
+fn intern_as(key: Key, elem: Option<Ty>, name: String, modern: Option<String>) -> TyId {
     let mut t = types();
     if let Some(&i) = t.index.get(&key) {
         return TyId(i);
     }
     let i = t.entries.len() as u32;
-    t.entries.push((elem, Box::leak(name.into_boxed_str())));
+    let name: &'static str = Box::leak(name.into_boxed_str());
+    let modern = match modern {
+        Some(m) if m != name => Box::leak(m.into_boxed_str()),
+        _ => name,
+    };
+    t.entries.push((elem, name, modern));
     t.index.insert(key, i);
     TyId(i)
 }
@@ -59,8 +70,15 @@ fn named(name: &str) -> TyId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ty {
+    // 64 bits: `int` in the first edition, `long` in the 2026 edition.
     Int,
     Double,
+    // `int`, `short`, `byte` and `float` of the 2026 edition (docs/design/edition-2026.md). Values
+    // are a sign-extended `Value::Int` and a `Value::Double` that an `f32` represents.
+    I32,
+    I16,
+    I8,
+    F32,
     Boolean,
     // Immutable text; a build-time value like `int`.
     String,
@@ -91,8 +109,9 @@ pub enum Ty {
 impl Ty {
     /// The array type with elements of type `elem`.
     pub fn array_of(elem: Ty) -> Ty {
-        let name = format!("{}[]", elem.name());
-        Ty::Array(intern(Key::Array(elem), Some(elem), name))
+        let name = format!("{}[]", elem.key_name());
+        let modern = format!("{}[]", elem.modern_name());
+        Ty::Array(intern_as(Key::Array(elem), Some(elem), name, Some(modern)))
     }
 
     /// The type of the `struct` named `name`.
@@ -127,12 +146,16 @@ impl Ty {
     /// `Base<args>`: an instance of the generic struct or enum `base`. Its name is the source
     /// text, so `struct_named("Pair<int, String>")` is the same type.
     pub fn instance(base: Ty, args: &[Ty]) -> Ty {
-        let names: Vec<&str> = args.iter().map(|a| a.name()).collect();
-        let name = format!("{}<{}>", base.name(), names.join(", "));
-        let id = match base {
-            Ty::Native(_) => intern(Key::Native(name.clone()), None, name),
-            _ => named(&name),
+        let text = |of: fn(Ty) -> &'static str| {
+            let names: Vec<&str> = args.iter().map(|a| of(*a)).collect();
+            format!("{}<{}>", of(base), names.join(", "))
         };
+        let (name, modern) = (text(Ty::key_name), text(Ty::modern_name));
+        let key = match base {
+            Ty::Native(_) => Key::Native(name.clone()),
+            _ => Key::Named(name.clone()),
+        };
+        let id = intern_as(key, None, name, Some(modern));
         types()
             .insts
             .entry(id.0)
@@ -204,7 +227,7 @@ impl Ty {
     /// The element type of an array type.
     pub fn elem(self) -> Option<Ty> {
         match self {
-            Ty::Array(TyId(i)) => types().entries.get(i as usize).and_then(|(e, _)| *e),
+            Ty::Array(TyId(i)) => types().entries.get(i as usize).and_then(|(e, ..)| *e),
             _ => None,
         }
     }
@@ -215,6 +238,10 @@ impl Ty {
         matches!(
             self,
             Ty::Int
+                | Ty::I32
+                | Ty::I16
+                | Ty::I8
+                | Ty::F32
                 | Ty::Double
                 | Ty::Boolean
                 | Ty::String
@@ -227,7 +254,16 @@ impl Ty {
         )
     }
 
+    /// The name in diagnostics, as the edition at hand writes it.
     pub fn name(self) -> &'static str {
+        if features::modern() {
+            self.modern_name()
+        } else {
+            self.key_name()
+        }
+    }
+
+    fn entry_name(self, modern: bool) -> &'static str {
         match self {
             Ty::Array(TyId(i))
             | Ty::Struct(TyId(i))
@@ -237,7 +273,43 @@ impl Ty {
             | Ty::Native(TyId(i)) => types()
                 .entries
                 .get(i as usize)
-                .map_or("{error}", |(_, n)| *n),
+                .map_or("{error}", |(_, n, m)| if modern { *m } else { *n }),
+            _ => "{error}",
+        }
+    }
+
+    /// The name in the 2026 edition.
+    fn modern_name(self) -> &'static str {
+        match self {
+            Ty::Int => "long",
+            Ty::I32 => "int",
+            Ty::I16 => "short",
+            Ty::I8 => "byte",
+            Ty::F32 => "float",
+            Ty::Array(_)
+            | Ty::Struct(_)
+            | Ty::Enum(_)
+            | Ty::Param(_)
+            | Ty::Iface(_)
+            | Ty::Native(_) => self.entry_name(true),
+            _ => self.key_name(),
+        }
+    }
+
+    /// The name that identifies the type in every edition: instances and method functions are
+    /// named with it. The narrow types' names cannot be written in a program.
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Ty::Array(_)
+            | Ty::Struct(_)
+            | Ty::Enum(_)
+            | Ty::Param(_)
+            | Ty::Iface(_)
+            | Ty::Native(_) => self.entry_name(false),
+            Ty::I32 => "int:32",
+            Ty::I16 => "int:16",
+            Ty::I8 => "int:8",
+            Ty::F32 => "float:32",
             Ty::Int => "int",
             Ty::Double => "double",
             Ty::Boolean => "boolean",
@@ -255,6 +327,16 @@ impl Ty {
 
     /// Type names as written in source (`void` is only valid as a return type).
     pub fn from_name(s: &str) -> Option<Ty> {
+        if features::modern() {
+            match s {
+                "int" => return Some(Ty::I32),
+                "long" => return Some(Ty::Int),
+                "short" => return Some(Ty::I16),
+                "byte" => return Some(Ty::I8),
+                "float" => return Some(Ty::F32),
+                _ => {}
+            }
+        }
         Some(match s {
             "int" => Ty::Int,
             "double" => Ty::Double,
@@ -278,7 +360,27 @@ impl Ty {
     }
 
     pub fn is_numeric(self) -> bool {
-        matches!(self, Ty::Int | Ty::Double)
+        self.is_int() || matches!(self, Ty::F32 | Ty::Double)
+    }
+
+    /// An integer type of any width.
+    pub fn is_int(self) -> bool {
+        matches!(self, Ty::Int | Ty::I32 | Ty::I16 | Ty::I8)
+    }
+
+    /// Whether a value of type `from` is accepted here without a cast: Java's widening of
+    /// numbers.
+    pub fn widens_from(self, from: Ty) -> bool {
+        let rank = |t| match t {
+            Ty::I8 => 1,
+            Ty::I16 => 2,
+            Ty::I32 => 3,
+            Ty::Int => 4,
+            Ty::F32 => 5,
+            Ty::Double => 6,
+            _ => 0,
+        };
+        rank(from) != 0 && rank(from) < rank(self)
     }
 }
 
@@ -447,6 +549,8 @@ pub struct FnDecl {
     // Span of `inout` before a method's return type (`--experimental value-semantics` only): the
     // method may change `this`, whose parameter then has `inout`.
     pub mutating: Option<Span>,
+    // Written in the 2026 edition, until `numbers::lower` has made its operations explicit.
+    pub modern: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -528,6 +632,9 @@ pub enum Stmt {
         arms: Vec<Arm>,
         span: Span,
     },
+    // `checked { ... }` of the 2026 edition: `int` and `long` arithmetic written in it reports
+    // overflow (`numbers::lower`).
+    Checked(Block),
     Expr(Expr),
 }
 
@@ -608,9 +715,54 @@ pub enum BinOp {
     Shl,
     Shr,
     UShr,
+    // An operation of the 2026 edition on numbers of a given width; the ones above are the first
+    // edition's 64-bit rules. Only `numbers::lower` makes these.
+    In(Num, Arith),
+}
+
+/// The numbers a `BinOp::In` computes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Num {
+    // Wrap around.
+    I64,
+    I32,
+    // `checked { }`: a result outside the type is `Q0401`.
+    C32,
+    C16,
+    C8,
+    // The result is rounded to an `f32`.
+    F32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arith {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    UShr,
 }
 
 impl BinOp {
+    /// The operation without its number rules.
+    pub fn arith(self) -> Option<Arith> {
+        Some(match self {
+            BinOp::Add => Arith::Add,
+            BinOp::Sub => Arith::Sub,
+            BinOp::Mul => Arith::Mul,
+            BinOp::Div => Arith::Div,
+            BinOp::Rem => Arith::Rem,
+            BinOp::Shl => Arith::Shl,
+            BinOp::Shr => Arith::Shr,
+            BinOp::UShr => Arith::UShr,
+            BinOp::In(_, a) => a,
+            _ => return None,
+        })
+    }
+
     pub fn is_bitwise(self) -> bool {
         matches!(
             self,

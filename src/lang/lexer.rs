@@ -1,12 +1,15 @@
 // Hand-written lexer: `//` comments, decimal integers and doubles, string literals, identifiers, punctuation.
 
 use super::diag::{Code, Diagnostic, Span};
-use super::msg;
+use super::{features, msg};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tok {
     Ident(String),
     Int(i64),
+    // `5L` and `1.5f` (its bits as an `f64`), 2026 edition only.
+    Long(i64),
+    Float(u64),
     // `9223372036854775808`, one past `i64::MAX`. The parser accepts it only right after a unary
     // minus, which makes `i64::MIN` (as in Java); anywhere else it is `Q0104`.
     IntMinAbs,
@@ -155,7 +158,9 @@ impl Tok {
             Ge => ">=",
             AndAnd => "&&",
             OrOr => "||",
-            Ident(_) | Int(_) | IntMinAbs | Double(_) | Str(_) | Eof => return None,
+            Ident(_) | Int(_) | Long(_) | Float(_) | IntMinAbs | Double(_) | Str(_) | Eof => {
+                return None
+            }
         })
     }
 
@@ -164,6 +169,8 @@ impl Tok {
         match self {
             Tok::Ident(s) => format!("`{s}`"),
             Tok::Int(n) => format!("`{n}`"),
+            Tok::Long(n) => format!("`{n}L`"),
+            Tok::Float(b) => format!("`{:?}f`", f64::from_bits(*b) as f32),
             Tok::IntMinAbs => "`9223372036854775808`".to_string(),
             Tok::Double(b) => format!("`{:?}`", f64::from_bits(*b)),
             Tok::Str(_) => msg::desc_string(),
@@ -196,8 +203,86 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
     lex_with_comments(src).map(|(toks, _)| toks)
 }
 
+// A number of the 2026 edition starting at `start`, and where it ends: `10`, `10L`, `0xFF`,
+// `0b101`, `1.5`, `1.5f`, `2e3`, `1f`, `1d`. An `int` in decimal goes up to 2147483648, which only
+// `-` may precede (the parser checks); hexadecimal and binary ones give the bits.
+fn modern_number(src: &str, start: usize) -> Result<(Tok, usize), Diagnostic> {
+    let b = src.as_bytes();
+    let run = |mut i: usize, ok: fn(&u8) -> bool| {
+        while b.get(i).is_some_and(|c| ok(c) || *c == b'_') {
+            i += 1;
+        }
+        i
+    };
+    let clean = |a: usize, z: usize| src[a..z].replace('_', "");
+    let suffix = |i: usize, set: &[u8]| b.get(i).is_some_and(|c| set.contains(c));
+    let bad = |end: usize, m: String| Diagnostic::new(Code::IntTooLarge, Span::new(start, end), m);
+    let radix = match b.get(start + 1) {
+        Some(b'x' | b'X') if b[start] == b'0' => 16,
+        Some(b'b' | b'B') if b[start] == b'0' => 2,
+        _ => 10,
+    };
+    if radix != 10 {
+        let end = run(start + 2, u8::is_ascii_hexdigit);
+        let long = suffix(end, b"lL");
+        let stop = end + usize::from(long);
+        let n = u64::from_str_radix(&clean(start + 2, end), radix)
+            .map_err(|_| bad(stop, msg::bad_radix_number()))?;
+        return match (long, u32::try_from(n)) {
+            (true, _) => Ok((Tok::Long(n as i64), stop)),
+            (false, Ok(n)) => Ok((Tok::Int(i64::from(n as i32)), stop)),
+            _ => Err(bad(stop, msg::int32_too_large())),
+        };
+    }
+    let mut i = run(start, u8::is_ascii_digit);
+    let mut real = false;
+    if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        real = true;
+        i = run(i + 1, u8::is_ascii_digit);
+    }
+    if suffix(i, b"eE") {
+        let sign = usize::from(suffix(i + 1, b"+-"));
+        if b.get(i + 1 + sign).is_some_and(u8::is_ascii_digit) {
+            real = true;
+            i = run(i + 1 + sign, u8::is_ascii_digit);
+        }
+    }
+    let digits = clean(start, i);
+    if suffix(i, b"fF") {
+        // Rounded once, from the text.
+        let v: f32 = digits.parse().unwrap_or(f32::INFINITY);
+        if !v.is_finite() {
+            return Err(bad(i + 1, msg::double_out_of_range()));
+        }
+        return Ok((Tok::Float(f64::from(v).to_bits()), i + 1));
+    }
+    let double = suffix(i, b"dD");
+    if real || double {
+        let end = i + usize::from(double);
+        let v: f64 = digits.parse().unwrap_or(f64::INFINITY);
+        if !v.is_finite() {
+            return Err(bad(end, msg::double_out_of_range()));
+        }
+        return Ok((Tok::Double(v.to_bits()), end));
+    }
+    if suffix(i, b"lL") {
+        return match digits.parse::<i64>() {
+            Ok(n) => Ok((Tok::Long(n), i + 1)),
+            Err(_) if digits.trim_start_matches('0') == "9223372036854775808" => {
+                Ok((Tok::IntMinAbs, i + 1))
+            }
+            Err(_) => Err(bad(i + 1, msg::int_too_large())),
+        };
+    }
+    match digits.parse::<i64>() {
+        Ok(n) if n <= 1 << 31 => Ok((Tok::Int(n), i)),
+        _ => Err(bad(i, msg::int32_too_large())),
+    }
+}
+
 /// Like `lex`, but also returns the span of every `//` comment (up to the line break).
 pub fn lex_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Span>), Diagnostic> {
+    let modern = features::modern();
     let mut comments = Vec::new();
     let bytes = src.as_bytes();
     let mut out = Vec::new();
@@ -257,6 +342,10 @@ pub fn lex_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Span>), Diagnosti
                 "false" => Tok::False,
                 _ => Tok::Ident(word.to_string()),
             }
+        } else if modern && c.is_ascii_digit() {
+            let (tok, end) = modern_number(src, start)?;
+            i = end;
+            tok
         } else if c.is_ascii_digit() {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                 i += 1;

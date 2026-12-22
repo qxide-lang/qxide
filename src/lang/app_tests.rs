@@ -887,6 +887,7 @@ fn cached_calls_reuse_the_module_until_a_source_changes() {
             name: "app".into(),
             src_dir: PathBuf::from("app").join("src"),
             deps: vec![],
+            modern: false,
         }],
         entry_package: 0,
         entry_module: None,

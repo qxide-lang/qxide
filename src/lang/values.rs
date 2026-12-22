@@ -630,6 +630,7 @@ impl Walker<'_, '_> {
 
     fn stmt(&mut self, s: &Stmt) -> bool {
         match s {
+            Stmt::Checked(b) => self.block(b),
             Stmt::Decl {
                 name,
                 init,

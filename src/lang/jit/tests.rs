@@ -1492,3 +1492,65 @@ void main() {
     assert_eq!(Rc::strong_count(&p), 1);
     assert!(same(src, Limits::CLI).contains("Q0402"));
 }
+
+// Narrow elements and fields of the 2026 edition in native code: loads extend, stores cut off,
+// and a failing access or `checked` store reports what the interpreters report.
+#[test]
+fn narrow_numbers_compile_and_match_the_interpreters() {
+    let src = "struct P { byte b; short s; int i; float f; long l; }
+int hash(byte[] d, int n) { int h = 0; for i in 0..n { h = 31 * h + d[i]; d[i] += 77; d[i] ^= 9; } return h; }
+int shorts(short[] d, int n) { int h = 7; for i in 0..n { d[i] = (short) (h * i); d[i] *= 3; h ^= d[i] << 3; } return h >>> 1; }
+int ints(int[] d, int n) { int h = 1; for i in 1..n { d[i] = d[i - 1] * 1664525 + 1013904223; d[i] <<= 1; h += d[i] % 1000; } return h; }
+float floats(float[] d, int n) { float h = 0; for i in 0..n { d[i] = i / 3f; d[i] += 0.1; d[i] *= 1.5f; h += d[i] * d[i] - (float) i; } return h; }
+long longs(long[] d, int n) { long h = 1; for i in 0..n { d[i] = h; d[i] *= 6364136223846793005L; h += d[i] ^ (d[i] >>> 7); } return h; }
+int fields(P p, int n) { for i in 0..n { p.b += 13; p.s *= 7; p.i -= 1000000007; p.f += 0.1; p.f *= 1.01f; p.l = p.l * 31 + p.b; } return p.b + p.s + p.i; }
+int elems(P[] a, int n) { for i in 0..n { int k = i % len(a); a[k].b += 13; a[k].s *= 7; a[k].i -= 1000000007; a[k].f += 0.1; a[k].f *= 1.01f; a[k].l += a[k].b; a[k].b -= 1; } return a[0].b + a[1].s + a[0].i; }
+int nested(int[][] g, int n) { int t = 0; for y in 0..n { for x in 0..n { g[y][x] = y * 65537 + x; g[y][x] *= g[x][y] + 3; t += g[y][x]; } } return t; }
+int out(byte[] d, int k) { d[k] = 5; return d[k]; }
+int tight(byte[] d, int k) { checked { d[0] = 100; d[0] += k; } return d[0]; }
+int tightField(P p, int k) { checked { p.s = 32000; p.s += k; } return p.s; }
+void main() {
+    byte[] b = {1, -2, 127, -128};
+    P p = new P(1, 2, 3, 4, 5); P[] ps = {new P(1, 1, 1, 1, 1), new P(2, 2, 2, 2, 2)};
+    println(\"{} {} {}\", hash(b, 4), hash(b, 4), b[3]);
+    println(\"{} {}\", shorts(new short[50], 50), ints(new int[50], 50));
+    println(\"{} {}\", floats(new float[50], 50), longs(new long[50], 50));
+    println(\"{} {} {}\", fields(p, 40), p.f, p.l);
+    println(\"{} {} {}\", elems(ps, 41), ps[0].f, ps[1].l);
+    println(\"{}\", nested(new int[9][9], 9));
+    println(\"{} {}\", tight(b, 27), tightField(p, 767));
+    println(\"{}\", CALL);
+}";
+    crate::lang::features::with_edition(true, || {
+        for (call, end) in [
+            ("out(b, 3)", "\n5\n"),
+            ("out(b, 4)", "Q0403"),
+            ("out(b, -1)", "Q0403"),
+            ("tight(b, 28)", "Q0401"),
+            ("tightField(p, 768)", "Q0401"),
+        ] {
+            let src = src.replace("CALL", call);
+            let m = module(&src);
+            let jit = Jit::new(&m).unwrap();
+            for f in [
+                "hash",
+                "shorts",
+                "ints",
+                "floats",
+                "longs",
+                "fields",
+                "elems",
+                "nested",
+                "out",
+                "tight",
+                "tightField",
+            ] {
+                assert!(jit.compiles(m.index[f]), "{f}");
+            }
+            for budget in [Limits::CLI, Limits::CLI.without_budget()] {
+                let got = same(&src, budget);
+                assert!(got.contains(end), "{call}: {got}");
+            }
+        }
+    });
+}

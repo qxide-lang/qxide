@@ -5,7 +5,7 @@
 use super::ast::*;
 use super::check::CONSTANTS;
 use super::diag::{Diagnostic, SourceMap, Span};
-use super::{check, explain, lexer, link, parser, strip_bom, Input};
+use super::{check, explain, features, lexer, link, parser, strip_bom, Input};
 
 /// A zero-based line and UTF-16 column, as the Language Server Protocol counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -331,13 +331,14 @@ impl Scopes {
                     self.locals.push(Local {
                         name: var.name.clone(),
                         decl: var.span,
-                        ty: Some(Ty::Int),
+                        ty: Some(if features::modern() { Ty::I32 } else { Ty::Int }),
                         kind: LocalKind::Loop,
                         visible: (end.span.end, body.close.end),
                         func,
                     });
                     self.block(body, func);
                 }
+                Stmt::Checked(b) => self.block(b, func),
                 Stmt::While { cond, body, .. } => {
                     self.expr(cond);
                     self.block(body, func);
@@ -536,10 +537,16 @@ pub struct Analysis {
     // Every reachable module after linking (qualified names), if linking succeeded.
     linked: Option<Program>,
     diags: Vec<Diagnostic>,
+    // The document is in the 2026 edition.
+    modern: bool,
 }
 
 /// Runs the same front end as `qxide check` (lexing, linking, static checks) on `input`.
 pub fn analyze(input: &Input) -> Analysis {
+    features::with_edition(input.modern(), || analyze_in_edition(input))
+}
+
+fn analyze_in_edition(input: &Input) -> Analysis {
     let src = strip_bom(input.src);
     let (map, linked) = link::link(input.name, src, input.project, input.read, &input.perms);
     let (linked, diags) = match linked {
@@ -561,6 +568,7 @@ pub fn analyze(input: &Input) -> Analysis {
         bom: input.src.len() - src.len(),
         map,
         entry: parse(src),
+        modern: features::modern(),
         linked,
         diags,
     }
@@ -844,6 +852,10 @@ impl Analysis {
     /// Markdown for the position `at`: the `qxide explain` entry of each error there, then the
     /// declaration or signature of the name under the cursor.
     pub fn hover(&self, at: usize) -> Option<String> {
+        features::with_edition(self.modern, || self.hover_in_edition(at))
+    }
+
+    fn hover_in_edition(&self, at: usize) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
         let mut codes: Vec<&str> = Vec::new();
         for d in self.diags.iter().filter(|d| self.in_entry(d.span)) {
@@ -883,6 +895,10 @@ impl Analysis {
     /// Completion candidates at `at`: `BitReg` methods after a `.`, otherwise keywords, types,
     /// built-ins, constants, the document's and imported functions, and the local names in scope.
     pub fn completions(&self, at: usize) -> Vec<Item> {
+        features::with_edition(self.modern, || self.completions_in_edition(at))
+    }
+
+    fn completions_in_edition(&self, at: usize) -> Vec<Item> {
         let src = self.src();
         let at = at.min(src.len());
         let word_start = src[..at]

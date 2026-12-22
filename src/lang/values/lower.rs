@@ -332,6 +332,7 @@ impl Lower<'_, '_> {
             body: Block { stmts, close: span },
             method: None,
             mutating: None,
+            modern: false,
         });
         name
     }
@@ -579,6 +580,8 @@ impl Lower<'_, '_> {
     fn stmt(&mut self, mut s: Stmt) -> Vec<Stmt> {
         let mut h = Hoist::default();
         match &mut s {
+            // Value semantics does not take programs of the 2026 edition.
+            Stmt::Checked(b) => self.block(b),
             Stmt::Decl { name, init, .. } => {
                 let view = is_loop_collection(&name.name)
                     || matches!(&init.kind, ExprKind::Index { base, .. }

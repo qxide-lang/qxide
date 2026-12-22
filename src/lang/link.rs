@@ -11,7 +11,7 @@ use super::ast::*;
 use super::check::BUILTINS;
 use super::diag::{Code, Diagnostic, Note, SourceMap, Span};
 use super::stdlib::{self, Access, Permissions};
-use super::{lexer, msg, parser};
+use super::{features, lexer, msg, parser};
 
 /// One package whose modules can be imported.
 #[derive(Debug, Clone)]
@@ -22,6 +22,8 @@ pub struct PackageRoot {
     pub src_dir: PathBuf,
     /// Indices into `Project::packages` of the packages this one may import.
     pub deps: Vec<usize>,
+    /// Written in the 2026 edition (`edition = "2026"` in its `qxide.toml`).
+    pub modern: bool,
 }
 
 /// The packages an entry file can import from; built by the package manager from `qxide.toml`.
@@ -94,7 +96,9 @@ pub fn link(
         path: Vec::new(),
         errors: Vec::new(),
     };
-    let program = match parse_at(src, 0) {
+    let entry = project.and_then(|p| p.packages.get(p.entry_package));
+    let modern = entry.map_or_else(features::modern, |p| p.modern);
+    let program = match features::with_edition(modern, || parse_at(src, 0)) {
         Ok(p) => p,
         Err(d) => return (l.map, Err(vec![d])),
     };
@@ -245,7 +249,7 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
     if let Some(name) = parser::values_prelude_struct() {
         if !declared(p, name) && map.mentions(name) {
             let base = map.add("std/shared.qx", stdlib::SHARED_PRELUDE);
-            if let Ok(shared) = parse_at(stdlib::SHARED_PRELUDE, base) {
+            if let Ok(shared) = first_edition(stdlib::SHARED_PRELUDE, base) {
                 let structs = shared.structs.into_iter();
                 p.structs
                     .extend(structs.map(|s| StructDecl { prelude: true, ..s }));
@@ -256,7 +260,7 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
         return;
     }
     let base = map.add("std/prelude.qx", stdlib::PRELUDE);
-    let Ok(prelude) = parse_at(stdlib::PRELUDE, base) else {
+    let Ok(prelude) = first_edition(stdlib::PRELUDE, base) else {
         return;
     };
     p.enums.extend(
@@ -283,6 +287,11 @@ fn shift_diag(mut d: Diagnostic, base: usize) -> Diagnostic {
         }
     }
     d
+}
+
+// The prelude and the standard library are written in the first edition.
+fn first_edition(src: &str, base: usize) -> Result<Program, Diagnostic> {
+    features::with_edition(false, || parse_at(src, base))
 }
 
 fn parse_at(src: &str, base: usize) -> Result<Program, Diagnostic> {
@@ -568,7 +577,11 @@ impl Linker<'_> {
         };
         let src = src.strip_prefix('\u{feff}').unwrap_or(&src).to_string();
         let base = self.map.add(&file.display().to_string(), &src);
-        let program = match parse_at(&src, base) {
+        let modern = self
+            .project
+            .and_then(|p| p.packages.get(key.0))
+            .is_some_and(|p| p.modern);
+        let program = match features::with_edition(modern, || parse_at(&src, base)) {
             Ok(p) => p,
             Err(d) => {
                 self.errors.push(d);
@@ -587,7 +600,7 @@ impl Linker<'_> {
         let name = key.1.first()?.clone();
         let src = stdlib::module_source(&name)?;
         let base = self.map.add(&format!("std/{name}.qx"), src);
-        let program = match parse_at(src, base) {
+        let program = match first_edition(src, base) {
             Ok(p) => p,
             Err(d) => {
                 self.errors.push(d);
@@ -777,6 +790,7 @@ impl Linker<'_> {
                     self.rewrite_expr(scope, end);
                     self.rewrite_block(scope, body);
                 }
+                Stmt::Checked(b) => self.rewrite_block(scope, b),
                 Stmt::While { cond, body, .. } => {
                     self.rewrite_expr(scope, cond);
                     self.rewrite_block(scope, body);

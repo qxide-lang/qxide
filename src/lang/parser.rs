@@ -513,7 +513,7 @@ impl Parser {
             }]
         };
         let default = match ret {
-            Ty::Int => Some(ExprKind::Int(0)),
+            t if t.is_int() => Some(ExprKind::Int(0)),
             Ty::Double => Some(ExprKind::Double(0.0)),
             _ => None,
         };
@@ -540,6 +540,7 @@ impl Parser {
             },
             method: None,
             mutating: None,
+            modern: features::modern(),
         };
         let wrapper = FnDecl {
             public: None,
@@ -555,6 +556,7 @@ impl Parser {
             },
             method: None,
             mutating: None,
+            modern: features::modern(),
         };
         Ok((wrapper, stub))
     }
@@ -599,6 +601,7 @@ impl Parser {
         let params = self.params()?;
         let body = self.block()?;
         Ok(FnDecl {
+            modern: features::modern(),
             public: None,
             tparams: Vec::new(),
             bounds: Vec::new(),
@@ -895,13 +898,13 @@ impl Parser {
                     self.bump();
                     PatKind::Wild
                 }
-                Tok::Int(n) => {
+                Tok::Int(n) | Tok::Long(n) => {
                     self.bump();
                     PatKind::Int(n)
                 }
-                Tok::Minus if matches!(self.peek_at(1), Tok::Int(_)) => {
+                Tok::Minus if matches!(self.peek_at(1), Tok::Int(_) | Tok::Long(_)) => {
                     self.bump();
-                    let Tok::Int(n) = self.bump().tok else {
+                    let (Tok::Int(n) | Tok::Long(n)) = self.bump().tok else {
                         unreachable!("checked above")
                     };
                     PatKind::Int(-n)
@@ -970,6 +973,7 @@ impl Parser {
             body,
             method: None,
             mutating: None,
+            modern: features::modern(),
         })
     }
 
@@ -1004,6 +1008,13 @@ impl Parser {
                         msg::no_do_while(),
                     )
                     .with_help(msg::help_do_while()));
+                }
+                Tok::Ident(n)
+                    if n == "checked" && self.peek_at(1) == &Tok::LBrace && features::modern() =>
+                {
+                    self.bump();
+                    let body = self.body("checked", "checked { total += n; }")?;
+                    stmts.push(Stmt::Checked(body));
                 }
                 Tok::While => {
                     let span = self.bump().span;
@@ -1362,10 +1373,17 @@ impl Parser {
         {
             let start = self.bump().span;
             let span = start.to(self.bump().span);
-            return Ok(Expr {
-                kind: ExprKind::Int(i64::MIN),
-                span,
-            });
+            return Ok(int_expr(i64::MIN, span, features::modern()));
+        }
+        // `-2147483648` in the 2026 edition, likewise.
+        if self.peek() == &Tok::Minus
+            && self.peek_at(1) == &Tok::Int(INT32_MIN_ABS)
+            && features::modern()
+            && !matches!(self.peek_at(2), Tok::Dot | Tok::LBracket)
+        {
+            let start = self.bump().span;
+            let span = start.to(self.bump().span);
+            return Ok(int_expr(-INT32_MIN_ABS, span, false));
         }
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
@@ -1458,9 +1476,30 @@ impl Parser {
     fn primary(&mut self) -> PResult<Expr> {
         let span = self.span();
         let kind = match self.peek().clone() {
+            Tok::Int(INT32_MIN_ABS) if features::modern() => {
+                return Err(Diagnostic::new(
+                    Code::IntTooLarge,
+                    span,
+                    msg::int32_too_large(),
+                ))
+            }
             Tok::Int(n) => {
                 self.bump();
                 ExprKind::Int(n)
+            }
+            Tok::Long(n) => {
+                self.bump();
+                int_expr(n, span, true).kind
+            }
+            Tok::Float(bits) => {
+                self.bump();
+                ExprKind::Cast {
+                    ty: Ty::F32,
+                    expr: Box::new(Expr {
+                        kind: ExprKind::Double(f64::from_bits(bits)),
+                        span,
+                    }),
+                }
             }
             Tok::IntMinAbs => return Err(int_min_abs(span)),
             Tok::Double(bits) => {
@@ -1589,6 +1628,27 @@ impl Parser {
 }
 
 /// `9223372036854775808` without the unary minus that would make it `i64::MIN`.
+// 2^31, which the 2026 edition accepts as an `int` only after `-`.
+const INT32_MIN_ABS: i64 = 1 << 31;
+
+// An integer literal; `long` for one that is a `long` whatever its value (2026 edition).
+fn int_expr(n: i64, span: Span, long: bool) -> Expr {
+    let lit = Expr {
+        kind: ExprKind::Int(n),
+        span,
+    };
+    if !long {
+        return lit;
+    }
+    Expr {
+        kind: ExprKind::Cast {
+            ty: Ty::Int,
+            expr: Box::new(lit),
+        },
+        span,
+    }
+}
+
 fn int_min_abs(span: Span) -> Diagnostic {
     Diagnostic::new(Code::IntTooLarge, span, msg::int_too_large())
 }

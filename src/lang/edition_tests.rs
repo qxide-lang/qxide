@@ -1,0 +1,235 @@
+// The number rules of the 2026 edition (docs/design/edition-2026.md). The expected values follow
+// from the Java Language Specification (JLS 4.2, 5.1, 15.17-15.22), not from running Qxide.
+
+use super::engine::{self, Engine};
+use super::stdlib::LogOnly;
+use super::{build_input, features, Input, Limits};
+
+fn on(e: Engine, src: &str) -> String {
+    engine::set(e);
+    let (map, built) = build_input(
+        &Input::file("t.qx", src),
+        &mut LogOnly::default(),
+        &Limits::CLI,
+    );
+    engine::set(Engine::Ast);
+    match built {
+        Ok((_, e)) => format!("{:?} {}", e.output, e.usage.steps),
+        Err(ds) => ds.iter().map(|d| map.render(d, &Limits::CLI)).collect(),
+    }
+}
+
+// What `src` prints or reports in the 2026 edition: the same on every engine, steps included.
+fn run(src: &str) -> String {
+    features::with_edition(true, || {
+        let want = on(Engine::Ast, src);
+        assert_eq!(on(Engine::Ir, src), want, "ir: {src}");
+        #[cfg(feature = "jit")]
+        assert_eq!(on(Engine::Jit, src), want, "jit: {src}");
+        want
+    })
+}
+
+// Each `(type, expression, text)`: `n`, `m` are `int`, `l` is a `long`, `f` a `float`, `d` a
+// `double`, `b` a `byte` and `s` a `short`, all unknown to the compiler.
+fn values(cases: &[(&str, &str, &str)]) {
+    for (ty, e, want) in cases {
+        let src = format!(
+            "{ty} g(int n, int m, long l, float f, double d, byte b, short s) {{ return {e}; }}\nvoid main() {{ println(\"<{{}}>\", g(2147483647, -7, 9223372036854775807L, 0.1f, 1e10, -128, 32767)); }}"
+        );
+        let out = run(&src);
+        assert!(
+            out.contains(&format!("<{want}>")),
+            "{ty} {e}: want {want}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn integers_wrap_like_java() {
+    values(&[
+        ("int", "n + 1", "-2147483648"),
+        ("int", "-(n + 1)", "-2147483648"),
+        ("int", "(n + 1) / -1", "-2147483648"),
+        ("int", "(n + 1) % -1", "0"),
+        ("int", "n * n", "1"),
+        ("int", "m / 2", "-3"),
+        ("int", "m % 2", "-1"),
+        ("long", "n + 1", "-2147483648"),
+        ("long", "n + 1L", "2147483648"),
+        ("long", "l + 1", "-9223372036854775808"),
+        ("long", "l * 2", "-2"),
+        ("long", "(l + 1) / -1", "-9223372036854775808"),
+        ("int", "n << 1", "-2"),
+        ("int", "1 << 33", "2"),
+        ("int", "1 << -1", "-2147483648"),
+        ("int", "m >> 1", "-4"),
+        ("int", "m >>> 28", "15"),
+        ("int", "m >>> 32", "-7"),
+        ("long", "1L << 65", "2"),
+        ("long", "(long) m >>> 60", "15"),
+        ("int", "b + b", "-256"),
+        ("int", "~b", "127"),
+        ("int", "s * s", "1073676289"),
+        ("int", "31 * (31 * n + 7) + m", "2147482897"),
+        ("int", "0xFFFFFFFF", "-1"),
+        ("long", "0xFFFFFFFFL", "4294967295"),
+        ("int", "0b1010 ^ 0x0F", "5"),
+        ("int", "-2147483648", "-2147483648"),
+        ("long", "-9223372036854775808L", "-9223372036854775808"),
+        ("int", "0x7fff_ffff & n", "2147483647"),
+    ]);
+}
+
+#[test]
+fn casts_and_floats_follow_java() {
+    values(&[
+        ("int", "(int) l", "-1"),
+        ("int", "(int) d", "2147483647"),
+        ("long", "(long) d", "10000000000"),
+        ("byte", "(byte) 200", "-56"),
+        ("byte", "(byte) d", "-1"),
+        ("short", "(short) 40000", "-25536"),
+        ("short", "(short) n", "-1"),
+        ("int", "(int) (0.0 / 0.0)", "0"),
+        ("int", "(int) -1.9f", "-1"),
+        ("float", "f", "0.1"),
+        ("float", "f + 0.2f", "0.3"),
+        ("float", "f * 3", "0.3"),
+        ("double", "f", "0.10000000149011612"),
+        ("double", "f + d", "10000000000.1"),
+        ("float", "n", "2147483600.0"),
+        ("float", "(float) d", "10000000000.0"),
+        ("float", "16777217", "16777216.0"),
+        ("float", "1 / 3f", "0.33333334"),
+        ("float", "-f", "-0.1"),
+        ("boolean", "16777217 == 16777216f", "true"),
+        ("boolean", "f == 0.1", "false"),
+        ("boolean", "n < l", "true"),
+        ("String", "\"\" + f + n", "0.12147483647"),
+        ("double", "1d + 2", "3.0"),
+    ]);
+}
+
+#[test]
+fn narrow_arrays_and_fields_keep_their_width() {
+    let out = run("struct P { byte b; short s; int i; float f; long l; }
+int[] fill(int n) { int[] a = new int[n]; for i in 0..n { a[i] = i * 1000000007; } return a; }
+void main() {
+    int[] a = fill(4);
+    a[3] += 2000000000;
+    a[2] >>>= 4;
+    byte[] b = {1, -128, 127};
+    b[2] += 1;
+    b[1] -= 1;
+    b[0] <<= 7;
+    float[] f = {0.1f, 2, 3};
+    f[0] += 0.2;
+    f[1] /= 3;
+    short[][] g = new short[2][2];
+    g[1][1] = 7;
+    g[1][1] *= 10000;
+    P p = new P(1, 2, 3, 4, 5);
+    p.b += 127; p.s *= 20000; p.i -= 5; p.f += 0.1; p.l <<= 62;
+    byte v = 100; v += 100; int w = 5; w += 3000000000L; float u = 1; u += 0.1;
+    println(\"{} {} {} {}\", a[1], a[2], a[3], len(a));
+    println(\"{} {} {} {} {}\", b[0], b[1], b[2], f[0], f[1]);
+    println(\"{} {} {} {} {} {}\", g[1][1], p.b, p.s, p.i, p.f, p.l);
+    println(\"{} {} {}\", v, w, u);
+}");
+    // 3 * 1000000007 = 3000000021 -> -1294967275, + 2000000000 = 705032725.
+    for line in [
+        "1000000007 125000000 705032725 4",
+        "-128 127 -128 0.3 0.6666667",
+        "4464 -128 -25536 -2 4.1 4611686018427387904",
+        "-56 -1294967291 1.1",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+}
+
+#[test]
+fn checked_blocks_report_overflow() {
+    for (body, want) in [
+        ("checked { return n + 1; }", "Q0401"),
+        ("checked { return n * n; }", "Q0401"),
+        ("checked { return -(n + 0 - n - 2147483647 - 1); }", "Q0401"),
+        ("checked { return (int) (n + 1L); }", "Q0401"),
+        ("checked { byte b = (byte) n; return b; }", "Q0401"),
+        ("checked { byte b = 100; b += 100; return b; }", "Q0401"),
+        (
+            "checked { int[] a = {n}; a[0] += 1; return a[0]; }",
+            "Q0401",
+        ),
+        (
+            "checked { long l = 9223372036854775807L; l += 1; return 0; }",
+            "Q0401",
+        ),
+        ("checked { return f(1) + n - n; }", "-2147483648"),
+        ("checked { return f(2) + 5; }", "-2147483642"),
+        ("checked { return n << 1; }", "-2"),
+        ("checked { int x = n; } return n + 1;", "-2147483648"),
+        ("return n / (n - n);", "Q0402"),
+        ("checked { return n % (n - n); }", "Q0402"),
+    ] {
+        let src = format!(
+            "int f(int k) {{ return 2147483647 + k; }}\nint g(int n) {{ {body} }}\nvoid main() {{ println(\"{{}}\", g(2147483647)); }}"
+        );
+        let out = run(&src);
+        assert!(out.contains(want), "{body}: want {want}\n{out}");
+    }
+}
+
+#[test]
+fn wrong_types_are_reported_with_java_names() {
+    for (body, want) in [
+        ("int x = 5L;", "expected `int`, found `long`"),
+        ("float f = 1.5;", "expected `float`, found `double`"),
+        ("byte b = 128;", "expected `byte`, found `int`"),
+        (
+            "byte b = 1; byte c = b + b;",
+            "expected `byte`, found `int`",
+        ),
+        ("int x = 2147483648;", "Q0104"),
+        ("int x = 0x1FFFFFFFF;", "Q0104"),
+        ("int x = 1; x += 1.5;", "expected `int`, found `double`"),
+        ("long[] a = new int[2];", "expected `long[]`, found `int[]`"),
+        (
+            "List<int> a = new List<long>();",
+            "expected `List<int>`, found `List<long>`",
+        ),
+    ] {
+        let out = run(&format!("void main() {{ {body} }}"));
+        assert!(out.contains(want), "{body}: want {want}\n{out}");
+    }
+}
+
+#[test]
+fn library_lengths_are_int() {
+    let out = run("void main() {
+    List<int> xs = new List<int>(); xs.add(7); xs.add(-1);
+    int n = xs.size() + len(\"abc\") + \"hello\".indexOf(\"l\") + \"xy\".length();
+    int p = \"41\".parseInt(); long q = \"9000000000\".parseLong();
+    Map<short, float> m = new Map<short, float>(); m.put(3, 2); float v = 0; match m.get(3) { Option.Some(x) => { v = x; } Option.None => {} } int t = 0;
+    for x in xs { t += x; } for i in 0..n { t += i; }
+    match p { 41 => { t += 1000; } _ => {} }
+    println(\"{} {} {} {} {}\", n, p, q, t, v);
+}");
+    // n = 2 + 3 + 2 + 2; t = 7 - 1 + (0 + ... + 8) + 1000.
+    assert!(out.contains("9 41 9000000000 1042 2.0"), "{out}");
+    let big = run("void main() { println(\"{}\", \"3000000000\".parseInt()); }");
+    assert!(big.contains("Q0401"), "{big}");
+}
+
+#[test]
+fn the_first_edition_is_unchanged() {
+    features::with_edition(false, || {
+        assert!(on(Engine::Ast, "void main() { long x = 1; }").contains("Q0"));
+        assert!(on(Engine::Ast, "void main() { println(\"{}\", 0x10); }").contains("Q01"));
+        assert!(on(
+            Engine::Ast,
+            "void main() { int checked = 2147483647; println(\"{}\", checked + 1); }"
+        )
+        .contains("2147483648"));
+    });
+}

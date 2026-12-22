@@ -22,6 +22,26 @@ pub fn invalid_escape(ch: char) -> String {
     format!("unknown escape sequence `\\{ch}`")
 }
 
+pub fn edition_with_values() -> String {
+    "edition 2026 does not work with `--experimental value-semantics`".into()
+}
+
+pub fn int32_too_large() -> String {
+    "integer literal is too large for `int`; add `L` for a `long`".into()
+}
+
+pub fn bad_radix_number() -> String {
+    "this hexadecimal or binary literal has no digits or does not fit 64 bits".into()
+}
+
+pub fn help_narrow(ty: &str) -> String {
+    format!("convert it with a cast: `({ty}) value`")
+}
+
+pub fn help_float_literal() -> String {
+    "write a `float` literal with `f`, as in `1.5f`, or cast with `(float)`".into()
+}
+
 pub fn int_too_large() -> String {
     "integer literal is too large for `int`".into()
 }
@@ -852,7 +872,7 @@ pub fn help_ffi_not_entry() -> String {
 }
 
 pub fn bad_extern_type(ty: &str) -> String {
-    format!("`extern` functions take and return only `int` (C `int64_t`) and `double`, or return `void`; found `{ty}`")
+    format!("`extern` functions take and return only `{}` (C `int64_t`) and `double`, or return `void`; found `{ty}`", super::ast::Ty::Int.name())
 }
 
 pub fn extern_too_many(max: usize) -> String {

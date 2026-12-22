@@ -416,6 +416,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 end,
                 body,
             } => self.for_stmt(var, start, end, body),
+            Stmt::Checked(b) => self.block(b),
             Stmt::While { cond, body, span } => self.while_stmt(cond, body, *span),
             Stmt::SetIndex {
                 base,

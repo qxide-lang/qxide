@@ -46,6 +46,10 @@ pub fn reason_bad_version(version: &str) -> String {
     format!("invalid semantic version `{version}`")
 }
 
+pub fn reason_bad_edition(edition: &str) -> String {
+    format!("unknown edition `{edition}`; this qxide knows `2026`")
+}
+
 pub fn reason_bad_req(key: &str, req: &str) -> String {
     format!("invalid version requirement `{req}` for `{key}`")
 }

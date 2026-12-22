@@ -96,6 +96,7 @@ Options:
   --engine ast|ir|jit                {}
   --trusted                          {}
   --no-budget                        {}
+  --edition 2026                     Read a file outside a package in the 2026 edition
   --experimental value-semantics     {}
   -V, --version                      Print version
   -h, --help                         Print help
@@ -322,6 +323,14 @@ fn fix_command(args: &[String]) -> ExitCode {
     }
 }
 
+// Whether the file is written in the 2026 edition: what its package says, else `--edition`.
+fn file_edition(path: &Path) -> bool {
+    path.parent()
+        .and_then(pkg::manifest::find)
+        .and_then(|dir| pkg::manifest::load(&dir).ok())
+        .map_or_else(lang::features::modern, |m| m.modern)
+}
+
 fn fmt_command(args: &[String]) -> ExitCode {
     let (mut path, mut check) = (None, false);
     for arg in args {
@@ -344,7 +353,11 @@ fn fmt_command(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let (name, text) = (path.clone(), src.clone());
-    let formatted = match on_lang_stack(move || lang::format(&name, &text)) {
+    let formatted = match on_lang_stack(move || {
+        lang::features::with_edition(file_edition(Path::new(&name)), || {
+            lang::format(&name, &text)
+        })
+    }) {
         Some(Ok(out)) => out,
         Some(Err(lang::Failure(diags))) => {
             eprint!("{diags}");
@@ -1056,7 +1069,11 @@ fn doc_command(args: &[String]) -> ExitCode {
         let name = path.display().to_string();
         let doc = std::fs::read_to_string(path)
             .map_err(|e| read_failed(&name, &e))
-            .and_then(|src| lang::doc::markdown(&name, &src).map_err(|f| f.0));
+            .and_then(|src| {
+                lang::features::with_edition(file_edition(path), || {
+                    lang::doc::markdown(&name, &src).map_err(|f| f.0)
+                })
+            });
         match doc {
             Ok(text) => {
                 if !first {
@@ -1195,6 +1212,7 @@ fn build_command(args: &[String]) -> ExitCode {
         }
     }
     let b = bundle::Bundle {
+        modern: lang::features::modern(),
         version: VERSION.to_string(),
         name: path,
         src,
@@ -1294,6 +1312,7 @@ fn write_bundle(b: &bundle::Bundle, out: &Path) -> Result<(), String> {
 // Every command-line argument goes to `main(String[] args)`; without `--seed` at build time each
 // run draws a fresh seed and, unlike `qxide run`, does not print it.
 fn run_bundle(b: bundle::Bundle) -> ExitCode {
+    lang::features::set_cli_modern(b.modern);
     term::enable_ansi();
     if b.version != VERSION {
         eprintln!(
@@ -1371,6 +1390,10 @@ fn main() -> ExitCode {
     }
     let args = match lang::features::take_cli_flags(std::env::args().skip(1).collect()) {
         Ok(a) => a,
+        Err(flag) if flag.starts_with("--edition") => {
+            eprintln!("qxide: unknown edition in `{flag}` (known: 2026)");
+            return ExitCode::from(2);
+        }
         Err(name) => {
             let known = lang::features::ALL.join(", ");
             eprintln!("qxide: unknown experimental feature `{name}` (known: {known})");

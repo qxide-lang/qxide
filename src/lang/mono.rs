@@ -194,7 +194,7 @@ impl Mono<'_> {
             }
             self.count(at)?;
             let name = Ident {
-                name: t.name().to_string(),
+                name: t.key_name().to_string(),
                 span: Span::default(),
             };
             let sub = |params: &[Ident], ty: Ty| {
@@ -254,7 +254,7 @@ impl Mono<'_> {
 
     // Names the instance `name<args>` of the generic function `name` and queues it once.
     fn instance_fn(&mut self, name: &str, tys: Vec<Ty>, at: Span) -> R<String> {
-        let names: Vec<&str> = tys.iter().map(|t| t.name()).collect();
+        let names: Vec<&str> = tys.iter().map(|t| t.key_name()).collect();
         let inst = format!("{name}<{}>", names.join(", "));
         if self.fns_done.insert(inst.clone()) {
             self.count(at)?;
@@ -336,8 +336,8 @@ impl Mono<'_> {
                     return Ok(());
                 }
                 match t.generic_args() {
-                    Some((base, args)) => (format!("{}.{}", base.name(), name.name), args),
-                    None => (format!("{}.{}", t.name(), name.name), Vec::new()),
+                    Some((base, args)) => (format!("{}.{}", base.key_name(), name.name), args),
+                    None => (format!("{}.{}", t.key_name(), name.name), Vec::new()),
                 }
             }
             _ => return Ok(()),
@@ -400,6 +400,7 @@ impl Mono<'_> {
                 self.expr(end, map)?;
                 self.block(body, map)
             }
+            Stmt::Checked(b) => self.block(b, map),
             Stmt::While { cond, body, .. } => {
                 self.expr(cond, map)?;
                 self.block(body, map)

@@ -14,7 +14,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId as ClId, Linkage, Module as _};
 
-use super::ast::{BinOp, Ty, UnOp};
+use super::ast::{Arith, BinOp, Num, Ty, UnOp};
 use super::diag::{Code, Diagnostic, Span};
 use super::interp::Value;
 use std::rc::Rc;
@@ -74,6 +74,8 @@ struct HeapSite {
     span: Span,
     // `qx_new`: which operands give their count to the new value (`moved_regs`).
     moved: Vec<bool>,
+    // `p.f op= v` on a field narrower than the result, which `store_fast` cannot tell.
+    narrows: bool,
 }
 
 // One `std.math` call of native code: the function and the IR types of its arguments.
@@ -451,7 +453,13 @@ extern "C" fn qx_heap(ctx: *mut Ctx, site: u32, ops: *const u64) -> u8 {
         return 1;
     }
     // SAFETY: the words are this function's live registers of the listed types.
-    if let Some(r) = unsafe { store_fast(ctx, &s.inst, words, &s.regs) } {
+    let fast = if s.narrows {
+        None
+    } else {
+        // SAFETY: as above.
+        unsafe { store_fast(ctx, &s.inst, words, &s.regs) }
+    };
+    if let Some(r) = fast {
         return match r {
             Ok(()) => 0,
             Err(d) => {
@@ -570,7 +578,8 @@ fn builds_directly(m: &Module, f: &Func, i: &Inst) -> bool {
     })
 }
 
-// The address of element `i` of an `int` (`kind` 0), `double` (1) or `boolean` (2) array, for
+// The address of element `i` of an `int` (`kind` 0), `double` (1), `boolean` (2) or narrow
+// (`array_kind`) array, for
 // native code to load or store the element itself; 0 when the index is out of bounds, the array
 // holds another element type or is borrowed, and native code takes `qx_heap`, which reports the
 // error or does the conversion.
@@ -595,6 +604,10 @@ extern "C" fn qx_elem(w: u64, i: i64, kind: u32) -> u64 {
         (ArrayData::Int(v), 0) if k < v.len() => v[k..].as_mut_ptr() as u64,
         (ArrayData::Double(v), 1) if k < v.len() => v[k..].as_mut_ptr() as u64,
         (ArrayData::Bool(v), 2) if k < v.len() => v[k..].as_mut_ptr() as u64,
+        (ArrayData::I32(v), I32S) if k < v.len() => v[k..].as_mut_ptr() as u64,
+        (ArrayData::I16(v), I16S) if k < v.len() => v[k..].as_mut_ptr() as u64,
+        (ArrayData::I8(v), I8S) if k < v.len() => v[k..].as_mut_ptr() as u64,
+        (ArrayData::F32(v), F32S) if k < v.len() => v[k..].as_mut_ptr() as u64,
         _ => 0,
     }
 }
@@ -678,6 +691,10 @@ extern "C" fn qx_span(ctx: *mut Ctx, w: u64, kind: u32) -> u64 {
         (ArrayData::Int(v), 0) => (v.as_mut_ptr() as u64, v.len()),
         (ArrayData::Double(v), 1) => (v.as_mut_ptr() as u64, v.len()),
         (ArrayData::Bool(v), 2) => (v.as_mut_ptr() as u64, v.len()),
+        (ArrayData::I32(v), I32S) => (v.as_mut_ptr() as u64, v.len()),
+        (ArrayData::I16(v), I16S) => (v.as_mut_ptr() as u64, v.len()),
+        (ArrayData::I8(v), I8S) => (v.as_mut_ptr() as u64, v.len()),
+        (ArrayData::F32(v), F32S) => (v.as_mut_ptr() as u64, v.len()),
         (ArrayData::Other(v), VALUES) => (v.as_mut_ptr() as u64, v.len()),
         _ => return 0,
     };
@@ -741,6 +758,51 @@ enum SlotCache {
 
 // `SlotCache` kind of an array whose elements are `Value`s.
 const VALUES: u32 = 3;
+
+// `qx_elem` kinds of the narrow arrays of the 2026 edition: `int[]`, `short[]`, `byte[]` and
+// `float[]`. Registers hold their elements as any other integer or `double`.
+const I32S: u32 = 4;
+const I16S: u32 = 5;
+const I8S: u32 = 6;
+const F32S: u32 = 7;
+
+// The numbers whose variables, fields and elements keep fewer bits than a register.
+fn narrow(t: Ty) -> bool {
+    matches!(t, Ty::I32 | Ty::I16 | Ty::I8 | Ty::F32)
+}
+
+// The declared type of field `f` of the struct type `t`.
+fn field_ty(m: &Module, t: IrTy, f: u32) -> Option<Ty> {
+    let IrTy::Struct(id) = t else {
+        return None;
+    };
+    let fields = m.layouts.fields(Ty::Struct(id))?;
+    fields.get(f as usize).map(|(_, t)| *t)
+}
+
+// The `qx_elem` kind of the elements of the array type `t`.
+fn array_kind(t: IrTy) -> Option<u32> {
+    let IrTy::Array(id) = t else {
+        return None;
+    };
+    match Ty::Array(id).elem()? {
+        Ty::I32 => Some(I32S),
+        Ty::I16 => Some(I16S),
+        Ty::I8 => Some(I8S),
+        Ty::F32 => Some(F32S),
+        e => elem_kind(IrTy::of(e)),
+    }
+}
+
+// The size of an element of `kind` as a power of two.
+fn kind_shift(kind: u32) -> i64 {
+    match kind {
+        I32S | F32S => 2,
+        I16S => 1,
+        2 | I8S => 0,
+        _ => 3,
+    }
+}
 
 // The `qx_elem` and `qx_field` kind of a register type.
 fn elem_kind(t: IrTy) -> Option<u32> {
@@ -898,7 +960,12 @@ unsafe fn store_fast(
 // number stores, arithmetic, `std.math`, and reads of elements, fields and lengths. The `Index`
 // result is read by that `SetField` alone, `f` is a number or `boolean` field and the operation
 // one native code does (`Gen::elem_set_end`).
-fn element_sets(f: &Func, uses: &[u32], insts: &[Inst]) -> std::collections::HashMap<usize, usize> {
+fn element_sets(
+    m: &Module,
+    f: &Func,
+    uses: &[u32],
+    insts: &[Inst],
+) -> std::collections::HashMap<usize, usize> {
     let mut out = std::collections::HashMap::new();
     for (k, i) in insts.iter().enumerate() {
         let Inst::Index { dst: r, base, .. } = i else {
@@ -910,10 +977,14 @@ fn element_sets(f: &Func, uses: &[u32], insts: &[Inst]) -> std::collections::Has
         {
             continue;
         }
-        for (m, later) in insts.iter().enumerate().skip(k + 1) {
+        for (n, later) in insts.iter().enumerate().skip(k + 1) {
             match later {
                 Inst::SetField {
-                    base: b, op, value, ..
+                    base: b,
+                    index: field,
+                    op,
+                    value,
+                    ..
                 } if b == r => {
                     let t = f.regs[*value as usize];
                     let ok = matches!(
@@ -923,9 +994,23 @@ fn element_sets(f: &Func, uses: &[u32], insts: &[Inst]) -> std::collections::Has
                             None | Some(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
                         ) | (IrTy::I64, None | Some(BinOp::Add | BinOp::Sub | BinOp::Mul))
                             | (IrTy::Bool, None)
-                    );
+                            | (
+                                IrTy::I64,
+                                Some(BinOp::In(
+                                    Num::I64 | Num::I32,
+                                    Arith::Add | Arith::Sub | Arith::Mul
+                                ))
+                            )
+                            | (
+                                IrTy::F64,
+                                Some(BinOp::In(
+                                    Num::F32,
+                                    Arith::Add | Arith::Sub | Arith::Mul | Arith::Div
+                                ))
+                            )
+                    ) && field_ty(m, f.regs[*r as usize], *field).is_some();
                     if ok {
-                        out.insert(k, m);
+                        out.insert(k, n);
                     }
                     break;
                 }
@@ -1280,8 +1365,7 @@ fn supported(m: &Module, f: &Func) -> bool {
                             | (UnOp::Not, IrTy::Bool)
                     ),
                     Inst::Cast { ty, src, .. } => {
-                        matches!(ty, Ty::Int | Ty::Double)
-                            && matches!(reg(*src), IrTy::I64 | IrTy::F64)
+                        ty.is_numeric() && matches!(reg(*src), IrTy::I64 | IrTy::F64)
                     }
                     _ => false,
                 })
@@ -1738,6 +1822,7 @@ impl<'m> Jit<'m> {
             cache: std::collections::HashMap::new(),
             uses: use_counts(src),
             pending_sets: std::collections::HashMap::new(),
+            floats: std::collections::HashMap::new(),
             live: std::collections::HashSet::new(),
             reg_slot: Vec::new(),
             inline_rc: self.inline_rc,
@@ -1886,6 +1971,8 @@ struct Gen<'a, 'b> {
     // through it, the variable holding the field address (0 for none), the `Index`
     // and whether the address is always there (`element_field`).
     pending_sets: std::collections::HashMap<usize, (Variable, Inst, bool)>,
+    // The `float` each `double` made by `promote` came from.
+    floats: std::collections::HashMap<cl::Value, cl::Value>,
     // Struct slots known to hold a value at this point of the current block.
     live: std::collections::HashSet<u32>,
     // The slot each borrowing register is loaded from.
@@ -1949,7 +2036,7 @@ impl Gen<'_, '_> {
         self.b.ins().jump(blocks[0], &[]);
         for (k, blk) in src.blocks.iter().enumerate() {
             self.b.switch_to_block(blocks[k]);
-            let sets = element_sets(src, &self.uses, &blk.insts);
+            let sets = element_sets(self.ir, src, &self.uses, &blk.insts);
             self.pending_sets.clear();
             self.live.clear();
             let mut at = 0;
@@ -1962,11 +2049,16 @@ impl Gen<'_, '_> {
                 if let Some((var, index, direct)) = self.pending_sets.remove(&at) {
                     match &blk.insts[at] {
                         Inst::SetField {
-                            op, value, span, ..
+                            base,
+                            index: f,
+                            op,
+                            value,
+                            span,
                         } if direct => {
                             let ptr = self.b.use_var(var);
-                            let t = src.regs[*value as usize];
-                            self.store_through(ptr, *op, *value, t, *span)?;
+                            let t = self.declared(*base, Some(*f)).ok_or("element field")?;
+                            let kind = elem_kind(IrTy::of(t)).ok_or("element field")?;
+                            self.store_through(ptr, *op, *value, (kind, t), *span)?;
                         }
                         set => self.elem_set_end(var, &index, set)?,
                     }
@@ -2279,6 +2371,18 @@ impl Gen<'_, '_> {
                     // Java's `(long)` rule, like Rust's `as`: toward zero, NaN -> 0, saturating.
                     (Ty::Int, IrTy::F64) => self.b.ins().fcvt_to_sint_sat(types::I64, x),
                     (Ty::Double, IrTy::I64) => self.b.ins().fcvt_from_sint(types::F64, x),
+                    (Ty::F32, IrTy::I64) => {
+                        let f = self.b.ins().fcvt_from_sint(types::F32, x);
+                        self.promote(f)
+                    }
+                    (Ty::F32, IrTy::F64) => self.fit(x, Ty::F32),
+                    (Ty::I32 | Ty::I16 | Ty::I8, IrTy::I64) => self.wrap(x, *ty),
+                    // To an `int` first, saturating, as Java does.
+                    (Ty::I32 | Ty::I16 | Ty::I8, IrTy::F64) => {
+                        let n = self.b.ins().fcvt_to_sint_sat(types::I32, x);
+                        let n = self.b.ins().sextend(types::I64, n);
+                        self.wrap(n, *ty)
+                    }
                     _ => return Err("cast operand".into()),
                 };
                 self.set(*dst, v)?;
@@ -2327,6 +2431,7 @@ impl Gen<'_, '_> {
         span: Span,
     ) -> Result<cl::Value, String> {
         Ok(match op {
+            BinOp::In(num, a) => return self.int_in(num, a, x, y, span),
             BinOp::Add | BinOp::Sub | BinOp::Mul => {
                 let (v, of) = match op {
                     BinOp::Add => self.b.ins().sadd_overflow(x, y),
@@ -2388,7 +2493,163 @@ impl Gen<'_, '_> {
         })
     }
 
+    // The low bits of the integer `v` as a value of type `t`.
+    fn wrap(&mut self, v: cl::Value, t: Ty) -> cl::Value {
+        let ct = match t {
+            Ty::I32 => types::I32,
+            Ty::I16 => types::I16,
+            Ty::I8 => types::I8,
+            _ => return v,
+        };
+        let low = self.b.ins().ireduce(ct, v);
+        self.b.ins().sextend(types::I64, low)
+    }
+
+    // The `double` `v` rounded to a `float`: the value it was widened from if it is one.
+    fn demote(&mut self, v: cl::Value) -> cl::Value {
+        match self.floats.get(&v) {
+            Some(f) => *f,
+            None => self.b.ins().fdemote(types::F32, v),
+        }
+    }
+
+    // A `float` as a register holds it.
+    fn promote(&mut self, f: cl::Value) -> cl::Value {
+        let v = self.b.ins().fpromote(types::F64, f);
+        self.floats.insert(v, f);
+        v
+    }
+
+    // `v` as a variable, field or element of type `t` keeps it (`machine::coerce`).
+    fn fit(&mut self, v: cl::Value, t: Ty) -> cl::Value {
+        if t == Ty::F32 {
+            let f = self.demote(v);
+            return self.promote(f);
+        }
+        self.wrap(v, t)
+    }
+
+    // The number at `ptr`, an element of `kind` or a field, as a register of type `ct` holds it.
+    fn load_kind(&mut self, ptr: cl::Value, kind: u32, ct: cl::Type) -> cl::Value {
+        let flags = MemFlagsData::trusted();
+        let at = match kind {
+            I32S => types::I32,
+            I16S => types::I16,
+            I8S => types::I8,
+            F32S => types::F32,
+            _ => return self.b.ins().load(ct, flags, ptr, 0),
+        };
+        let v = self.b.ins().load(at, flags, ptr, 0);
+        if kind == F32S {
+            self.promote(v)
+        } else {
+            self.b.ins().sextend(types::I64, v)
+        }
+    }
+
+    // Stores `v` at `ptr`, an element of `kind` or a field, whose declared type is `t`.
+    fn save_kind(&mut self, ptr: cl::Value, v: cl::Value, kind: u32, t: Ty) {
+        let v = match kind {
+            I32S => self.b.ins().ireduce(types::I32, v),
+            I16S => self.b.ins().ireduce(types::I16, v),
+            I8S => self.b.ins().ireduce(types::I8, v),
+            F32S => self.demote(v),
+            _ => self.fit(v, t),
+        };
+        self.b.ins().store(MemFlagsData::trusted(), v, ptr, 0);
+    }
+
+    // `BinOp::In` on integers (`machine::int_in`).
+    fn int_in(
+        &mut self,
+        num: Num,
+        op: Arith,
+        x: cl::Value,
+        y: cl::Value,
+        span: Span,
+    ) -> Result<cl::Value, String> {
+        let (t, checked) = match num {
+            Num::I64 => (Ty::Int, false),
+            Num::I32 => (Ty::I32, false),
+            Num::C32 => (Ty::I32, true),
+            Num::C16 => (Ty::I16, true),
+            Num::C8 => (Ty::I8, true),
+            Num::F32 => return Err("float op on int".into()),
+        };
+        let v = match op {
+            // Operands of `checked` operations may be wider than the result's type.
+            Arith::Add | Arith::Sub | Arith::Mul if checked => {
+                let plain = match op {
+                    Arith::Add => BinOp::Add,
+                    Arith::Sub => BinOp::Sub,
+                    _ => BinOp::Mul,
+                };
+                self.int_op(plain, x, y, span)?
+            }
+            Arith::Add => self.b.ins().iadd(x, y),
+            Arith::Sub => self.b.ins().isub(x, y),
+            Arith::Mul => self.b.ins().imul(x, y),
+            Arith::Div | Arith::Rem => {
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
+                self.fail_if(
+                    zero,
+                    Diagnostic::new(Code::DivByZero, span, msg::div_by_zero()),
+                );
+                if op == Arith::Rem {
+                    self.int_op(BinOp::Rem, x, y, span)?
+                } else if checked {
+                    self.int_op(BinOp::Div, x, y, span)?
+                } else if t == Ty::I32 {
+                    // Sign-extended `int`s: `MIN / -1` is in range of a `long`.
+                    self.b.ins().sdiv(x, y)
+                } else {
+                    let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, y, -1);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    let d = self.b.ins().select(minus_one, one, y);
+                    let q = self.b.ins().sdiv(x, d);
+                    let n = self.b.ins().ineg(x);
+                    self.b.ins().select(minus_one, n, q)
+                }
+            }
+            Arith::Shl | Arith::Shr | Arith::UShr => {
+                let mask = if t == Ty::Int { 63 } else { 31 };
+                let k = self.b.ins().band_imm_s(y, mask);
+                match op {
+                    Arith::Shl => self.b.ins().ishl(x, k),
+                    Arith::Shr => self.b.ins().sshr(x, k),
+                    _ if t == Ty::Int => self.b.ins().ushr(x, k),
+                    _ => {
+                        let low = self.b.ins().ireduce(types::I32, x);
+                        let u = self.b.ins().ushr(low, k);
+                        self.b.ins().uextend(types::I64, u)
+                    }
+                }
+            }
+        };
+        let w = self.wrap(v, t);
+        if checked {
+            let of = self.b.ins().icmp(IntCC::NotEqual, v, w);
+            self.fail_if(of, overflow(span));
+        }
+        Ok(w)
+    }
+
     fn float_op(&mut self, op: BinOp, x: cl::Value, y: cl::Value) -> Result<cl::Value, String> {
+        if let BinOp::In(Num::F32, a) = op {
+            let (f, g) = (self.demote(x), self.demote(y));
+            let v = match a {
+                Arith::Add => self.b.ins().fadd(f, g),
+                Arith::Sub => self.b.ins().fsub(f, g),
+                Arith::Mul => self.b.ins().fmul(f, g),
+                Arith::Div => self.b.ins().fdiv(f, g),
+                Arith::Rem => {
+                    let r = self.float_op(BinOp::Rem, x, y)?;
+                    self.b.ins().fdemote(types::F32, r)
+                }
+                _ => return Err("shift on float".into()),
+            };
+            return Ok(self.promote(v));
+        }
         Ok(match op {
             BinOp::Add => self.b.ins().fadd(x, y),
             BinOp::Sub => self.b.ins().fsub(x, y),
@@ -2646,9 +2907,17 @@ impl Gen<'_, '_> {
     // it is; when a limit or poll is in reach or an `int` overflows, the `Index` runs again
     // (nothing between them changed the element) and then the `SetField` as it is.
     fn elem_set_end(&mut self, var: Variable, index: &Inst, set: &Inst) -> Result<(), String> {
-        let Inst::SetField { op, value, .. } = set else {
+        let Inst::SetField {
+            base,
+            index: f,
+            op,
+            value,
+            ..
+        } = set
+        else {
             return Err("element store".into());
         };
+        let slot_ty = self.declared(*base, Some(*f)).ok_or("element field")?;
         let t = self.src.regs[*value as usize];
         let ct = cl_ty(t).ok_or("element store type")?;
         let ptr = self.b.use_var(var);
@@ -2680,18 +2949,22 @@ impl Gen<'_, '_> {
             }
             Some(o) => {
                 let old = self.b.ins().load(ct, flags, ptr, 0);
-                let (n, of) = match o {
-                    BinOp::Add => self.b.ins().sadd_overflow(old, v),
-                    BinOp::Sub => self.b.ins().ssub_overflow(old, v),
-                    _ => self.b.ins().smul_overflow(old, v),
-                };
-                let no = self.b.create_block();
-                self.b.ins().brif(of, again, &[], no, &[]);
-                self.b.switch_to_block(no);
-                n
+                if let BinOp::In(num, a) = o {
+                    self.int_in(*num, *a, old, v, self.src.span)?
+                } else {
+                    let (n, of) = match o {
+                        BinOp::Add => self.b.ins().sadd_overflow(old, v),
+                        BinOp::Sub => self.b.ins().ssub_overflow(old, v),
+                        _ => self.b.ins().smul_overflow(old, v),
+                    };
+                    let no = self.b.create_block();
+                    self.b.ins().brif(of, again, &[], no, &[]);
+                    self.b.switch_to_block(no);
+                    n
+                }
             }
         };
-        self.b.ins().store(flags, new, ptr, 0);
+        self.save_kind(ptr, new, elem_kind(t).ok_or("element store kind")?, slot_ty);
         if let Some(after) = after {
             self.b.def_var(self.steps, after);
         }
@@ -2812,8 +3085,7 @@ impl Gen<'_, '_> {
         self.leave_unless(inside, i)?;
         let off = match kind {
             VALUES => self.b.ins().imul_imm_s(k, layout::VALUE_BYTES),
-            2 => k,
-            _ => self.b.ins().ishl_imm_u(k, 3),
+            _ => self.b.ins().ishl_imm_u(k, kind_shift(kind)),
         };
         let p = self.b.use_var(ptr);
         Ok(Some(self.b.ins().iadd(p, off)))
@@ -2843,14 +3115,11 @@ impl Gen<'_, '_> {
 
     // The declared type of the element or field that an access to the array or struct in `base`
     // reads or writes.
-    fn declared(&self, base: Reg, field: Option<u32>) -> Option<IrTy> {
+    fn declared(&self, base: Reg, field: Option<u32>) -> Option<Ty> {
         let t = self.src.regs[base as usize];
         match (t, field) {
-            (IrTy::Array(_), None) => t.elem(),
-            (IrTy::Struct(id), Some(f)) => {
-                let fields = self.ir.layouts.fields(Ty::Struct(id))?;
-                fields.get(f as usize).map(|(_, t)| IrTy::of(*t))
-            }
+            (IrTy::Array(id), None) => Ty::Array(id).elem(),
+            (_, Some(f)) => field_ty(self.ir, t, f),
             _ => None,
         }
     }
@@ -2880,7 +3149,7 @@ impl Gen<'_, '_> {
         let (Some(l), Some(kind)) = (self.layout, elem_kind(t)) else {
             return Ok(None);
         };
-        if self.declared(*dst, Some(f)) != Some(t) {
+        if self.declared(*dst, Some(f)).map(IrTy::of) != Some(t) {
             return Ok(None);
         }
         let w = self.element(i, *base, *index, STRUCT)?;
@@ -2894,11 +3163,11 @@ impl Gen<'_, '_> {
         ptr: cl::Value,
         op: Option<BinOp>,
         value: Reg,
-        t: IrTy,
+        (kind, t): (u32, Ty),
         span: Span,
     ) -> Result<(), String> {
         if !self.budget {
-            return self.store_value(ptr, op, value, t, span);
+            return self.store_value(ptr, op, value, (kind, t), span);
         }
         // The rare path, with a limit or poll in reach, makes the store itself: joining the common
         // path before it would keep every value of the store alive across the call to `qx_charge`.
@@ -2913,11 +3182,11 @@ impl Gen<'_, '_> {
         self.b.ins().brif(fast, common, &[], rare, &[]);
         self.b.switch_to_block(rare);
         self.charge(steps as u64, vec![(1, span); steps]);
-        self.store_value(ptr, op, value, t, span)?;
+        self.store_value(ptr, op, value, (kind, t), span)?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(common);
         self.b.def_var(self.steps, after);
-        self.store_value(ptr, op, value, t, span)?;
+        self.store_value(ptr, op, value, (kind, t), span)?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         Ok(())
@@ -2929,23 +3198,26 @@ impl Gen<'_, '_> {
         ptr: cl::Value,
         op: Option<BinOp>,
         value: Reg,
-        t: IrTy,
+        (kind, t): (u32, Ty),
         span: Span,
     ) -> Result<(), String> {
-        let flags = MemFlagsData::trusted();
         let mut v = self.get(value)?;
-        if t == IrTy::F64 && self.src.regs[value as usize] == IrTy::I64 {
+        let reg = IrTy::of(t);
+        if reg == IrTy::F64 && self.src.regs[value as usize] == IrTy::I64 {
             v = self.b.ins().fcvt_from_sint(types::F64, v);
         }
-        if let Some(op) = op {
-            let ct = cl_ty(t).ok_or("stored type")?;
-            let old = self.b.ins().load(ct, flags, ptr, 0);
-            v = match t {
-                IrTy::F64 => self.float_op(op, old, v)?,
-                _ => self.int_op(op, old, v, span)?,
-            };
-        }
-        self.b.ins().store(flags, v, ptr, 0);
+        let Some(op) = op else {
+            // The checker lets only values of type `t` here, which need no narrowing.
+            self.save_kind(ptr, v, kind, Ty::Int);
+            return Ok(());
+        };
+        let ct = cl_ty(reg).ok_or("stored type")?;
+        let old = self.load_kind(ptr, kind, ct);
+        v = match reg {
+            IrTy::F64 => self.float_op(op, old, v)?,
+            _ => self.int_op(op, old, v, span)?,
+        };
+        self.save_kind(ptr, v, kind, t);
         Ok(())
     }
 
@@ -2975,12 +3247,17 @@ impl Gen<'_, '_> {
             } => (*base, Err(*index), *value, Some((*op, *span))),
             _ => return Ok(false),
         };
-        let Some(t) = self.declared(base, at.err()) else {
+        let Some(slot_ty) = self.declared(base, at.err()) else {
             return Ok(false);
         };
+        let t = IrTy::of(slot_ty);
         let have = self.src.regs[value as usize];
-        let widens = store.is_some() && t == IrTy::F64 && have == IrTy::I64;
-        let (Some(kind), Some(ct)) = (elem_kind(t), cl_ty(t)) else {
+        let widens = store.is_some() && slot_ty == Ty::Double && have == IrTy::I64;
+        let kind = match at {
+            Ok(_) => array_kind(self.src.regs[base as usize]),
+            Err(_) => elem_kind(t),
+        };
+        let (Some(kind), Some(ct)) = (kind, cl_ty(t)) else {
             return Ok(false);
         };
         if have != t && !widens || self.layout.is_none() {
@@ -3016,9 +3293,9 @@ impl Gen<'_, '_> {
             }
         };
         match store {
-            Some((op, span)) => self.store_through(ptr, op, value, t, span)?,
+            Some((op, span)) => self.store_through(ptr, op, value, (kind, slot_ty), span)?,
             None => {
-                let v = self.b.ins().load(ct, MemFlagsData::trusted(), ptr, 0);
+                let v = self.load_kind(ptr, kind, ct);
                 self.set(value, v)?;
             }
         }
@@ -3089,10 +3366,16 @@ impl Gen<'_, '_> {
             // An `int` stored into a `double` is converted first (`store_through`).
             let t = self
                 .declared(base, field)
+                .map(IrTy::of)
                 .filter(|_| self.layout.is_some())
                 .unwrap_or(src.regs[value as usize]);
             let in_array = self.layout.is_some() && field.is_none();
-            let kind = elem_kind(t).or_else(|| {
+            let wide = src.regs[base as usize];
+            let elem = match field {
+                None if elem_kind(t).is_some() && wide.elem() == Some(t) => array_kind(wide),
+                _ => elem_kind(t),
+            };
+            let kind = elem.or_else(|| {
                 (in_array && ref_kind(t).and_then(layout::tag).is_some()).then_some(VALUES)
             });
             let (Some(slot), Some(kind)) = (self.reg_slot[base as usize], kind) else {
@@ -3224,8 +3507,7 @@ impl Gen<'_, '_> {
                 let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
                 let off = match kind {
                     VALUES => self.b.ins().imul_imm_s(i, layout::VALUE_BYTES),
-                    2 => i,
-                    _ => self.b.ins().ishl_imm_u(i, 3),
+                    _ => self.b.ins().ishl_imm_u(i, kind_shift(kind)),
                 };
                 let addr = self.b.ins().iadd(p, off);
                 let zero = self.b.ins().iconst(types::I64, 0);
@@ -3280,7 +3562,13 @@ impl Gen<'_, '_> {
         {
             return self.elem_ref(i, rk).map(|()| true);
         }
-        let (Some(kind), Some(ct)) = (elem_kind(t), cl_ty(t)) else {
+        let slot_ty = self.declared(base, at.err());
+        let array = src.regs[base as usize];
+        let kind = match at {
+            Ok(_) if array.elem() == Some(t) => array_kind(array),
+            _ => elem_kind(t),
+        };
+        let (Some(kind), Some(ct), Some(slot_ty)) = (kind, cl_ty(t), slot_ty) else {
             return Ok(false);
         };
         let int_ops = [
@@ -3293,6 +3581,10 @@ impl Gen<'_, '_> {
         ];
         let float_ops = [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Rem];
         match op {
+            // These wrap around: nothing in them can fail.
+            Some(Some(BinOp::In(Num::I64 | Num::I32, a)))
+                if !matches!(a, Arith::Div | Arith::Rem) => {}
+            Some(Some(BinOp::In(Num::F32, _))) => {}
             Some(Some(o)) if t == IrTy::I64 && !int_ops.contains(&o) => return Ok(false),
             Some(Some(o)) if t == IrTy::F64 && !float_ops.contains(&o) => return Ok(false),
             Some(Some(_)) if t == IrTy::Bool => return Ok(false),
@@ -3324,10 +3616,9 @@ impl Gen<'_, '_> {
         );
         self.b.ins().brif(ptr, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
-        let flags = MemFlagsData::trusted();
         match op {
             None => {
-                let v = self.b.ins().load(ct, flags, ptr, 0);
+                let v = self.load_kind(ptr, kind, ct);
                 self.set(value, v)?;
             }
             Some(op) => {
@@ -3347,11 +3638,11 @@ impl Gen<'_, '_> {
                 let new = match op {
                     None => v,
                     Some(o) if t == IrTy::F64 => {
-                        let old = self.b.ins().load(ct, flags, ptr, 0);
+                        let old = self.load_kind(ptr, kind, ct);
                         self.float_op(o, old, v)?
                     }
                     Some(o) => {
-                        let old = self.b.ins().load(ct, flags, ptr, 0);
+                        let old = self.load_kind(ptr, kind, ct);
                         match o {
                             BinOp::Add | BinOp::Sub | BinOp::Mul => {
                                 let (n, of) = match o {
@@ -3364,13 +3655,14 @@ impl Gen<'_, '_> {
                                 self.b.switch_to_block(no);
                                 n
                             }
+                            BinOp::In(num, a) => self.int_in(num, a, old, v, span)?,
                             BinOp::BitAnd => self.b.ins().band(old, v),
                             BinOp::BitOr => self.b.ins().bor(old, v),
                             _ => self.b.ins().bxor(old, v),
                         }
                     }
                 };
-                self.b.ins().store(flags, new, ptr, 0);
+                self.save_kind(ptr, new, kind, slot_ty);
                 if let Some(after) = after {
                     self.b.def_var(self.steps, after);
                 }
@@ -3468,6 +3760,7 @@ impl Gen<'_, '_> {
             dst: None,
             span,
             moved: regs.iter().map(|r| self.moved[*r as usize]).collect(),
+            narrows: false,
         });
         let site = self.heaps.len() - 1;
         let site = self.b.ins().iconst(types::I32, site as i64);
@@ -3519,12 +3812,15 @@ impl Gen<'_, '_> {
     ) -> Result<(), String> {
         let (addr, tys) = self.operands(regs)?;
         let dst = dst.map(|d| (d, self.src.regs[d as usize]));
+        let narrows = matches!(i, Inst::SetField { base, index, op: Some(_), .. }
+            if self.declared(*base, Some(*index)).is_some_and(narrow));
         self.heaps.push(HeapSite {
             inst: i.clone(),
             regs: tys,
             dst,
             span,
             moved: Vec::new(),
+            narrows,
         });
         let site = self
             .b
