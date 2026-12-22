@@ -1738,6 +1738,7 @@ impl<'m> Jit<'m> {
             cache: std::collections::HashMap::new(),
             uses: use_counts(src),
             pending_sets: std::collections::HashMap::new(),
+            live: std::collections::HashSet::new(),
             reg_slot: Vec::new(),
             inline_rc: self.inline_rc,
             layout: self.layout,
@@ -1882,8 +1883,11 @@ struct Gen<'a, 'b> {
     // How many instructions and terminators read each register.
     uses: Vec<u32>,
     // `elem_set_start` of the current block: by the position of the `SetField` that stores
-    // through it, the variable holding the field address (0 for none) and the `Index`.
-    pending_sets: std::collections::HashMap<usize, (Variable, Inst)>,
+    // through it, the variable holding the field address (0 for none), the `Index`
+    // and whether the address is always there (`element_field`).
+    pending_sets: std::collections::HashMap<usize, (Variable, Inst, bool)>,
+    // Struct slots known to hold a value at this point of the current block.
+    live: std::collections::HashSet<u32>,
     // The slot each borrowing register is loaded from.
     reg_slot: Vec<Option<u32>>,
     inline_rc: bool,
@@ -1947,6 +1951,7 @@ impl Gen<'_, '_> {
             self.b.switch_to_block(blocks[k]);
             let sets = element_sets(src, &self.uses, &blk.insts);
             self.pending_sets.clear();
+            self.live.clear();
             let mut at = 0;
             while at < blk.insts.len() {
                 if let Some(&m) = sets.get(&at) {
@@ -1954,8 +1959,17 @@ impl Gen<'_, '_> {
                     at += 1;
                     continue;
                 }
-                if let Some((var, index)) = self.pending_sets.remove(&at) {
-                    self.elem_set_end(var, &index, &blk.insts[at])?;
+                if let Some((var, index, direct)) = self.pending_sets.remove(&at) {
+                    match &blk.insts[at] {
+                        Inst::SetField {
+                            op, value, span, ..
+                        } if direct => {
+                            let ptr = self.b.use_var(var);
+                            let t = src.regs[*value as usize];
+                            self.store_through(ptr, *op, *value, t, *span)?;
+                        }
+                        set => self.elem_set_end(var, &index, set)?,
+                    }
                     at += 1;
                     continue;
                 }
@@ -2084,6 +2098,7 @@ impl Gen<'_, '_> {
     fn fail_if(&mut self, cond: cl::Value, d: Diagnostic) {
         let fail = self.b.create_block();
         let cont = self.b.create_block();
+        self.b.set_cold_block(fail);
         self.b.ins().brif(cond, fail, &[], cont, &[]);
         self.b.switch_to_block(fail);
         self.fail_here(d);
@@ -2150,6 +2165,8 @@ impl Gen<'_, '_> {
             self.b.create_block(),
             self.b.create_block(),
         );
+        self.b.set_cold_block(slow_bb);
+        self.b.set_cold_block(reload);
         self.b.ins().brif(fast, fast_bb, &[], slow_bb, &[]);
         self.b.switch_to_block(fast_bb);
         self.b.def_var(self.steps, after);
@@ -2597,7 +2614,14 @@ impl Gen<'_, '_> {
         else {
             return Err("element store pair".into());
         };
-        let kind = elem_kind(self.src.regs[*value as usize]).ok_or("element store kind")?;
+        let t = self.src.regs[*value as usize];
+        if let Some(ptr) = self.element_field(index, *f, t)? {
+            let var = self.b.declare_var(types::I64);
+            self.b.def_var(var, ptr);
+            self.pending_sets.insert(pos, (var, index.clone(), true));
+            return Ok(());
+        }
+        let kind = elem_kind(t).ok_or("element store kind")?;
         let (a, k) = (self.get(*base)?, self.get(*i)?);
         let spec = self
             .b
@@ -2613,7 +2637,7 @@ impl Gen<'_, '_> {
         self.inst(index)?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
-        self.pending_sets.insert(pos, (var, index.clone()));
+        self.pending_sets.insert(pos, (var, index.clone(), false));
         Ok(())
     }
 
@@ -2714,6 +2738,11 @@ impl Gen<'_, '_> {
         {
             return Ok(false);
         }
+        if let Some(ptr) = self.element_field(&pair[0], *f, t)? {
+            let v = self.b.ins().load(ct, MemFlagsData::trusted(), ptr, 0);
+            self.set(*dst, v)?;
+            return Ok(true);
+        }
         let (a, k) = (self.get(*base)?, self.get(*index)?);
         let spec = self
             .b
@@ -2747,6 +2776,255 @@ impl Gen<'_, '_> {
         self.b.ins().iadd_imm_s(rc, RC_STRONG_BACK as i64)
     }
 
+    // Leaves the function at an access that native code found to be impossible: `qx_heap` runs the
+    // instruction `i` and reports its error with the interpreter's steps. Nothing returns to the
+    // code after the access, so its registers and loads need not survive this call.
+    fn leave_unless(&mut self, ok: cl::Value, i: &Inst) -> Result<(), String> {
+        let (regs, dst, span) = heap_operands(i).ok_or("access operands")?;
+        let (dead, cont) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(dead);
+        self.b.ins().brif(ok, cont, &[], dead, &[]);
+        self.b.switch_to_block(dead);
+        self.heap_call(i, &regs, dst, span)?;
+        self.fail_here(internal(span));
+        self.b.switch_to_block(cont);
+        Ok(())
+    }
+
+    // The address of element `index` of the array in the slot `base` was loaded from, checked
+    // against the length kept in the `SlotCache`; `None` without one for elements of `kind`.
+    fn element_address(
+        &mut self,
+        i: &Inst,
+        base: Reg,
+        index: Reg,
+        kind: u32,
+    ) -> Result<Option<cl::Value>, String> {
+        let slot = self.reg_slot.get(base as usize).copied().flatten();
+        let (ptr, len) = match slot.and_then(|s| self.cache.get(&s)) {
+            Some(SlotCache::Array { kind: k, ptr, len }) if *k == kind => (*ptr, *len),
+            _ => return Ok(None),
+        };
+        let k = self.get(index)?;
+        // An unknown buffer has length 0, so every index leaves.
+        let n = self.b.use_var(len);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
+        self.leave_unless(inside, i)?;
+        let off = match kind {
+            VALUES => self.b.ins().imul_imm_s(k, layout::VALUE_BYTES),
+            2 => k,
+            _ => self.b.ins().ishl_imm_u(k, 3),
+        };
+        let p = self.b.use_var(ptr);
+        Ok(Some(self.b.ins().iadd(p, off)))
+    }
+
+    // The word of the array, struct, enum or `List`/`Map`/`Random` element (`kind`) that `Index`
+    // `i` reads, without a count of its own; `None` without a `SlotCache` of the array.
+    fn element(
+        &mut self,
+        i: &Inst,
+        base: Reg,
+        index: Reg,
+        kind: u8,
+    ) -> Result<Option<cl::Value>, String> {
+        let Some(tag) = layout::tag(kind) else {
+            return Ok(None);
+        };
+        let Some(at) = self.element_address(i, base, index, VALUES)? else {
+            return Ok(None);
+        };
+        let flags = MemFlagsData::trusted();
+        let t = self.b.ins().uload8(types::I32, flags, at, 0);
+        let same = self.b.ins().icmp_imm_u(IntCC::Equal, t, i64::from(tag));
+        self.leave_unless(same, i)?;
+        Ok(Some(self.reference(at)))
+    }
+
+    // The declared type of the element or field that an access to the array or struct in `base`
+    // reads or writes.
+    fn declared(&self, base: Reg, field: Option<u32>) -> Option<IrTy> {
+        let t = self.src.regs[base as usize];
+        match (t, field) {
+            (IrTy::Array(_), None) => t.elem(),
+            (IrTy::Struct(id), Some(f)) => {
+                let fields = self.ir.layouts.fields(Ty::Struct(id))?;
+                fields.get(f as usize).map(|(_, t)| IrTy::of(*t))
+            }
+            _ => None,
+        }
+    }
+
+    // The address of field `f` of the struct word `w`, whose type is `kind`.
+    fn field_address(&mut self, l: layout::Layout, w: cl::Value, f: u32, kind: u32) -> cl::Value {
+        let flags = MemFlagsData::trusted();
+        let buf = self.b.ins().load(types::I64, flags, w, l.struct_fields);
+        let payload = if kind == 2 {
+            layout::BOOL
+        } else {
+            layout::WORD
+        };
+        let off = i64::from(f) * layout::VALUE_BYTES + i64::from(payload);
+        self.b.ins().iadd_imm_s(buf, off)
+    }
+
+    // The address of the number or `boolean` field `f` of the struct element that `Index` `i`
+    // reads, without a count of the element; `None` when native code cannot compute it.
+    fn element_field(&mut self, i: &Inst, f: u32, t: IrTy) -> Result<Option<cl::Value>, String> {
+        let Inst::Index {
+            dst, base, index, ..
+        } = i
+        else {
+            return Ok(None);
+        };
+        let (Some(l), Some(kind)) = (self.layout, elem_kind(t)) else {
+            return Ok(None);
+        };
+        if self.declared(*dst, Some(f)) != Some(t) {
+            return Ok(None);
+        }
+        let w = self.element(i, *base, *index, STRUCT)?;
+        Ok(w.map(|w| self.field_address(l, w, f, kind)))
+    }
+
+    // `*ptr = value` or `*ptr op= value` for an element or field of type `t`, charged like
+    // `set_index` and `set_field`: a step for the store and one for the operation.
+    fn store_through(
+        &mut self,
+        ptr: cl::Value,
+        op: Option<BinOp>,
+        value: Reg,
+        t: IrTy,
+        span: Span,
+    ) -> Result<(), String> {
+        if !self.budget {
+            return self.store_value(ptr, op, value, t, span);
+        }
+        // The rare path, with a limit or poll in reach, makes the store itself: joining the common
+        // path before it would keep every value of the store alive across the call to `qx_charge`.
+        let steps = 1 + usize::from(op.is_some());
+        let (after, fast) = self.steps_after(steps as u64);
+        let (common, rare, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.set_cold_block(rare);
+        self.b.ins().brif(fast, common, &[], rare, &[]);
+        self.b.switch_to_block(rare);
+        self.charge(steps as u64, vec![(1, span); steps]);
+        self.store_value(ptr, op, value, t, span)?;
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(common);
+        self.b.def_var(self.steps, after);
+        self.store_value(ptr, op, value, t, span)?;
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok(())
+    }
+
+    // The store of `store_through`, once charged.
+    fn store_value(
+        &mut self,
+        ptr: cl::Value,
+        op: Option<BinOp>,
+        value: Reg,
+        t: IrTy,
+        span: Span,
+    ) -> Result<(), String> {
+        let flags = MemFlagsData::trusted();
+        let mut v = self.get(value)?;
+        if t == IrTy::F64 && self.src.regs[value as usize] == IrTy::I64 {
+            v = self.b.ins().fcvt_from_sint(types::F64, v);
+        }
+        if let Some(op) = op {
+            let ct = cl_ty(t).ok_or("stored type")?;
+            let old = self.b.ins().load(ct, flags, ptr, 0);
+            v = match t {
+                IrTy::F64 => self.float_op(op, old, v)?,
+                _ => self.int_op(op, old, v, span)?,
+            };
+        }
+        self.b.ins().store(flags, v, ptr, 0);
+        Ok(())
+    }
+
+    // `elem` through the `SlotCache` of the array or struct: the only checks are the bounds and,
+    // once per block, that the slot holds a struct, and a failed one leaves the function.
+    fn elem_direct(&mut self, i: &Inst) -> Result<bool, String> {
+        let (base, at, value, store) = match i {
+            Inst::Index {
+                dst, base, index, ..
+            } => (*base, Ok(*index), *dst, None),
+            Inst::GetField {
+                dst, recv, index, ..
+            } => (*recv, Err(*index), *dst, None),
+            Inst::SetIndex {
+                base,
+                index,
+                op,
+                value,
+                span,
+            } => (*base, Ok(*index), *value, Some((*op, *span))),
+            Inst::SetField {
+                base,
+                index,
+                op,
+                value,
+                span,
+            } => (*base, Err(*index), *value, Some((*op, *span))),
+            _ => return Ok(false),
+        };
+        let Some(t) = self.declared(base, at.err()) else {
+            return Ok(false);
+        };
+        let have = self.src.regs[value as usize];
+        let widens = store.is_some() && t == IrTy::F64 && have == IrTy::I64;
+        let (Some(kind), Some(ct)) = (elem_kind(t), cl_ty(t)) else {
+            return Ok(false);
+        };
+        if have != t && !widens || self.layout.is_none() {
+            return Ok(false);
+        }
+        if t == IrTy::Bool && matches!(store, Some((Some(_), _))) {
+            return Ok(false);
+        }
+        let ptr = match at {
+            Ok(index) => match self.element_address(i, base, index, kind)? {
+                Some(p) => p,
+                None => return Ok(false),
+            },
+            Err(f) => {
+                let Some(slot) = self.reg_slot.get(base as usize).copied().flatten() else {
+                    return Ok(false);
+                };
+                let var = match self.cache.get(&slot) {
+                    Some(SlotCache::Struct { fields }) => fields
+                        .iter()
+                        .find(|(g, k, _)| *g == f && *k == kind)
+                        .map(|(_, _, var)| *var),
+                    _ => None,
+                };
+                let Some(var) = var else {
+                    return Ok(false);
+                };
+                if self.live.insert(slot) {
+                    let w = self.b.use_var(self.slots[slot as usize]);
+                    self.leave_unless(w, i)?;
+                }
+                self.b.use_var(var)
+            }
+        };
+        match store {
+            Some((op, span)) => self.store_through(ptr, op, value, t, span)?,
+            None => {
+                let v = self.b.ins().load(ct, MemFlagsData::trusted(), ptr, 0);
+                self.set(value, v)?;
+            }
+        }
+        Ok(true)
+    }
+
     // `a[i]` of an array, struct, enum or `List`/`Map`/`Random` element through `qx_elem_ref`,
     // else `qx_heap`.
     fn elem_ref(&mut self, i: &Inst, kind: u8) -> Result<(), String> {
@@ -2757,29 +3035,9 @@ impl Gen<'_, '_> {
             return Err("element of reference type".into());
         };
         let (regs, d, span) = heap_operands(i).ok_or("element operands")?;
-        if let (Some(at), Some(tag)) = (self.cached(*base, Ok(*index), VALUES), layout::tag(kind)) {
-            let (inside, fast, slow, done) = (
-                self.b.create_block(),
-                self.b.create_block(),
-                self.b.create_block(),
-                self.b.create_block(),
-            );
-            let flags = MemFlagsData::trusted();
-            self.b.ins().brif(at, inside, &[], slow, &[]);
-            self.b.switch_to_block(inside);
-            let t = self.b.ins().uload8(types::I32, flags, at, 0);
-            let same = self.b.ins().icmp_imm_u(IntCC::Equal, t, i64::from(tag));
-            self.b.ins().brif(same, fast, &[], slow, &[]);
-            self.b.switch_to_block(fast);
-            let w = self.reference(at);
+        if let Some(w) = self.element(i, *base, *index, kind)? {
             self.count(w, kind, true);
-            self.set(*dst, w)?;
-            self.b.ins().jump(done, &[]);
-            self.b.switch_to_block(slow);
-            self.heap(i, regs, d, span)?;
-            self.b.ins().jump(done, &[]);
-            self.b.switch_to_block(done);
-            return Ok(());
+            return self.set(*dst, w);
         }
         let (a, k) = (self.get(*base)?, self.get(*index)?);
         let kind = self.b.ins().iconst(types::I32, i64::from(kind));
@@ -2828,7 +3086,11 @@ impl Gen<'_, '_> {
                 } => (*base, Some(*index), *value),
                 _ => continue,
             };
-            let t = src.regs[value as usize];
+            // An `int` stored into a `double` is converted first (`store_through`).
+            let t = self
+                .declared(base, field)
+                .filter(|_| self.layout.is_some())
+                .unwrap_or(src.regs[value as usize]);
             let in_array = self.layout.is_some() && field.is_none();
             let kind = elem_kind(t).or_else(|| {
                 (in_array && ref_kind(t).and_then(layout::tag).is_some()).then_some(VALUES)
@@ -2904,13 +3166,8 @@ impl Gen<'_, '_> {
             SlotCache::Struct { fields } if self.layout.is_some() => {
                 // A field keeps its declared type for life, and a struct its fields buffer.
                 let at = self.layout.map_or(0, |l| l.struct_fields);
-                let (live, null, done) = (
-                    self.b.create_block(),
-                    self.b.create_block(),
-                    self.b.create_block(),
-                );
-                self.b.ins().brif(w, live, &[], null, &[]);
-                self.b.switch_to_block(live);
+                let null = self.b.ins().icmp_imm_s(IntCC::Equal, w, 0);
+                self.fail_if(null, internal(self.src.span));
                 let flags = MemFlagsData::trusted();
                 let buf = self.b.ins().load(types::I64, flags, w, at);
                 for (f, kind, var) in &fields {
@@ -2923,14 +3180,7 @@ impl Gen<'_, '_> {
                     let p = self.b.ins().iadd_imm_s(buf, off);
                     self.b.def_var(*var, p);
                 }
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(null);
-                let zero = self.b.ins().iconst(types::I64, 0);
-                for (_, _, var) in &fields {
-                    self.b.def_var(*var, zero);
-                }
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
+                self.live.insert(slot);
             }
             SlotCache::Struct { fields } => {
                 let slot = self.b.create_sized_stack_slot(cl::StackSlotData::new(
@@ -2997,6 +3247,9 @@ impl Gen<'_, '_> {
     // for any other instruction.
     fn elem(&mut self, i: &Inst) -> Result<bool, String> {
         let src = self.src;
+        if self.elem_direct(i)? {
+            return Ok(true);
+        }
         let is = |r: Reg, k: u8| ref_kind(src.regs[r as usize]) == Some(k);
         // The base register, the index register or field number, the value register, the store.
         let (base, at, value, op) = match i {
@@ -3256,16 +3509,15 @@ impl Gen<'_, '_> {
         Ok((addr, tys))
     }
 
-    // An instruction on reference values through `qx_heap`: the operand words in a stack slot,
-    // the defined register (owned) from `ctx.ret`.
-    fn heap(
+    // Calls `qx_heap` for `i` and goes on where it succeeds, its result in `ctx.ret`.
+    fn heap_call(
         &mut self,
         i: &Inst,
-        regs: Vec<Reg>,
+        regs: &[Reg],
         dst: Option<Reg>,
         span: Span,
     ) -> Result<(), String> {
-        let (addr, tys) = self.operands(&regs)?;
+        let (addr, tys) = self.operands(regs)?;
         let dst = dst.map(|d| (d, self.src.regs[d as usize]));
         self.heaps.push(HeapSite {
             inst: i.clone(),
@@ -3284,6 +3536,20 @@ impl Gen<'_, '_> {
         let cont = self.b.create_block();
         self.b.ins().brif(st, self.err, &[], cont, &[]);
         self.b.switch_to_block(cont);
+        Ok(())
+    }
+
+    // An instruction on reference values through `qx_heap`: the operand words in a stack slot,
+    // the defined register (owned) from `ctx.ret`.
+    fn heap(
+        &mut self,
+        i: &Inst,
+        regs: Vec<Reg>,
+        dst: Option<Reg>,
+        span: Span,
+    ) -> Result<(), String> {
+        self.heap_call(i, &regs, dst, span)?;
+        let dst = dst.map(|d| (d, self.src.regs[d as usize]));
         self.load_budget();
         if let Some((d, t)) = dst {
             if let Some(ct) = cl_ty(t) {

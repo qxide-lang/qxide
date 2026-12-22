@@ -1062,6 +1062,38 @@ fn values_are_read_in_place_with_the_interpreters_results() {
         );
         assert!(same(&src, Limits::CLI).contains("Q0403"), "{body}");
     }
+    // Stores with an operation: the result or the error, whatever step runs out first.
+    for (body, want) in [
+        ("int[] a = {9, 4}; a[n] /= 3; a[0] %= 5; return a[0] * 10 + a[1];", "ok\n41\n"),
+        ("int[] a = {9, 4}; a[n] /= n - 1; return a[1];", "Q0402"),
+        ("int[] a = {9, 4}; a[n] %= n - 1; return a[1];", "Q0402"),
+        ("int[] a = {1, 4611686018427387904}; a[n] *= 2; return a[1];", "Q0401"),
+        ("int[] a = {1, 4611686018427387904}; a[n + 1] *= 2; return a[1];", "Q0403"),
+        ("Q q = new Q(4611686018427387904, 1.0); q.n += q.n; return q.n;", "Q0401"),
+        ("Q q = new Q(7, 1.0); q.n /= n - 1; return q.n;", "Q0402"),
+        ("Q q = new Q(7, 1.5); q.d *= 2; q.d /= n + 1; q.n -= 9; return q.n + (int) (q.d * 2.0);", "ok\n1\n"),
+        ("Q[] qs = new Q[2]; qs[n].d += 2.5; qs[n].n -= 3; return qs[n].n + (int) (qs[n].d * 2.0);", "ok\n2\n"),
+        ("Q[] qs = new Q[2]; qs[n].n = 4611686018427387904; qs[n].n *= 2; return 0;", "Q0401"),
+        ("Q[] qs = new Q[2]; qs[n + 1].d = 1.0; return 0;", "Q0403"),
+    ] {
+        let src = format!(
+            "struct Q {{ int n; double d; }}\nint f(int n) {{ {body} }}\nvoid main() {{ println(\"{{}}\", f(1)); }}"
+        );
+        let out = same(&src, Limits::CLI);
+        assert!(out.contains(want), "{body}\n{out}");
+        let free = Limits::CLI.without_budget();
+        assert_eq!(outputs(Engine::Jit, &src, free).0, out, "{body}");
+        // An array of two structs alone charges about 800 steps.
+        for max in (0..900).step_by(13) {
+            same(
+                &src,
+                Limits {
+                    max_steps: max,
+                    ..Limits::CLI
+                },
+            );
+        }
+    }
 }
 
 #[test]
