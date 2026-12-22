@@ -5,9 +5,15 @@ Build first (one heavy job at a time):
     cargo build --release --manifest-path bench/compare/rust/Cargo.toml
 Then:
     python scripts/perf/rust_compare.py [--reps 5] [--ir-reps 3] [--only nbody,matmul] [--values] [--no-budget]
+        [--affinity 0xFFFF] [--base OLD_QXIDE] [--rust-dir DIR]
 
 `--values` adds a column for the programs of bench/compare/qx-values run with
-`--experimental value-semantics` on the jit engine (docs/design/memory-model.md).
+`--experimental value-semantics` on the jit engine (docs/design/memory-model.md); a benchmark
+without such a copy shows `-`.
+
+`--affinity` pins every program to the CPUs of a bit mask. On a CPU with fast and slow cores,
+pass the fast ones, or Windows may run each program on a different kind. `--base` times a second
+qxide build in the same rounds, for a before and after table.
 
 Each program times its own kernel (Qxide: `std.time.monotonicMillis`, 1 ms resolution; Rust:
 `Instant`) and prints `result=R ms=T`. Runs are interleaved (Rust, Qxide jit, Qxide ir per
@@ -16,11 +22,13 @@ x 100 on the medians: 100 means as fast as Rust.
 """
 
 import argparse
+import ctypes
 import os
 import platform
 import statistics
 import subprocess
 import sys
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXE = '.exe' if os.name == 'nt' else ''
@@ -33,7 +41,64 @@ CASES = [
     ('binarytrees', '14'),
     ('matmul', '400'),
     ('strings', '200000'),
+    ('noise', '64'),
+    ('entities', '5000'),
+    ('palette', '400'),
 ]
+
+
+def pin(mask):
+    # Children inherit it on Windows and Linux.
+    if os.name == 'nt':
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        if not k.SetProcessAffinityMask(k.GetCurrentProcess(), mask):
+            sys.exit(f'cannot pin to CPU mask {mask:#x}')
+    elif hasattr(os, 'sched_setaffinity'):
+        os.sched_setaffinity(0, {i for i in range(mask.bit_length()) if mask >> i & 1})
+    else:
+        sys.exit('--affinity is not supported on this system')
+
+
+def cpu_times():
+    """(idle, total) CPU time of the whole machine, or None where it cannot be read."""
+    if os.name == 'nt':
+        t = [ctypes.c_ulonglong() for _ in range(3)]
+        ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref, t))
+        idle, kernel, user = (x.value for x in t)
+        return idle, kernel + user  # kernel time includes idle time
+    try:
+        with open('/proc/stat') as f:
+            v = [int(x) for x in f.readline().split()[1:9]]
+        return v[3] + v[4], sum(v)
+    except OSError:
+        return None
+
+
+class Load(threading.Thread):
+    """Samples the CPU load of the machine once a second while the benchmarks run."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.done = threading.Event()
+        self.samples = []
+
+    def run(self):
+        last = cpu_times()
+        while last and not self.done.wait(1.0):
+            now = cpu_times()
+            if now[1] > last[1]:
+                self.samples.append(100 * (1 - (now[0] - last[0]) / (now[1] - last[1])))
+            last = now
+
+    def text(self):
+        self.done.set()
+        self.join()
+        if not self.samples:
+            return 'CPU load not measured'
+        return (f'CPU load of the machine {statistics.mean(self.samples):.0f} % on average, '
+                f'{max(self.samples):.0f} % at most (these programs included)')
 
 
 def run(cmd):
@@ -76,28 +141,39 @@ def main():
     ap.add_argument('--values', action='store_true')
     # Also time `--engine jit --no-budget` (no step budget, no step checks in native code).
     ap.add_argument('--no-budget', action='store_true')
+    ap.add_argument('--affinity', type=lambda x: int(x, 0), help='CPU mask, such as 0xFFFF')
+    ap.add_argument('--base', help='a second qxide executable to time next to this build')
+    ap.add_argument('--rust-dir', default=RUST, help='folder of the Rust executables')
     args = ap.parse_args()
+    if args.affinity:
+        pin(args.affinity)
+    load = Load()
+    load.start()
     only = set(filter(None, args.only.split(',')))
     cases = [c for c in CASES if not only or c[0] in only]
     rows = []
     for name, n in cases:
         qx = os.path.join(ROOT, 'bench', 'compare', 'qx', name + '.qx')
-        rust_cmd = [os.path.join(RUST, name + EXE), n]
+        rust_cmd = [os.path.join(args.rust_dir, name + EXE), n]
         qx_cmd = lambda e: [QXIDE, 'run', qx, '--engine', e, '--trusted', '--', n]
         qxv = os.path.join(ROOT, 'bench', 'compare', 'qx-values', name + '.qx')
         values_cmd = [QXIDE, 'run', qxv, '--experimental', 'value-semantics', '--engine', 'jit',
                       '--trusted', '--', n]
         free_cmd = [QXIDE, 'run', qx, '--engine', 'jit', '--no-budget', '--', n]
-        times = {'rust': [], 'jit': [], 'ir': [], 'values': [], 'free': []}
+        base_cmd = lambda *flags: [args.base, 'run', qx, '--engine', 'jit', *flags, '--', n]
+        cols = [('rust', rust_cmd), ('jit', qx_cmd('jit'))]
+        if args.values and os.path.exists(qxv):
+            cols.append(('values', values_cmd))
+        if args.no_budget:
+            cols.append(('free', free_cmd))
+        if args.base:
+            cols.append(('base', base_cmd('--trusted')))
+            if args.no_budget:
+                cols.append(('base_free', base_cmd('--no-budget')))
+        times = {c: [] for c in ('rust', 'jit', 'ir', 'values', 'free', 'base', 'base_free')}
         results = set()
         for r in range(args.reps):
-            for col, cmd in [('rust', rust_cmd), ('jit', qx_cmd('jit'))] + (
-                [('values', values_cmd)] if args.values else []
-            ) + (
-                [('free', free_cmd)] if args.no_budget else []
-            ) + (
-                [('ir', qx_cmd('ir'))] if r < args.ir_reps else []
-            ):
+            for col, cmd in cols + ([('ir', qx_cmd('ir'))] if r < args.ir_reps else []):
                 res, ms = run(cmd)
                 results.add(res)
                 times[col].append(ms)
@@ -113,7 +189,8 @@ def main():
         free_pct = rust_med / free_med * 100 if free_med else None
         rows.append((name, n, fmt(times['rust']), fmt(times['jit']), fmt(times['ir']), pct,
                      ir_med / jit_med if ir_med and jit_med else None, match,
-                     fmt(times['values']), values_pct, fmt(times['free']), free_pct))
+                     fmt(times['values']), values_pct, fmt(times['free']), free_pct,
+                     fmt(times['base']), fmt(times['base_free'])))
         print(f'{name}: done', file=sys.stderr)
     rustc = subprocess.run(['rustc', '--version'], capture_output=True, text=True).stdout.strip()
     commit = subprocess.run(['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD'],
@@ -123,17 +200,25 @@ def main():
     print(f'- {platform.system()} {platform.release()} {platform.machine()}; '
           f'{args.reps} interleaved rounds (ir: {args.ir_reps}); times are the kernel only, ms: '
           f'median (min-max, ± half the range as % of the median)')
+    print(f'- {load.text()}; '
+          + (f'pinned to CPU mask {args.affinity:#x}' if args.affinity else 'not pinned'))
     print()
     extra = ' Qxide jit, values ms | Rust % (values) |' if args.values else ''
     extra += ' Qxide jit, no budget ms | Rust % (no budget) |' if args.no_budget else ''
+    if args.base:
+        extra += ' Base jit ms |' + (' Base jit, no budget ms |' if args.no_budget else '')
     print('| Benchmark | Input | Rust ms | Qxide jit ms | Qxide ir ms | Rust % (jit) | jit / Rust | ir / jit |'
           + extra + ' Same result |')
-    print('| --- ' * (9 + (2 if args.values else 0) + (2 if args.no_budget else 0)) + '|')
-    for name, n, rust, jit, ir, pct, ratio, match, values, values_pct, free, free_pct in rows:
+    print('| --- ' * (9 + extra.count('|')) + '|')
+    for (name, n, rust, jit, ir, pct, ratio, match, values, values_pct, free, free_pct, base,
+         base_free) in rows:
         r = f'{ratio:.2f}' if ratio else '-'
         slow = f'{100 / pct:.1f}x' if pct else '-'
-        v = f' {values} | {values_pct:.2f} % |' if args.values else ''
+        vp = f'{values_pct:.2f} %' if values_pct else '-'
+        v = f' {values} | {vp} |' if args.values else ''
         v += f' {free} | {free_pct:.2f} % |' if args.no_budget else ''
+        if args.base:
+            v += f' {base} |' + (f' {base_free} |' if args.no_budget else '')
         print(f'| `{name}` | {n} | {rust} | {jit} | {ir} | {pct:.2f} % | {slow} | {r} |{v} {"yes" if match else "NO"} |')
 
 

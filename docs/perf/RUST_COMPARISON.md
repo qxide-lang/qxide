@@ -14,17 +14,20 @@ The headline metric is **Rust %** = `(Rust kernel time / Qxide kernel time) × 1
 | `binarytrees` | Complete binary trees (depth 4 to 14, step 2, plus one long-lived tree), node count | Allocation and recursion (Qxide recursive `enum`, Rust `Box`) |
 | `matmul` | 400 × 400 dense multiply on flat `double[]` / `Vec<f64>`, i-k-j order | Indexed array loads and stores |
 | `strings` | 200,000 pseudo-random words joined, split and counted in a map; sum of `count × length + 1` per distinct word | String building, `split`, `Map` versus `HashMap` |
+| `noise` | Four octaves of 3-D value noise on a 64 × 64 × 64 grid | Wrapping integer hashes, small function calls, `double` arithmetic |
+| `entities` | 2,000 entities of three kinds behind one interface, 5,000 ticks | Interface calls, `List` reads, field updates |
+| `palette` | 400 chunk sections of 4,096 blocks packed as 4-bit palette indices | `Map` lookups, shifts and masks, short-lived arrays |
 
 ## How to run
 
 ```sh
 cargo build --release --features jit
 cargo build --release --manifest-path bench/compare/rust/Cargo.toml
-python scripts/perf/rust_compare.py --reps 5 --ir-reps 3 [--values]
+python scripts/perf/rust_compare.py --reps 5 --ir-reps 3 [--values] [--no-budget] [--affinity 0xFFFF] [--base OLD_QXIDE]
 ```
 
 - The benchmark sources are `bench/compare/qx/*.qx` and `bench/compare/rust/src/bin/*.rs`. Each program times only its kernel (`std.time.monotonicMillis` at 1 ms resolution in Qxide; `Instant` in Rust) and prints `result=... ms=...`. Timing and printing stay in `main`, which the JIT leaves to the interpreter, so the kernel functions are the ones compiled (the `ir / jit` column confirms they are, at about 1.4–3.7x).
-- `scripts/perf/rust_compare.py` interleaves Rust, Qxide `jit` and Qxide `ir` runs and checks that all results agree.
+- `scripts/perf/rust_compare.py` interleaves Rust, Qxide `jit` and Qxide `ir` runs and checks that all results agree. It also reports the CPU load during the run. `--affinity` pins every program to the given CPUs, and `--base` times an older qxide build in the same rounds.
 - `tests/cli.rs` (`rust_comparison_programs_match_the_rust_results`) checks the Qxide programs on `ast`, `ir` and `jit` against the Rust results at small sizes.
 
 ## v0.9.0 reference (2026-12-22)
