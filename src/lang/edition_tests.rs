@@ -378,3 +378,103 @@ void main() {
         assert!(out.contains("Q0230"), "{fields}\n{out}");
     }
 }
+
+// Known outputs of Java itself: the first values of `new Random(42)` and `new Random(0)`
+// (`nextInt(100)` worked out from the algorithm in the Java documentation), the value of Ken Perlin's reference `ImprovedNoise.noise(3.14, 42, 7)`, and `"hello".hashCode()`.
+#[test]
+fn java_code_gives_the_values_of_java() {
+    let out = run("struct Random { long seed;
+    int next(int bits) { this.seed = this.seed * 0x5DEECE66DL + 0xBL & (1L << 48) - 1; return (int) (this.seed >>> 48 - bits); }
+    int nextInt(int bound) {
+        int r = this.next(31); int m = bound - 1;
+        if (bound & m) == 0 { return (int) (bound * (long) r >> 31); }
+        int u = r; r = u % bound;
+        while u - r + m < 0 { u = this.next(31); r = u % bound; }
+        return r;
+    }
+    double nextDouble() { return (((long) this.next(26) << 27) + this.next(27)) * 1.1102230246251565E-16; }
+}
+Random random(long seed) { return new Random((seed ^ 0x5DEECE66DL) & (1L << 48) - 1); }
+double fade(double t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+double lerp(double t, double a, double b) { return a + t * (b - a); }
+double grad(int hash, double x, double y, double z) {
+    int h = hash & 15; double u = y; if h < 8 { u = x; }
+    double v = z; if h < 4 { v = y; } else if h == 12 || h == 14 { v = x; }
+    if (h & 1) != 0 { u = -u; } if (h & 2) != 0 { v = -v; } return u + v;
+}
+double noise(int[] p, double x, double y, double z) {
+    int xi = (int) x & 255; int yi = (int) y & 255; int zi = (int) z & 255;
+    x -= (int) x; y -= (int) y; z -= (int) z;
+    double u = fade(x); double v = fade(y); double w = fade(z);
+    int a = p[xi] + yi; int aa = p[a] + zi; int ab = p[a + 1] + zi;
+    int b = p[xi + 1] + yi; int ba = p[b] + zi; int bb = p[b + 1] + zi;
+    return lerp(w, lerp(v, lerp(u, grad(p[aa], x, y, z), grad(p[ba], x - 1, y, z)),
+            lerp(u, grad(p[ab], x, y - 1, z), grad(p[bb], x - 1, y - 1, z))),
+        lerp(v, lerp(u, grad(p[aa + 1], x, y, z - 1), grad(p[ba + 1], x - 1, y, z - 1)),
+            lerp(u, grad(p[ab + 1], x, y - 1, z - 1), grad(p[bb + 1], x - 1, y - 1, z - 1))));
+}
+void main() {
+    Random r = random(42L); println(\"{} {} {}\", r.next(32), r.next(32), r.next(32));
+    r = random(0L); println(\"{} {}\", r.next(32), r.next(32));
+    r = random(42L); println(\"{} {} {} {} {}\", r.nextInt(100), r.nextInt(100), r.nextInt(100), r.nextInt(100), r.nextInt(100));
+    println(\"{}\", random(42L).nextDouble());
+    int[] base = {151,160,137,91,90,15,131,13,201,95,96,53,194,233,7,225,140,36,103,30,69,142,8,99,37,240,21,10,23,190,6,148,247,120,234,75,0,26,197,62,94,252,219,203,117,35,11,32,57,177,33,88,237,149,56,87,174,20,125,136,171,168,68,175,74,165,71,134,139,48,27,166,77,146,158,231,83,111,229,122,60,211,133,230,220,105,92,41,55,46,245,40,244,102,143,54,65,25,63,161,1,216,80,73,209,76,132,187,208,89,18,169,200,196,135,130,116,188,159,86,164,100,109,198,173,186,3,64,52,217,226,250,124,123,5,202,38,147,118,126,255,82,85,212,207,206,59,227,47,16,58,17,182,189,28,42,223,183,170,213,119,248,152,2,44,154,163,70,221,153,101,155,167,43,172,9,129,22,39,253,19,98,108,110,79,113,224,232,178,185,112,104,218,246,97,228,251,34,242,193,238,210,144,12,191,179,162,241,81,51,145,235,249,14,239,107,49,192,214,31,181,199,106,157,184,84,204,176,115,121,50,45,127,4,150,254,138,236,205,93,222,114,67,29,24,72,243,141,128,195,78,66,215,61,156,180};
+    int[] p = new int[512]; for i in 0..512 { p[i] = base[i & 255]; }
+    println(\"{}\", noise(p, 3.14, 42, 7));
+    int hash = 0; for c in \"hello\".chars() { hash = 31 * hash + 97 + \"abcdefghijklmnopqrstuvwxyz\".indexOf(c); } println(\"{}\", hash);
+}");
+    for line in [
+        "-1170105035 234785527 -1360544799",
+        "-1155484576 -723955400",
+        "30 63 48 84 70",
+        "0.7275636800328681",
+        "0.13691995878400012",
+        "99162322",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+}
+
+#[test]
+fn an_nbt_reader_and_writer_round_trips() {
+    let out = run(include_str!("../../tests/port/nbt.qx"));
+    for line in [
+        "hello world.name = Bananrama",
+        "1 values, 33 bytes, same true",
+        "Level.longTest = 9223372036854775807L",
+        "Level.shortTest = 32767s",
+        "Level.floatTest = 0.49823147f",
+        "Level.doubleTest = 0.4931287132182315d",
+        "Level.negative = -128b",
+        "Level.bytes = 1000 elements",
+        "Level.heights = 2 elements, sum 4294967295",
+        "Level.Pos[2] = 1e300d",
+        "values, 1",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+    assert_eq!(out.matches("same true").count(), 2, "{out}");
+    // The bits of `floatTest` and `doubleTest` in the format's own example.
+    let bits = run("import std.math; void main() { println(\"{} {} {} {}\", math.floatToIntBits(0.49823147f), math.doubleToLongBits(0.4931287132182315), math.floatToIntBits(-0.0f), (float) math.intBitsToFloat(-1082130432)); }");
+    assert!(
+        bits.contains(&format!(
+            "{} {} -2147483648 -1.0",
+            0x3EFF_1832, 0x3FDF_8F6B_BBFF_6A5E_i64
+        )),
+        "{bits}"
+    );
+}
+
+// A cast that changes nothing at run time disappears; what stood in it must still be found.
+#[test]
+fn casts_keep_calls_and_values_apart() {
+    let out = run("final int K = 3; interface Op { int at(int a); } struct P<T> { T v; T get() { return this.v; } }
+<T> T same(T x) { return x; }
+void main() {
+    P<int> p = new P(5); Op f = a -> (int) (long) K + a; int[] xs = {7};
+    long a = (long) p.get() << 33; long b = (long) same(6) + (long) p.v; long c = (long) f.at(1) * (long) K;
+    long d = (long) xs[0] + (long) new P(8).v + (long) -p.get() + (long) len(xs);
+    println(\"{} {} {} {}\", a, b, c, d);
+}");
+    assert!(out.contains("42949672960 11 12 11"), "{out}");
+}

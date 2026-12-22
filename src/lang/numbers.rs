@@ -85,12 +85,16 @@ fn cast(e: &mut Expr, ty: Ty) {
 }
 
 // Puts `x` in the place of `e` as the operand of an operation that reports errors at `e`. The
-// operand keeps its own span, by which uses of constants are found later (`constants::inline`).
+// operand keeps its own span: later passes find uses of constants, method calls, inferred types
+// and lambdas by it.
 fn replace(e: &mut Expr, x: Expr, op: impl FnOnce(&mut Expr)) {
     let span = e.span;
     *e = x;
     op(e);
-    if !matches!(e.kind, ExprKind::Var(_)) {
+    if matches!(
+        e.kind,
+        ExprKind::Binary { .. } | ExprKind::Unary { .. } | ExprKind::Cast { .. }
+    ) {
         e.span = span;
     }
 }

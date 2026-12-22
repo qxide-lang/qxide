@@ -133,6 +133,10 @@ public int powInt(int base, int exponent) { return 0; }
 public int wrappingAdd(int a, int b) { return 0; }
 public int wrappingSub(int a, int b) { return 0; }
 public int wrappingMul(int a, int b) { return 0; }
+public int doubleToLongBits(double x) { return 0; }
+public double longBitsToDouble(int bits) { return 0.0; }
+public int floatToIntBits(double x) { return 0; }
+public double intBitsToFloat(int bits) { return 0.0; }
 ",
     ),
     (

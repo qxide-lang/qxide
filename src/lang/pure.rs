@@ -190,6 +190,18 @@ pub fn math(function: &str, args: &[HostValue], span: Span) -> R<HostValue> {
         ("wrappingAdd", 2) => Ok(HostValue::Int(n(0)?.wrapping_add(n(1)?))),
         ("wrappingSub", 2) => Ok(HostValue::Int(n(0)?.wrapping_sub(n(1)?))),
         ("wrappingMul", 2) => Ok(HostValue::Int(n(0)?.wrapping_mul(n(1)?))),
+        // The IEEE 754 bits, as Java's `Double` and `Float` methods give them: one NaN.
+        ("doubleToLongBits", 1) => Ok(HostValue::Int(match x(0)? {
+            v if v.is_nan() => 0x7ff8_0000_0000_0000,
+            v => v.to_bits() as i64,
+        })),
+        ("longBitsToDouble", 1) => d(f64::from_bits(n(0)? as u64)),
+        ("floatToIntBits", 1) => Ok(HostValue::Int(match x(0)? as f32 {
+            v if v.is_nan() => 0x7fc0_0000,
+            v => i64::from(v.to_bits() as i32),
+        })),
+        // The low 32 bits.
+        ("intBitsToFloat", 1) => d(f64::from(f32::from_bits(n(0)? as u32))),
         _ => Err(internal(span)),
     }
 }

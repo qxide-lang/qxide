@@ -44,7 +44,10 @@ CASES = [
     ('noise', '64'),
     ('entities', '5000'),
     ('palette', '400'),
+    ('perlin', '64'),
 ]
+# Programs written in the 2026 edition; an older `--base` build cannot run them.
+MODERN = {'perlin'}
 
 
 def pin(mask):
@@ -155,18 +158,19 @@ def main():
     for name, n in cases:
         qx = os.path.join(ROOT, 'bench', 'compare', 'qx', name + '.qx')
         rust_cmd = [os.path.join(args.rust_dir, name + EXE), n]
-        qx_cmd = lambda e: [QXIDE, 'run', qx, '--engine', e, '--trusted', '--', n]
+        edition = ['--edition', '2026'] if name in MODERN else []
+        qx_cmd = lambda e: [QXIDE, 'run', qx, *edition, '--engine', e, '--trusted', '--', n]
         qxv = os.path.join(ROOT, 'bench', 'compare', 'qx-values', name + '.qx')
         values_cmd = [QXIDE, 'run', qxv, '--experimental', 'value-semantics', '--engine', 'jit',
                       '--trusted', '--', n]
-        free_cmd = [QXIDE, 'run', qx, '--engine', 'jit', '--no-budget', '--', n]
+        free_cmd = [QXIDE, 'run', qx, *edition, '--engine', 'jit', '--no-budget', '--', n]
         base_cmd = lambda *flags: [args.base, 'run', qx, '--engine', 'jit', *flags, '--', n]
         cols = [('rust', rust_cmd), ('jit', qx_cmd('jit'))]
         if args.values and os.path.exists(qxv):
             cols.append(('values', values_cmd))
         if args.no_budget:
             cols.append(('free', free_cmd))
-        if args.base:
+        if args.base and not edition:
             cols.append(('base', base_cmd('--trusted')))
             if args.no_budget:
                 cols.append(('base_free', base_cmd('--no-budget')))
