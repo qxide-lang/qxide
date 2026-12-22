@@ -1,0 +1,105 @@
+// Rust comparison: a list of game entities of three kinds behind one interface, all ticked once
+// per step (same algorithm as rust/src/bin/entities.rs).
+// Usage: qxide run entities.qx --engine jit --trusted -- TICKS
+import std.time;
+
+interface Mob {
+    void tick(int t);
+    double score();
+}
+
+struct Walker implements Mob {
+    double x;
+    double z;
+    double speed;
+    int turns;
+
+    void tick(int t) {
+        this.x += this.speed;
+        if this.x > 16.0 {
+            this.x -= 16.0;
+            this.z += 1.0;
+            this.turns += 1;
+        }
+    }
+
+    double score() {
+        return this.x + this.z + this.turns;
+    }
+}
+
+struct Faller implements Mob {
+    double y;
+    double vy;
+    int bounces;
+
+    void tick(int t) {
+        this.vy = (this.vy - 0.08) * 0.98;
+        this.y += this.vy;
+        if this.y < 0.0 {
+            this.y = -this.y;
+            this.vy = -this.vy * 0.5;
+            this.bounces += 1;
+        }
+    }
+
+    double score() {
+        return this.y + this.bounces;
+    }
+}
+
+struct Timer implements Mob {
+    int age;
+    int period;
+    int fired;
+
+    void tick(int t) {
+        this.age += 1;
+        if (this.age + t) % this.period == 0 {
+            this.fired += 1;
+        }
+    }
+
+    double score() {
+        return this.age + this.fired * 3.0;
+    }
+}
+
+List<Mob> spawn(int count) {
+    List<Mob> mobs = new List<Mob>();
+    for i in 0..count {
+        if i % 3 == 0 {
+            mobs.add(new Walker(i % 16, 0.0, 0.05 + (i % 7) * 0.01, 0));
+        } else if i % 3 == 1 {
+            mobs.add(new Faller(64.0 + i % 50, 0.0, 0));
+        } else {
+            mobs.add(new Timer(i, 20 + i % 11, 0));
+        }
+    }
+    return mobs;
+}
+
+double simulate(int ticks) {
+    List<Mob> mobs = spawn(2000);
+    int n = mobs.size();
+    for t in 0..ticks {
+        for i in 0..n {
+            Mob m = mobs.get(i);
+            m.tick(t);
+        }
+    }
+    double sum = 0.0;
+    for i in 0..n {
+        Mob m = mobs.get(i);
+        sum += m.score();
+    }
+    return sum;
+}
+
+void main(String[] args) {
+    int ticks = args[0].parseInt();
+    int t0 = time.monotonicMillis();
+    double sum = simulate(ticks);
+    int t1 = time.monotonicMillis();
+    println("result={} ms={}", sum, t1 - t0);
+}

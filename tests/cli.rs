@@ -1532,16 +1532,26 @@ fn rust_comparison_programs_match_the_rust_results() {
         ("matmul", "20", "-33250.0"),
         ("strings", "300", "940"),
     ];
+    let more = [
+        ("noise", "6", "41.02392008109556"),
+        ("entities", "30", "732447.0490793317"),
+        ("palette", "2", "6935328"),
+    ];
     let mut engines = vec!["ast", "ir"];
     if cfg!(feature = "jit") {
         engines.push("jit");
     }
-    // `qx-values` holds the same programs for `--experimental value-semantics`.
-    for (dir, flags) in [
-        ("qx", &[][..]),
-        ("qx-values", &["--experimental", "value-semantics"][..]),
+    // `qx-values` holds the first four for `--experimental value-semantics`.
+    for (dir, flags, cases) in [
+        ("qx", &[][..], &cases[..]),
+        ("qx", &[][..], &more[..]),
+        (
+            "qx-values",
+            &["--experimental", "value-semantics"][..],
+            &cases[..],
+        ),
     ] {
-        for (name, n, want) in cases {
+        for &(name, n, want) in cases {
             let file = format!("{root}/bench/compare/{dir}/{name}.qx");
             for engine in &engines {
                 let mut args = vec!["run", &file, "--engine", engine];

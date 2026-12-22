@@ -1,0 +1,63 @@
+// Rust comparison: four octaves of 3-D value noise on an N x N x N grid, the kind of loop a
+// terrain generator runs: an integer hash of the lattice corners (the splitmix64 finalizer), then
+// `double` interpolation (same algorithm as rust/src/bin/noise.rs).
+// Usage: qxide run noise.qx --engine jit --trusted -- N
+import std.math;
+import std.time;
+
+double corner(int x, int y, int z, int seed) {
+    int h = math.wrappingAdd(math.wrappingMul(x, 73856093), math.wrappingMul(y, 19349663));
+    h = math.wrappingAdd(h ^ math.wrappingMul(z, 83492791), seed);
+    h = math.wrappingMul(h ^ (h >>> 30), -4658895280553007687);
+    h = math.wrappingMul(h ^ (h >>> 27), -7723592293110705685);
+    h = h ^ (h >>> 31);
+    return (h >> 11) * 0.00000000000000011102230246251565;
+}
+
+double lerp(double t, double a, double b) {
+    return a + t * (b - a);
+}
+
+double fade(double t) {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+double noise(double x, double y, double z, int seed) {
+    int xi = (int) x;
+    int yi = (int) y;
+    int zi = (int) z;
+    double u = fade(x - xi);
+    double v = fade(y - yi);
+    double w = fade(z - zi);
+    double a = lerp(u, corner(xi, yi, zi, seed), corner(xi + 1, yi, zi, seed));
+    double b = lerp(u, corner(xi, yi + 1, zi, seed), corner(xi + 1, yi + 1, zi, seed));
+    double c = lerp(u, corner(xi, yi, zi + 1, seed), corner(xi + 1, yi, zi + 1, seed));
+    double d = lerp(u, corner(xi, yi + 1, zi + 1, seed), corner(xi + 1, yi + 1, zi + 1, seed));
+    return lerp(w, lerp(v, a, b), lerp(v, c, d));
+}
+
+double field(int n) {
+    double sum = 0.0;
+    for x in 0..n {
+        for y in 0..n {
+            for z in 0..n {
+                double scale = 0.03125;
+                double amp = 1.0;
+                for octave in 0..4 {
+                    sum += amp * noise(x * scale, y * scale, z * scale, octave);
+                    scale *= 2.0;
+                    amp *= 0.5;
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+void main(String[] args) {
+    int n = args[0].parseInt();
+    int t0 = time.monotonicMillis();
+    double sum = field(n);
+    int t1 = time.monotonicMillis();
+    println("result={} ms={}", sum, t1 - t0);
+}
