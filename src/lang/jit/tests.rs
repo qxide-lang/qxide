@@ -814,6 +814,42 @@ void main() {
     fail("int[][] g = new int[2][2]; int[] r = g[n + 1]; return r[0];");
 }
 
+// `std.math.wrapping*` are single native instructions: the interpreters' results at the edges of
+// `int`, and a hash loop that wraps on every step.
+#[test]
+fn wrapping_arithmetic_matches_the_interpreter() {
+    let src = "import std.math;
+int edges(int a, int b) {
+    int s = math.wrappingAdd(a, b);
+    s = s ^ math.wrappingSub(a, b);
+    return s ^ math.wrappingMul(a, b);
+}
+int hash(int n) {
+    int h = -3750763034362895579;
+    for i in 0..n {
+        h = math.wrappingMul(h ^ i, 1099511628211);
+        h = math.wrappingSub(math.wrappingAdd(h, h), i);
+    }
+    return h;
+}
+void main() {
+    int max = 9223372036854775807;
+    int min = -max - 1;
+    int[] xs = {min, min + 1, -1, 0, 1, 2, max - 1, max};
+    for a in xs {
+        for b in xs {
+            println(\"{}\", edges(a, b));
+        }
+    }
+    println(\"{}\", hash(1000));
+}
+";
+    let m = module(src);
+    let jit = Jit::new(&m).expect("Cranelift supports this machine");
+    assert!(jit.compiles(m.index["edges"]) && jit.compiles(m.index["hash"]));
+    assert!(same(src, Limits::CLI).starts_with("ok"));
+}
+
 // The `Rc` layout check passes here, so the count tests below run the inline counting.
 #[test]
 fn reference_counts_are_updated_inline() {

@@ -2382,6 +2382,20 @@ impl Gen<'_, '_> {
                 return self.set(dst, v);
             }
         }
+        // Wrapping `int` arithmetic is the plain machine instruction.
+        if let [(a, _), (b, _)] = args {
+            let int = |r: u32| self.src.regs[r as usize] == IrTy::I64;
+            if int(*a) && int(*b) && int(dst) && function.starts_with("wrapping") {
+                let (x, y) = (self.get(*a)?, self.get(*b)?);
+                let v = match function {
+                    "wrappingAdd" => self.b.ins().iadd(x, y),
+                    "wrappingSub" => self.b.ins().isub(x, y),
+                    "wrappingMul" => self.b.ins().imul(x, y),
+                    _ => return Err("std.math wrapping function".into()),
+                };
+                return self.set(dst, v);
+            }
+        }
         let mut words = Vec::with_capacity(MATH_ARGS);
         let mut tys = Vec::with_capacity(args.len());
         for (r, _) in args {
