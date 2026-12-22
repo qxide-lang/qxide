@@ -2,6 +2,13 @@
 
 Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` language) are listed here by version; older releases (0.5.0 and earlier) are documented on [GitHub Releases](https://github.com/qxide-lang/qxide/releases) and in `docs/release-notes/`.
 
+## [Unreleased]
+
+### Changed
+
+- **Faster JIT**: `--engine jit` reads struct, enum and array elements without calling into the runtime, moves references at their last use, and runs `std.math.wrapping*` as single instructions. Results, diagnostics and step counts are unchanged. Against 0.9.0, `nbody` takes 209 ms instead of 488 ms and `binarytrees` 311 ms instead of 1271 ms; see `docs/perf/RUST_COMPARISON.md`.
+- **mimalloc in the `qxide` command**: The command allocates with mimalloc, which needs a C compiler when building from source. It adds about 0.7 ms to each start. Build with `--no-default-features --features cli` to leave it out. The library and the WebAssembly build do not use it.
+
 ## [0.9.0] - 2026-12-12
 
 `qxide v0.9.0` turns `.qx` into a general-purpose language for the classical part of a program. It adds `while` loops, arrays, structs, enums with `match`, generics, `Result`/`Option` with `?`, methods and interfaces, built-in collections, and programs that read arguments and standard input and return an exit code. New commands are `qxide build` (standalone executables), `qxide test`, `qxide doc`, `qxide bench` and, behind an experimental flag, `qxide fix`. Built-in method and `std` function names move to Java-style camelCase; the old names still work in this release with warning `Q0801`. The prebuilt binaries and PyPI wheels now include the Cranelift JIT, which also compiles strings, arrays, structs, enums, collections and interface values; `ast` stays the default engine. Experimental value semantics are available behind `--experimental value-semantics`, off by default. One minor breaking change: module paths may no longer contain Windows device names. For Rust library users, the existing public API is unchanged since `0.8.0`; the new opt-in `unstable-lang` feature exposes `qxide::lang` and the opt-in `ffi` feature enables `extern` C calls, and `default-features = false` still builds the library with no dependencies.

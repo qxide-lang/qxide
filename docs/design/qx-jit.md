@@ -170,3 +170,12 @@ Cranelift가 지원하지 않는 머신에서는 `Jit::new`가 JIT 인스턴스�
 - 스텝 수와 한도(다음 취소 확인과 `max_steps + 1` 중 작은 값)는 레지스터에 둔다. 예산을 읽는 호출 앞과 반환 앞에서만 `ctx`에 쓰고, 그 호출 뒤에 다시 읽는다. 실패는 실행을 끝내므로 오류 경로에서는 쓰지 않는다.
 - IR 낮추기는 실패할 수 없는 명령어만 사이에 있는 과금을 하나로 합친다(`qx-ir.md`).
 - 테스트: `primitive_array_elements_run_in_native_code`, `cached_slots_reference_elements_and_native_math_agree`(모든 스텝 한도에서 세 엔진 일치, 범위 밖·넘침 오류), `reference_counts_are_updated_inline`. 측정은 `docs/perf/RUST_COMPARISON.md`. 검증은 Windows에서만 했다.
+
+## 느린 경로 없애기 (2026-12-22)
+
+- `Value`는 `#[repr(u8)]`이고 `layout.rs`가 태그와 payload의 위치를 안다. 구조체·열거형·배열 원소를 네이티브 코드가 직접 읽는다. 배치는 `Jit::new`가 실제 값으로 확인하고, 맞지 않으면 헬퍼를 부른다. `Value`의 크기는 스텝 과금에 쓰이므로 24바이트를 유지한다.
+- 한 블록에서 한 번 정의되고 한 번 쓰이는 참조는 마지막 사용에서 카운트를 넘긴다(`moved_regs`). 새 구조체와 열거형은 `qx_new`가 만들고 과금은 전과 같다.
+- `SlotCache`를 거치는 접근은 범위 검사 하나, 구조체는 블록마다 널 검사 하나만 한다. 검사에 실패하면 `qx_heap`이 오류를 만들고 함수를 나가며, 본문으로 돌아오지 않는다(`leave_unless`).
+- 과금이 켜진 저장은 한도가 가까운 드문 경로가 저장까지 따로 한다(`store_through`). 두 경로를 저장 앞에서 합치면 `matmul`이 약 8% 느려졌다.
+- `double` 원소와 필드에 `int`를 저장할 때는 네이티브 코드가 넓힌다. `std.math.wrapping*`는 명령 하나다.
+- 테스트: `values_are_read_in_place_with_the_interpreters_results`, `moved_references_balance_in_native_code`, `wrapping_arithmetic_matches_the_interpreter`. 검증은 Windows에서만 했다.

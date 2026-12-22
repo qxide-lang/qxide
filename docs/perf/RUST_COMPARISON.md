@@ -30,6 +30,26 @@ python scripts/perf/rust_compare.py --reps 5 --ir-reps 3 [--values] [--no-budget
 - `scripts/perf/rust_compare.py` interleaves Rust, Qxide `jit` and Qxide `ir` runs and checks that all results agree. It also reports the CPU load during the run. `--affinity` pins every program to the given CPUs, and `--base` times an older qxide build in the same rounds.
 - `tests/cli.rs` (`rust_comparison_programs_match_the_rust_results`) checks the Qxide programs on `ast`, `ir` and `jit` against the Rust results at small sizes.
 
+## After the JIT slow-path work (2026-12-22)
+
+qxide `3a264a0` against v0.9.0 (`7aafc34`), timed in the same 5 interleaved rounds and pinned to the performance cores. Another job was using the machine: CPU load averaged 22 % (maximum 33 %), so repeat this on an idle machine before quoting it. Median kernel times in ms; Rust % is for the new build.
+
+| Benchmark | Rust | v0.9.0 | now | Rust % | v0.9.0 `--no-budget` | now `--no-budget` | Rust % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `nbody` | 25.3 | 488 | 209 | 12.1 % | 360 | 98 | 25.8 % |
+| `binarytrees` | 200.9 | 1271 | 311 | 64.6 % | 1248 | 279 | 72.0 % |
+| `matmul` | 12.1 | 175 | 145 | 8.3 % | 95 | 79 | 15.3 % |
+| `strings` | 21.1 | 372 | 223 | 9.5 % | 365 | 228 | 9.3 % |
+| `noise` | 15.1 | 2079 | 92 | 16.4 % | 2046 | 38 | 39.7 % |
+| `entities` | 17.9 | 1210 | 715 | 2.5 % | 1158 | 685 | 2.6 % |
+| `palette` | 16.1 | 186 | 164 | 9.8 % | 184 | 153 | 10.5 % |
+
+All results matched. The Rust `matmul` varied by ±37 % in this run, so its percentage is rough; in the quieter reference run below Rust took 9.8 ms, which would make it about 12 %.
+
+- The Rust programs use the Windows system allocator, and qxide now uses mimalloc. Part of the `binarytrees` and `strings` gain is the allocator, which a Rust program could switch to as well.
+- mimalloc adds about 0.7 ms to every start of the `qxide` command (`--version`: 6.5 ms before, 7.2 ms after, 150 alternating runs; a build without the feature takes 6.5 ms). Programs that finish in under 10 ms are therefore about 5 to 10 % slower. No other program in `bench/qx` got slower by more than that.
+- `entities` is the slowest case left. Its `List` reads and interface values still go through Rust helpers.
+
 ## v0.9.0 reference (2026-12-22)
 
 Use this table as the reference for later work. qxide `7aafc34`, rustc 1.99.1, Windows 11, Intel i9-14900HX, processes pinned to the performance cores (affinity mask `0xFFFF`), 7 interleaved rounds. The machine was in normal use: total CPU load averaged 20 % (maximum 32 %) over the run. Kernel times in ms, median (min-max):
