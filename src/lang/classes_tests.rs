@@ -466,3 +466,52 @@ int swap(A a) { int s = 0; for i in 0..3 { A n = a.next!; a.next = mk(n.v + 1, n
         assert!(out.contains(code), "{bad}: want {code}\n{out}");
     }
 }
+
+// What a `match` arm finds out about `null` holds in that arm, and after the `match` only if every
+// arm that gets there found it out.
+#[test]
+fn match_arms_do_not_share_null_checks() {
+    let program = |body: &str| {
+        format!(
+            "class P {{ int x; }}\nenum K {{ A, B, C }}\nint f(K k, P? p) {{ {body} }}\nvoid main() {{ println(\"<{{}} {{}}>\", f(K.A, new P(4)), f(K.B, new P(4))); }}"
+        )
+    };
+    for body in [
+        "p = null; match k { A => { p = new P(1); } _ => { } } return p.x;",
+        "p = null; match k { _ => { } } return p.x;",
+        "p = null; match k { A => { } B => { p = new P(1); } C => { return 0; } } return p.x;",
+        "p = null; match k { A => { p = new P(1); } _ => { return p.x; } } return 0;",
+        "if p == null { return 0; } match k { A => { p = null; } _ => { } } return p.x;",
+        "if p == null { return 0; } while true { match k { A => { p = null; break; } _ => { return 1; } } } return p.x;",
+        "while true { match k { A => { p = new P(1); break; } _ => { break; } } } return p.x;",
+        "p = new P(1); int n = 0; while n < 2 { n += p.x; match k { A => { p = null; continue; } _ => { } } } return n;",
+    ] {
+        let out = run(&program(body));
+        assert!(out.contains("Q0236"), "{body}\n{out}");
+    }
+    for (body, want) in [
+        (
+            "if p == null { return 0; } match k { A => { p = null; } _ => { return p.x; } } return 1;",
+            "<1 4>",
+        ),
+        (
+            "if p == null { return 0; } match k { A => { p = null; return 2; } _ => { } } return p.x;",
+            "<2 4>",
+        ),
+        (
+            "p = null; match k { A => { p = new P(1); } _ => { p = new P(2); } } return p.x;",
+            "<1 2>",
+        ),
+        (
+            "p = null; match k { A => { p = new P(1); } _ => { return 9; } } return p.x;",
+            "<1 9>",
+        ),
+        (
+            "match k { A => { if p == null { return 0; } match k { A => { } _ => { p = null; return 3; } } return p.x; } _ => { return 5; } }",
+            "<4 5>",
+        ),
+    ] {
+        let out = run(&program(body));
+        assert!(out.contains(want), "{body}\n{out}");
+    }
+}

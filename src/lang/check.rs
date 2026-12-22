@@ -2130,11 +2130,7 @@ impl Checker {
                 scrutinee,
                 arms,
                 span,
-            } => {
-                // What an arm learns stays in it.
-                self.forget_assigned(arms.iter().map(|a| &a.body));
-                self.match_stmt(scrutinee, arms, *span)
-            }
+            } => self.match_stmt(scrutinee, arms, *span),
             Stmt::Break { span } => self.loop_exit("break", *span),
             Stmt::Continue { span } => self.loop_exit("continue", *span),
             Stmt::Return { value, span } => {
@@ -3530,6 +3526,10 @@ impl Checker {
         // States after each arm that falls through.
         let mut ends: Vec<Vec<State>> = Vec::new();
         let mut first_end: Option<Vec<State>> = None;
+        // Each arm starts from what was known not to be `null` before the `match`; after it, only
+        // what every arm that falls through knows is known.
+        let known = self.narrow.clone();
+        let mut after: Option<HashSet<usize>> = None;
         for arm in arms {
             let p = &arm.pat;
             let unreachable = wild;
@@ -3637,9 +3637,17 @@ impl Checker {
             if first_end.is_none() {
                 first_end = Some(end.clone());
             }
+            let learned = std::mem::replace(&mut self.narrow, known.clone());
             if !diverges {
                 ends.push(end);
+                match &mut after {
+                    Some(all) => all.retain(|id| learned.contains(id)),
+                    None => after = Some(learned),
+                }
             }
+        }
+        if let Some(after) = after {
+            self.narrow = after;
         }
         let missing: Vec<String> = match t {
             _ if wild => Vec::new(),
