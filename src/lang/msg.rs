@@ -38,6 +38,30 @@ pub fn null_value() -> String {
     "this value is `null`".into()
 }
 
+pub fn bad_parent(ty: &str) -> String {
+    format!("`{ty}` cannot be extended: a class extends one class without type parameters")
+}
+
+pub fn parent_cycle(ty: &str) -> String {
+    format!("class `{ty}` extends itself")
+}
+
+pub fn override_mismatch(m: &str, parent: &str) -> String {
+    format!("`{m}` replaces a method of `{parent}` and needs the same parameter types, `consume` markers and return type")
+}
+
+pub fn never_is(from: &str, to: &str) -> String {
+    format!("a value of type `{from}` is never a `{to}`")
+}
+
+pub fn bind_shadows(name: &str) -> String {
+    format!("variable `{name}` already exists here")
+}
+
+pub fn wrong_object(found: &str, want: &str) -> String {
+    format!("the object is a `{found}`, not a `{want}`")
+}
+
 pub fn maybe_null(ty: &str) -> String {
     format!("a value of type `{ty}` may be `null` here")
 }

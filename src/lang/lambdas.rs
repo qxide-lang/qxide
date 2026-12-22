@@ -169,6 +169,7 @@ fn lambda(e: &mut Expr, lambdas: &Lambdas, home: &Home, out: &mut Vec<StructDecl
     });
     let args: Vec<Expr> = args.collect();
     out.push(StructDecl {
+        parent: None,
         name,
         class: false,
         params: home.tparams.clone(),

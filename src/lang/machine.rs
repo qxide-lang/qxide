@@ -231,6 +231,19 @@ impl<'h> Machine<'h> {
         }
     }
 
+    /// `(T) v`: a number, or an object that must be a `T` (`Q0424`) or `null`.
+    pub fn cast(&self, ty: Ty, v: Value, at: Span) -> R<Value> {
+        if !matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_)) {
+            return cast(ty, v, at);
+        }
+        if matches!(v, Value::Unit) || self.layouts.is(&v, ty) {
+            return Ok(v);
+        }
+        let found = super::interp::dyn_type(&v).map_or("null", Ty::name);
+        let text = msg::wrong_object(found, ty.name());
+        Err(Diagnostic::new(Code::WrongObject, at, text))
+    }
+
     pub fn layouts(&self) -> Rc<Layouts> {
         self.layouts.clone()
     }

@@ -1147,6 +1147,7 @@ fn defined(i: &Inst) -> Option<Reg> {
         | Null { dst }
         | NonNull { dst, .. }
         | Same { dst, .. }
+        | As { dst, .. }
         | Upcast { dst, .. }
         | IntOp { dst, .. }
         | FloatOp { dst, .. }
@@ -1200,6 +1201,7 @@ fn read_regs(i: &Inst) -> Vec<Reg> {
         Store { src, .. }
         | Widen { src, .. }
         | NonNull { src, .. }
+        | As { src, .. }
         | Upcast { src, .. }
         | Unary { src, .. }
         | Cast { src, .. }
@@ -2458,6 +2460,11 @@ impl Gen<'_, '_> {
             } => self.call(*func, *dst, args, *span)?,
             Inst::Upcast { dst, src: r } => {
                 let x = self.get(*r)?;
+                // An object as one of a class above it is the same word.
+                if ref_kind(src.regs[*dst as usize]) == Some(STRUCT) {
+                    self.count(x, STRUCT, true);
+                    return self.set(*dst, x);
+                }
                 let kind = ref_kind(src.regs[*r as usize]).ok_or("upcast operand")?;
                 let k = self.b.ins().iconst(types::I32, i64::from(kind));
                 let call = self.b.ins().call(self.upcast, &[x, k]);

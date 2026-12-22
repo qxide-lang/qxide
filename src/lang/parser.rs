@@ -36,6 +36,8 @@ pub struct Parser {
     tparams: Vec<String>,
     // Numbers the hidden variables of `for x in xs` loops.
     fresh: usize,
+    // The `p` of each `x instanceof T p` in the statement being parsed.
+    binds: Vec<(Ty, Ident)>,
 }
 
 type PResult<T> = Result<T, Diagnostic>;
@@ -104,6 +106,7 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
         generics,
         tparams: Vec::new(),
         fresh: 0,
+        binds: Vec::new(),
     };
     let mut imports = Vec::new();
     while p.peek() == &Tok::Import {
@@ -372,6 +375,13 @@ impl Parser {
         }
     }
 
+    // A word of `--experimental classes` that is a name elsewhere.
+    fn at_word(&self, word: &str) -> bool {
+        features::modern()
+            && features::classes()
+            && matches!(self.peek(), Tok::Ident(n) if n == word)
+    }
+
     // The `?` of a type, with `--experimental classes`.
     fn at_nullable(&self) -> bool {
         self.peek() == &Tok::Question && features::modern() && features::classes()
@@ -515,15 +525,16 @@ impl Parser {
         self.expect(Tok::Arrow)?;
         let value = self.peek() != &Tok::LBrace;
         let body = if value {
+            let outer = std::mem::take(&mut self.binds);
             let e = self.expr()?;
             let span = e.span;
-            Block {
-                stmts: vec![Stmt::Return {
-                    value: Some(e),
-                    span,
-                }],
-                close: span,
-            }
+            let mut stmts = self.bind_decls();
+            self.binds = outer;
+            stmts.push(Stmt::Return {
+                value: Some(e),
+                span,
+            });
+            Block { stmts, close: span }
         } else {
             self.block()?
         };
@@ -881,6 +892,11 @@ impl Parser {
         let name = self.name()?;
         let params = self.type_params()?;
         self.tparams = params.iter().map(|p| p.name.clone()).collect();
+        let parent = if class && self.eat_word("extends") {
+            Some(self.ty()?)
+        } else {
+            None
+        };
         let implements = self.implements()?;
         self.expect(Tok::LBrace)?;
         let mut fields = Vec::new();
@@ -902,6 +918,7 @@ impl Parser {
             name,
             class,
             params,
+            parent,
             implements,
             fields,
             methods,
@@ -1108,11 +1125,31 @@ impl Parser {
             && matches!(self.peek_at(2), Tok::Ident(_) | Tok::LBracket)
     }
 
+    // The declarations of the `instanceof` variables read since the last call.
+    fn bind_decls(&mut self) -> Vec<Stmt> {
+        let decl = |(ty, name): (Ty, Ident)| Stmt::Decl {
+            ty: Some(Ty::opt_of(ty)),
+            ty_span: name.span,
+            is_final: false,
+            init: Expr {
+                kind: ExprKind::Null,
+                span: name.span,
+            },
+            name,
+        };
+        self.binds.drain(..).map(decl).collect()
+    }
+
     fn block(&mut self) -> PResult<Block> {
         self.enter()?;
         self.expect(Tok::LBrace)?;
         let mut stmts = Vec::new();
+        let outer = std::mem::take(&mut self.binds);
+        let mut at = 0;
         loop {
+            let binds = self.bind_decls();
+            stmts.splice(at..at, binds);
+            at = stmts.len();
             match self.peek() {
                 Tok::RBrace => break,
                 Tok::Final | Tok::Var => stmts.push(self.decl()?),
@@ -1244,6 +1281,7 @@ impl Parser {
             }
         }
         let close = self.expect(Tok::RBrace)?;
+        self.binds = outer;
         self.depth -= 1;
         Ok(Block { stmts, close })
     }
@@ -1282,7 +1320,18 @@ impl Parser {
         let then = self.body("if", "if x > 0 { println(\"positive\"); }")?;
         let els = if self.eat(&Tok::Else) {
             if self.peek() == &Tok::If {
-                Some(Else::If(Box::new(self.if_stmt()?)))
+                // `else if x instanceof Cat c`: a `c` of its own, inside the `else`.
+                let outer = std::mem::take(&mut self.binds);
+                let inner = self.if_stmt()?;
+                let mut stmts = self.bind_decls();
+                self.binds = outer;
+                if stmts.is_empty() {
+                    Some(Else::If(Box::new(inner)))
+                } else {
+                    let close = inner.then.close;
+                    stmts.push(Stmt::If(inner));
+                    Some(Else::Block(Block { stmts, close }))
+                }
             } else {
                 Some(Else::Block(self.block()?))
             }
@@ -1404,6 +1453,24 @@ impl Parser {
         // interpreter recurse through, so it counts against the nesting limit too.
         let mut grown = 0;
         loop {
+            if level == 2 && self.at_word("instanceof") {
+                self.bump();
+                let (ty, end) = self.ty()?;
+                let bind = match self.peek() {
+                    Tok::Ident(_) => Some(self.name()?),
+                    _ => None,
+                };
+                self.binds.extend(bind.clone().map(|b| (ty, b)));
+                lhs = Expr {
+                    span: lhs.span.to(bind.as_ref().map_or(end, |b| b.span)),
+                    kind: ExprKind::Is {
+                        expr: Box::new(lhs),
+                        ty,
+                        bind,
+                    },
+                };
+                continue;
+            }
             let op = match (level, self.peek()) {
                 (0, Tok::OrOr) => BinOp::Or,
                 (1, Tok::AndAnd) => BinOp::And,
@@ -1466,8 +1533,14 @@ impl Parser {
 
     // `(Type) expr`: binds like a unary operator, as in Java.
     fn is_cast(&self) -> bool {
+        // `(Player) x`: two operands in a row are nothing else.
+        let object = |n: &String| {
+            features::classes()
+                && (self.structs.contains(n) || self.ifaces.contains(n))
+                && matches!(self.peek_at(3), Tok::Ident(_) | Tok::LParen)
+        };
         self.peek() == &Tok::LParen
-            && matches!(self.peek_at(1), Tok::Ident(n) if Ty::from_name(n).is_some())
+            && matches!(self.peek_at(1), Tok::Ident(n) if Ty::from_name(n).is_some() || object(n))
             && self.peek_at(2) == &Tok::RParen
     }
 
@@ -1615,6 +1688,17 @@ impl Parser {
 
     fn primary(&mut self) -> PResult<Expr> {
         let span = self.span();
+        // `super.tick()` is a call on `this` that starts at the class above.
+        if self.at_word("super") && self.peek_at(1) == &Tok::Dot {
+            if let (Tok::Ident(m), Tok::LParen) = (self.peek_at(2).clone(), self.peek_at(3)) {
+                self.bump();
+                self.toks[self.pos + 1].tok = Tok::Ident(format!("super.{m}"));
+                return Ok(Expr {
+                    kind: ExprKind::Var("this".to_string()),
+                    span,
+                });
+            }
+        }
         let kind = match self.peek().clone() {
             Tok::Int(INT32_MIN_ABS) if features::modern() => {
                 return Err(Diagnostic::new(

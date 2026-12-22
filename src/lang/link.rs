@@ -115,6 +115,7 @@ pub fn link(
         }
         let mut program = program;
         add_prelude(&mut l.map, &mut program);
+        program.inherit();
         program.lift_methods();
         return (l.map, Ok(program));
     }
@@ -168,6 +169,7 @@ pub fn link(
         consts: std::mem::take(&mut l.consts),
     };
     add_prelude(&mut l.map, &mut program);
+    program.inherit();
     program.lift_methods();
     (l.map, Ok(program))
 }
@@ -922,6 +924,7 @@ impl Linker<'_> {
             ExprKind::Field { recv, .. }
             | ExprKind::Try { expr: recv, .. }
             | ExprKind::NonNull { expr: recv }
+            | ExprKind::Is { expr: recv, .. }
             | ExprKind::Inout { expr: recv } => self.rewrite_expr(scope, recv),
             ExprKind::Null => {}
             ExprKind::Lambda { body, .. } => self.rewrite_block(scope, body),

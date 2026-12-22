@@ -1209,6 +1209,24 @@ int second(Node first) {
 }
 ```
 
+## Q0237: a class that cannot extend another
+
+With `--experimental classes`, `class A extends B` needs `B` to be a class. Neither may have type parameters, and a class cannot be above itself. A method with the name of a method above replaces it, and must have the same parameter types, `consume` markers and return type, because a call on a `B` may run it.
+
+Erroneous code example:
+
+```java
+class Animal { int power() { return 1; } }
+class Dog extends Animal { double power() { return 2.0; } }  // error[Q0237]
+```
+
+Keep the signature, or give the method another name.
+
+```java
+class Animal { int power() { return 1; } }
+class Dog extends Animal { int power() { return 2; } }
+```
+
 ## Q0301: use of a consumed qubit
 
 A `Qubit` was used after it had already been consumed by being measured, discarded, or moved. In `.qx`, qubits have linear types checked at compile time, so once a qubit is consumed it is no longer available for further operations. This prevents a program from applying gates or other operations to a qubit whose quantum state has already been measured, discarded, or transferred.
@@ -2396,6 +2414,34 @@ void main() {
     Node? next = last.next;
     if next != null {
         println("{}", next.value);
+    }
+}
+```
+
+## Q0424: the object is of another class
+
+`(Dog) x` (with `--experimental classes`) stops the program when `x` is an object of a class that is not `Dog` and does not extend it. `null` stays `null`.
+
+Erroneous code example:
+
+```java
+class Animal { int hp; }
+class Dog extends Animal { int bite; }
+class Cat extends Animal { }
+
+void main() {
+    Animal a = new Cat(1);
+    println("{}", ((Dog) a).bite);  // error[Q0424]
+}
+```
+
+Ask first when other classes can occur.
+
+```java
+void main() {
+    Animal a = new Cat(1);
+    if a instanceof Dog d {
+        println("{}", d.bite);
     }
 }
 ```

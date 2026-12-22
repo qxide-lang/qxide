@@ -123,3 +123,127 @@ fn the_formatter_knows_nullable_types() {
     features::set_classes(false);
     assert_eq!(out.ok().as_deref(), Some(src));
 }
+
+const ZOO: &str = "interface Named { String name(); }
+class Animal implements Named {
+    int hp; Animal? friend;
+    String name() { return \"animal\"; }
+    int power() { return this.hp; }
+    int hit(int n) { this.hp -= n; return this.power(); }
+    String label() { return this.name() + \"!\"; }
+}
+class Dog extends Animal {
+    int bite;
+    String name() { return \"dog\"; }
+    int power() { return super.power() + this.bite; }
+}
+class Puppy extends Dog {
+    boolean small;
+    int power() { return super.power() * 10; }
+}
+class Cat extends Animal { String name() { return \"cat\"; } }
+";
+
+#[test]
+fn a_class_extends_another() {
+    let src = format!(
+        "{ZOO}
+int sum(List<Animal> all) {{ int s = 0; for a in all {{ s += a.power(); }} return s; }}
+String names(Named[] all) {{ String s = \"\"; for a in all {{ s += a.name() + \",\"; }} return s; }}
+int hits(Animal a) {{ return a.hit(1) + a.hit(1); }}
+Animal pick(boolean dog) {{ if dog {{ return new Dog(5, null, 2); }} return new Cat(7, null); }}
+int kind(Animal? a) {{
+    if a instanceof Puppy p && p.small {{ return p.bite; }}
+    if a instanceof Dog d {{ return d.bite + 100; }} else if a instanceof Cat d {{ return d.hp + 200; }}
+    if a == null {{ return -1; }}
+    return 0;
+}}
+int early(Animal a) {{ if !(a instanceof Dog d) {{ return -1; }} d.hp += 1; return d.hp * 10 + d.bite; }}
+int chain(Animal? a) {{ int n = 0; Animal? at = a; while at instanceof Dog d {{ n += d.bite; at = d.friend; }} return n; }}
+int cast(Animal a) {{ return ((Dog) a).bite; }}
+int same() {{ Dog d = new Dog(5, null, 2); Animal a = d; a.hp = 9; if a == d {{ return d.hp; }} return 0; }}
+void main() {{
+    Puppy p = new Puppy(1, null, 2, true); Dog d = new Dog(5, p, 3);
+    List<Animal> all = new List<Animal>(); all.add(p); all.add(d); all.add(new Cat(7, null)); all.add(new Animal(1, null));
+    println(\"{{}} {{}} {{}}\", sum(all), hits(d), hits(p));
+    println(\"{{}} {{}} {{}}\", names(new Named[]{{p, d, new Cat(1, null)}}), p.label(), pick(false).label());
+    println(\"k {{}} {{}} {{}} {{}} {{}}\", kind(p), kind(d), kind(new Cat(7, null)), kind(null), kind(new Animal(1, null)));
+    println(\"e {{}} {{}} {{}} {{}} {{}}\", early(d), early(new Cat(1, null)), chain(d), cast(pick(true)), same());
+    Animal?[] slots = new Animal?[2]; slots[1] = d; Dog? got = (Dog) slots[1]; Dog? none = (Dog) slots[0];
+    println(\"{{}} {{}} {{}}\", got!.bite, none == null, got == d);
+    boolean both = slots[1] instanceof Dog && !(slots[0] instanceof Animal); println(\"b {{}}\", both);
+}}"
+    );
+    // 30 + 8 + 7 + 1; 7 + 6; 20 + 10 (hp 0, then -1)
+    prints(
+        &src,
+        &[
+            "46 13 30",
+            "dog,dog,cat, dog! cat!",
+            "k 2 103 207 -1 0",
+            "e 43 -1 5 2 9",
+            "3 true true",
+            "b true",
+        ],
+    );
+}
+
+#[test]
+fn inheritance_is_checked() {
+    let head = format!(
+        "{ZOO} class Rock {{ int w; }} Animal some() {{ return new Cat(1, null); }}
+void feed(Dog d) {{ }} void pet(Animal a) {{ }}"
+    );
+    reports(
+        &head,
+        &[
+            ("feed(some());", "Q0204"),
+            ("Animal a = new Dog(1, null, 2); int b = a.bite;", "Q0226"),
+            ("Dog d = (Dog) some();", "Q0424"),
+            ("Rock r = (Rock) some();", "Q0223"),
+            ("boolean b = some() instanceof Rock;", "Q0223"),
+            (
+                "Animal a = some(); if a instanceof Dog d { } int x = d.bite;",
+                "Q0236",
+            ),
+            (
+                "Animal a = some(); int d = 1; if a instanceof Dog d { }",
+                "Q0205",
+            ),
+            ("Dog[] ds = {}; Animal[] xs = ds;", "Q0204"),
+            ("List<Animal> xs = new List<Dog>();", "Q0204"),
+            ("Dog d = new Dog(1, null);", "Q0203"),
+        ],
+    );
+    for (decls, want) in [
+        ("class A extends B { int x; } class B extends A { int y; }", "Q0237"),
+        ("struct S { int x; } class A extends S { int y; }", "Q0237"),
+        ("class B<T> { T x; } class A extends B<int> { int y; }", "Q0237"),
+        ("class B { int x; } class A extends B { int x; }", "Q0205"),
+        ("class B { int f(int a) { return a; } } class A extends B { int f(long a) { return 1; } }", "Q0237"),
+        ("class B { int f() { return 1; } } class A extends B { long f() { return 1; } }", "Q0237"),
+        ("class B { void f(Qubit q) { h(q); } } class A extends B { void f(consume Qubit q) { discard(q); } }", "Q0237"),
+        ("class B { int f() { return super.f(); } }", "Q0220"),
+        ("interface I { int g(); } class B implements I { int f() { return 1; } } class A extends B { int y; }", "Q0232"),
+    ] {
+        let out = run(&format!("{decls}\nvoid main() {{ }}"));
+        assert!(out.contains(want), "{decls}: want {want}\n{out}");
+    }
+}
+
+// A call the object decides may run any of the methods, so none may do what an `if` on a
+// measured bit forbids.
+#[test]
+fn replaced_methods_keep_the_qubit_rules() {
+    let head = "class Gate { int n; void on(Qubit q) { x(q); } }
+class Spin extends Gate { void on(Qubit q) { h(q); } }";
+    let ok = run(&format!(
+        "{head} void main() {{ Gate g = new Spin(1); Qubit q = qubit(); Qubit p = qubit(); Bit b = measure(p); if b {{ g.on(q); }} g.on(q); Bit c = measure(q); println(\"{{}}\", g.n); }}"
+    ));
+    assert!(!ok.contains("error"), "{ok}");
+    let bad = run(&format!(
+        "{head} class Look extends Gate {{ void on(Qubit q) {{ Qubit t = qubit(); Bit b = measure(t); }} }}
+void main() {{ Gate g = new Spin(1); Qubit q = qubit(); Qubit p = qubit(); Bit b = measure(p); if b {{ g.on(q); }} discard(q); }}"
+    ));
+    assert!(bad.contains("Q0314"), "{bad}");
+}

@@ -341,7 +341,7 @@ impl Lower<'_> {
             ExprKind::Cast { ty, expr } => {
                 let (to, from) = (*ty, self.ty(expr));
                 self.expr(expr);
-                if self.modern {
+                if self.modern && to.is_numeric() {
                     let x = *boxed(expr);
                     replace(e, x, |e| self.narrow(e, to, from));
                 }
@@ -383,6 +383,7 @@ impl Lower<'_> {
             ExprKind::Field { recv: x, .. }
             | ExprKind::Try { expr: x, .. }
             | ExprKind::NonNull { expr: x }
+            | ExprKind::Is { expr: x, .. }
             | ExprKind::Inout { expr: x } => self.expr(x),
             ExprKind::Null => {}
             ExprKind::Lambda { body, .. } => self.block(body),

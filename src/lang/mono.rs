@@ -506,6 +506,10 @@ impl Mono<'_> {
                 self.exprs(elems, map)
             }
             ExprKind::NonNull { expr } | ExprKind::Inout { expr } => self.expr(expr, map),
+            ExprKind::Is { expr, ty, .. } => {
+                *ty = self.ty(*ty, map, e.span)?;
+                self.expr(expr, map)
+            }
             ExprKind::Null => Ok(()),
             // `lambdas::lift` runs first.
             ExprKind::Lambda { .. } => Ok(()),

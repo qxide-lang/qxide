@@ -373,6 +373,7 @@ fn scan_expr(e: &Expr, out: &mut Scan) {
         ExprKind::Field { recv, .. }
         | ExprKind::Try { expr: recv, .. }
         | ExprKind::NonNull { expr: recv }
+        | ExprKind::Is { expr: recv, .. }
         | ExprKind::Inout { expr: recv } => scan_expr(recv, out),
         ExprKind::Null => {}
         ExprKind::Lambda { body, .. } => {
@@ -454,6 +455,10 @@ struct Checker {
     narrow: HashSet<usize>,
     // `class` types (generic ones by their base).
     classes: HashSet<Ty>,
+    // The classes above each class, nearest first.
+    above: HashMap<Ty, Vec<Ty>>,
+    // Variables an `instanceof` declares.
+    patterns: HashSet<usize>,
     // The type expected of the call being checked.
     ret_hint: Option<Ty>,
     captured: Vec<(usize, Span)>,
@@ -497,8 +502,10 @@ pub fn check_infer(p: &Program, require_main: bool) -> (Vec<Diagnostic>, Inferre
     c.consts = p.consts.clone();
     let constants = p.fns.iter().filter(|f| f.constant);
     c.constant_fns = constants.map(|f| f.name.name.clone()).collect();
+    c.above = p.ancestors();
     c.struct_decls(p);
     c.signatures(p, require_main);
+    c.inheritance(p);
     c.conformance(p);
     c.conditional_safety(p);
     for (i, f) in p.fns.iter().enumerate() {
@@ -550,6 +557,8 @@ impl Checker {
             key_structs: None,
             narrow: HashSet::new(),
             classes: HashSet::new(),
+            above: HashMap::new(),
+            patterns: HashSet::new(),
             ret_hint: None,
             captured: Vec::new(),
             assigned: HashSet::new(),
@@ -838,6 +847,9 @@ impl Checker {
         match t {
             Ty::Param(_) => self.bounds.get(&t) == Some(&want),
             Ty::Struct(_) | Ty::Enum(_) => {
+                if self.above.get(&t).is_some_and(|a| a.contains(&want)) {
+                    return true;
+                }
                 if let Some(list) = self.impls.get(&t) {
                     return list.contains(&want);
                 }
@@ -883,6 +895,14 @@ impl Checker {
     // The variables a condition shows not to be `null`: where it is true, and where it is false.
     fn null_facts(&self, cond: &Expr) -> (Vec<usize>, Vec<usize>) {
         match &cond.kind {
+            ExprKind::Is { expr, bind, .. } => {
+                let mut yes: Vec<usize> =
+                    bind.iter().filter_map(|p| self.lookup(&p.name)).collect();
+                if let ExprKind::Var(n) = &expr.kind {
+                    yes.extend(self.lookup(n));
+                }
+                (yes, Vec::new())
+            }
             ExprKind::Unary {
                 op: UnOp::Not,
                 expr,
@@ -952,6 +972,97 @@ impl Checker {
         }
     }
 
+    // The function of method `name` of the type `t`: its own or the nearest class's above.
+    fn method_fn(&self, t: Ty, name: &str) -> Option<String> {
+        let base = t.generic_args().map_or(t, |(b, _)| b);
+        let above = self.above.get(&base).into_iter().flatten().copied();
+        std::iter::once(base)
+            .chain(above)
+            .map(|c| format!("{}.{name}", c.name()))
+            .find(|f| self.fns.contains_key(f))
+    }
+
+    // Whether a class below `t` replaces the method `name`.
+    fn replaced(&self, t: Ty, name: &str) -> bool {
+        self.above.iter().any(|(c, above)| {
+            above.contains(&t) && self.fns.contains_key(&format!("{}.{name}", c.name()))
+        })
+    }
+
+    // `extends`: a class above, without cycles, whose replaced methods keep their signatures.
+    fn inheritance(&mut self, p: &Program) {
+        for s in &p.structs {
+            let Some((parent, at)) = s.parent else {
+                continue;
+            };
+            let t = Ty::struct_named(&s.name.name);
+            let plain = |t: Ty| {
+                let mut all = p.structs.iter();
+                all.any(|s| s.class && s.params.is_empty() && Ty::struct_named(&s.name.name) == t)
+            };
+            if !plain(parent) || !s.params.is_empty() {
+                self.err(Code::Inheritance, at, msg::bad_parent(parent.name()));
+                continue;
+            }
+            if self.above.get(&t).is_none_or(Vec::is_empty) {
+                // The class above it has the error, unless the parents form a cycle.
+                let mut seen = vec![t];
+                let mut next = Some(parent);
+                while let Some(n) = next.filter(|n| !seen.contains(n)) {
+                    seen.push(n);
+                    let of = |s: &&StructDecl| Ty::struct_named(&s.name.name) == n;
+                    next = p
+                        .structs
+                        .iter()
+                        .find(of)
+                        .and_then(|s| s.parent)
+                        .map(|q| q.0);
+                }
+                if next.is_some() {
+                    self.err(Code::Inheritance, at, msg::parent_cycle(&s.name.name));
+                }
+                continue;
+            }
+            for f in &p.fns {
+                let (Some(m), true) = (&f.method, f.params.first().is_some_and(|q| q.ty == t))
+                else {
+                    continue;
+                };
+                let Some(over) = self.method_fn(parent, m) else {
+                    continue;
+                };
+                let (new, old) = (&self.fns[&f.name.name], &self.fns[&over]);
+                if new.params.get(1..) != old.params.get(1..)
+                    || new.ret != old.ret
+                    || !new.tparams.is_empty()
+                    || !old.tparams.is_empty()
+                {
+                    let owner = over.split('.').next().unwrap_or_default().to_string();
+                    let text = msg::override_mismatch(m, &owner);
+                    self.err(Code::Inheritance, f.name.span, text);
+                }
+            }
+        }
+    }
+
+    // `x instanceof T` and `(T) x`: whether an object of type `from` may be a `to`.
+    fn may_be(&mut self, at: Span, from: Ty, to: Ty) -> bool {
+        if from == Ty::Error {
+            return true;
+        }
+        let f = from.opt().unwrap_or(from);
+        let object = |t| matches!(t, Ty::Iface(_)) || self.is_class(t);
+        let ok = match (f, to) {
+            (Ty::Iface(_), Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_)) => true,
+            (_, Ty::Iface(_)) => object(f),
+            _ => object(f) && object(to) && (self.implements(f, to) || self.implements(to, f)),
+        };
+        if !ok {
+            self.err(Code::InvalidCast, at, msg::never_is(from.name(), to.name()));
+        }
+        ok
+    }
+
     // Every struct and enum has each method of the interfaces it implements, with the same
     // parameter types, `consume` markers and return type (`Q0232`).
     fn conformance(&mut self, p: &Program) {
@@ -978,6 +1089,11 @@ impl Checker {
                             format!("{}.{}<{}>", base.name(), m.name, args.join(", "))
                         }
                         None => format!("{name}.{}", m.name),
+                    };
+                    let fname = if self.fns.contains_key(&fname) {
+                        fname
+                    } else {
+                        self.method_fn(ty, &m.name).unwrap_or(fname)
                     };
                     let Some(sig) = self.fns.get(&fname) else {
                         self.err(
@@ -1375,6 +1491,7 @@ impl Checker {
     fn function(&mut self, f: &FnDecl) {
         self.modern = f.modern;
         self.narrow.clear();
+        self.patterns.clear();
         self.ints.clear();
         features::with_edition(f.modern, || {
             if f.constant {
@@ -1767,6 +1884,16 @@ impl Checker {
                         .push(note(decl, msg::note_declared_here()));
                     // Already reported; do not report the leak again at scope end.
                     self.vars[id].state = State::Consumed(name.span);
+                }
+                // The parser's declaration of an `instanceof` variable.
+                if matches!(init.kind, ExprKind::Null) && init.span == name.span {
+                    if self
+                        .lookup(&name.name)
+                        .is_some_and(|v| !self.patterns.contains(&v))
+                    {
+                        self.err(Code::Duplicate, name.span, msg::bind_shadows(&name.name));
+                    }
+                    self.patterns.insert(self.vars.len());
                 }
                 self.declare(name, var_ty, !is_final);
                 if var_ty.opt().is_some() && found.opt().is_none() {
@@ -2201,7 +2328,7 @@ impl Checker {
             || found == Ty::Error
             || want.widens_from(found)
             || (self.modern && found == Ty::I32 && self.const_fits(at, want))
-            || (matches!(want, Ty::Iface(_)) && self.implements(found, want))
+            || (matches!(want, Ty::Iface(_) | Ty::Struct(_)) && self.implements(found, want))
             || self.fits_nullable(want, found)
         {
             return;
@@ -2233,7 +2360,9 @@ impl Checker {
     fn fits_nullable(&self, want: Ty, found: Ty) -> bool {
         let Some(w) = want.opt() else { return false };
         let f = found.opt().unwrap_or(found);
-        f == w || f == Ty::Error || (matches!(w, Ty::Iface(_)) && self.implements(f, w))
+        f == w
+            || f == Ty::Error
+            || (matches!(w, Ty::Iface(_) | Ty::Struct(_)) && self.implements(f, w))
     }
 
     // Whether the expression at `at` is an `int` constant that a `short` or `byte` can hold.
@@ -2398,6 +2527,16 @@ impl Checker {
         let hint = self.hint.take().map(|t| t.opt().unwrap_or(t));
         match &e.kind {
             ExprKind::Null => Ty::null(),
+            ExprKind::Is { expr, ty, bind } => {
+                let t = self.expr(expr);
+                if self.generic_ok(*ty, e.span) {
+                    self.may_be(e.span, t, *ty);
+                }
+                if let Some(id) = bind.as_ref().and_then(|p| self.lookup(&p.name)) {
+                    self.narrow.remove(&id);
+                }
+                Ty::Boolean
+            }
             ExprKind::NonNull { expr } => {
                 let t = self.expr(expr);
                 if t == Ty::null() {
@@ -2586,6 +2725,16 @@ impl Checker {
                 let t = self.expr(expr);
                 if self.param_op(expr.span, &[t]) {
                     return Ty::Error;
+                }
+                if matches!(ty, Ty::Struct(_) | Ty::Iface(_)) {
+                    if !self.generic_ok(*ty, e.span) || !self.may_be(e.span, t, *ty) {
+                        return Ty::Error;
+                    }
+                    return if t.opt().is_some() {
+                        Ty::opt_of(*ty)
+                    } else {
+                        *ty
+                    };
                 }
                 match (t, ty) {
                     _ if ty.is_numeric() && (t.is_numeric() || t == Ty::Error) => *ty,
@@ -3684,7 +3833,17 @@ impl Checker {
     // `v.m(args)` on a struct or enum: a call of its method function `Type.m` with `v` first.
     fn user_method(&mut self, t: Ty, at: Span, name: &Ident, args: &[Expr], span: Span) -> Ty {
         let base = t.generic_args().map_or(t, |(b, _)| b);
-        let fname = format!("{}.{}", base.name(), name.name);
+        // `super.m()`: the parser's name cannot be written in a program.
+        let above = name.name.strip_prefix("super.");
+        let own = format!("{}.{}", base.name(), name.name);
+        let fname = match above {
+            Some(m) => {
+                let parent = self.above.get(&base).and_then(|a| a.first().copied());
+                parent.and_then(|p| self.method_fn(p, m))
+            }
+            None => self.method_fn(base, &name.name),
+        }
+        .unwrap_or(own);
         if !self.fns.contains_key(&fname) && self.prelude.contains(&base) {
             if let Some(new) = names::canonical(base.name(), &name.name) {
                 let id = self.deprecated(name, new, None);
@@ -3702,16 +3861,24 @@ impl Checker {
             }
             return Ty::Error;
         };
-        let call = Callee {
+        let mut call = Callee {
             params: sig.params.clone(),
             ret: sig.ret,
             tparams: sig.tparams.clone(),
             bounds: sig.bounds.clone(),
             uncond: self.unconditional.get(&fname).cloned(),
         };
-        self.inferred
-            .methods
-            .insert(key(span), MethodCall::Static(fname.clone()));
+        let how = if above.is_none() && self.replaced(base, &name.name) {
+            // The object's own class decides: any method of that name may run.
+            let fns = self.method_fns.get(&name.name).into_iter().flatten();
+            call.uncond = fns
+                .filter_map(|f| self.unconditional.get(f).cloned())
+                .next();
+            MethodCall::Dynamic
+        } else {
+            MethodCall::Static(fname.clone())
+        };
+        self.inferred.methods.insert(key(span), how);
         self.call_sig(&fname, name, call, Some((t, at)), args, span)
     }
 

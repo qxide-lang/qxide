@@ -201,6 +201,16 @@ impl Checker<'_> {
             }
             Inst::Same { dst, .. } => self.want(*dst, IrTy::Bool)?,
             // A reference where `null` could stand.
+            Inst::As { dst, src, .. } => {
+                self.ty(*src)?;
+                if !matches!(self.ty(*dst)?, IrTy::Opt(_)) {
+                    return Err(format!("%{dst} is not nullable"));
+                }
+            }
+            // An object as one of a class above it.
+            Inst::Upcast { dst, src }
+                if matches!(self.ty(*src)?, IrTy::Struct(_))
+                    && matches!(self.ty(*dst)?, IrTy::Struct(_)) => {}
             Inst::Upcast { dst, .. } if matches!(self.ty(*dst)?, IrTy::Opt(_)) => {}
             Inst::Upcast { dst, src } => {
                 if !matches!(self.ty(*src)?, IrTy::Struct(_) | IrTy::Enum(_)) {
@@ -216,7 +226,7 @@ impl Checker<'_> {
                 let Some(&recv) = args.first() else {
                     return Err(format!("call.dyn {method} without a receiver"));
                 };
-                if !matches!(self.ty(recv)?, IrTy::Iface(_)) {
+                if !matches!(self.ty(recv)?, IrTy::Iface(_) | IrTy::Struct(_)) {
                     return Err(format!("%{recv} is not an interface"));
                 }
                 for a in args.iter() {

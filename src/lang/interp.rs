@@ -230,10 +230,8 @@ pub fn elaborate_call(
 
 /// Method functions by (receiver type, method name): a method's first parameter is `this`.
 pub fn method_table(p: &Program) -> HashMap<(Ty, &str), &FnDecl> {
-    p.fns
-        .iter()
-        .filter_map(|f| Some(((f.params.first()?.ty, f.method.as_deref()?), f)))
-        .collect()
+    let table = p.dispatch();
+    table.into_iter().map(|(k, i)| (k, &p.fns[i])).collect()
 }
 
 /// The run-time type of a struct or enum value, which picks the method an interface call runs.
@@ -508,6 +506,15 @@ impl<'p> Interp<'p, '_> {
             ExprKind::Inout { expr } => self.expr(c, f, expr),
             ExprKind::Lambda { .. } => Err(machine::internal(e.span)),
             ExprKind::Null => Ok(Value::Unit),
+            ExprKind::Is { expr, ty, bind } => {
+                let v = self.expr(c, f, expr)?;
+                let yes = self.m.layouts().is(&v, *ty);
+                if let Some(p) = bind {
+                    let scanned = f.set(&p.name, if yes { v } else { Value::Unit });
+                    self.m.charge(scanned, p.span)?;
+                }
+                Ok(Value::Bool(yes))
+            }
             ExprKind::NonNull { expr } => machine::non_null(self.expr(c, f, expr)?, e.span),
         }
     }
@@ -784,7 +791,7 @@ impl<'p> Interp<'p, '_> {
         span: Span,
     ) -> R<Value> {
         let v = self.expr(c, f, expr)?;
-        machine::cast(*ty, v, span)
+        self.m.cast(*ty, v, span)
     }
 
     fn unary(

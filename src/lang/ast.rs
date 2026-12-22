@@ -450,6 +450,93 @@ impl Program {
     /// `Vec2` becomes `Vec2.len` with a first parameter `this` of the type (`Box<T>` for a generic
     /// type, whose parameters the method shares). Linking and the IDE call this once the bodies
     /// are final; later passes see methods only through `FnDecl::method`.
+    /// The classes above each class, nearest first; empty for one whose parents form a cycle or
+    /// are not ordinary classes (the checker reports those).
+    pub fn ancestors(&self) -> HashMap<Ty, Vec<Ty>> {
+        let parents: HashMap<Ty, Ty> = self
+            .structs
+            .iter()
+            .filter(|s| s.class && s.params.is_empty())
+            .map(|s| {
+                let t = Ty::struct_named(&s.name.name);
+                (t, s.parent.map_or(t, |(p, _)| p))
+            })
+            .collect();
+        let mut out = HashMap::new();
+        for (&t, &p) in &parents {
+            let (mut above, mut at) = (Vec::new(), (t, p));
+            while at.0 != at.1 {
+                let Some(&next) = parents.get(&at.1) else {
+                    above.clear();
+                    break;
+                };
+                if at.1 == t || above.contains(&at.1) {
+                    above.clear();
+                    break;
+                }
+                above.push(at.1);
+                at = (at.1, next);
+            }
+            out.insert(t, above);
+        }
+        out
+    }
+
+    /// Gives every class the fields and interfaces of the classes above it, their fields first:
+    /// a field has the same index in an object of a class and of the classes below it.
+    pub fn inherit(&mut self) {
+        let above = self.ancestors();
+        if above.values().all(Vec::is_empty) {
+            return;
+        }
+        type Own = (Vec<Field>, Vec<(Ty, Span)>);
+        let own: HashMap<Ty, Own> = self
+            .structs
+            .iter()
+            .map(|s| {
+                let t = Ty::struct_named(&s.name.name);
+                (t, (s.fields.clone(), s.implements.clone()))
+            })
+            .collect();
+        for s in &mut self.structs {
+            let Some(list) = above.get(&Ty::struct_named(&s.name.name)) else {
+                continue;
+            };
+            for a in list {
+                let (fields, ifaces) = &own[a];
+                s.fields.splice(0..0, fields.iter().cloned());
+                for i in ifaces {
+                    if !s.implements.iter().any(|(t, _)| *t == i.0) {
+                        s.implements.push(*i);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The method a call runs on an object of each type: its own or the nearest class's above.
+    pub fn dispatch(&self) -> HashMap<(Ty, &str), usize> {
+        let mut own: HashMap<Ty, Vec<(&str, usize)>> = HashMap::new();
+        for (i, f) in self.fns.iter().enumerate() {
+            if let (Some(m), Some(this)) = (f.method.as_deref(), f.params.first()) {
+                own.entry(this.ty).or_default().push((m, i));
+            }
+        }
+        let above = self.ancestors();
+        let mut out = HashMap::new();
+        for (&t, ms) in &own {
+            out.extend(ms.iter().map(|&(m, i)| ((t, m), i)));
+        }
+        for (&t, list) in &above {
+            for a in list {
+                for &(m, i) in own.get(a).into_iter().flatten() {
+                    out.entry((t, m)).or_insert(i);
+                }
+            }
+        }
+        out
+    }
+
     pub fn lift_methods(&mut self) {
         let mut lifted = Vec::new();
         let owners = self
@@ -552,6 +639,8 @@ pub struct StructDecl {
     pub class: bool,
     // Type parameters (`<A, B>`), empty for an ordinary struct.
     pub params: Vec<Ident>,
+    // `extends Entity`, for a class: `Program::inherit` puts what it has before the class's own.
+    pub parent: Option<(Ty, Span)>,
     // `implements Shape, Ordered<Money>`: the interfaces and where each is written.
     pub implements: Vec<(Ty, Span)>,
     pub fields: Vec<Field>,
@@ -869,6 +958,13 @@ pub enum ExprKind {
     NewStruct {
         ty: Ty,
         args: Vec<Expr>,
+    },
+    // `x instanceof Player p`: whether the object is one. `p` is then the object, else `null`;
+    // the parser declares it before the statement.
+    Is {
+        expr: Box<Expr>,
+        ty: Ty,
+        bind: Option<Ident>,
     },
     // `null`, and `x!`: the value of a `T?`, which must not be `null` (`Q0423`).
     Null,

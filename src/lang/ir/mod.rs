@@ -173,6 +173,12 @@ pub enum Inst {
         src: Reg,
         span: Span,
     },
+    // The object if it is a `ty`, else `null`.
+    As {
+        dst: Reg,
+        src: Reg,
+        ty: Ty,
+    },
     Same {
         op: BinOp,
         dst: Reg,
@@ -652,6 +658,7 @@ impl Func {
             Inst::Widen { dst, src } => format!("{} = widen {}", r(*dst), r(*src)),
             Inst::Null { dst } => format!("{} = null", r(*dst)),
             Inst::NonNull { dst, src, .. } => format!("{} = nonnull {}", r(*dst), r(*src)),
+            Inst::As { dst, src, ty } => format!("{} = as {} {}", r(*dst), ty.name(), r(*src)),
             Inst::Same { op, dst, a, b } => {
                 format!("{} = {} {}, {}", r(*dst), op_name(*op), r(*a), r(*b))
             }

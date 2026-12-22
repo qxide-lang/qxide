@@ -214,6 +214,11 @@ impl<'m> Exec<'m, '_, '_> {
                 let v = machine::non_null(fr.get(*src), *span)?;
                 fr.set(*dst, v);
             }
+            Inst::As { dst, src, ty } => {
+                let v = fr.get(*src);
+                let yes = self.m.layouts().is(&v, *ty);
+                fr.set(*dst, if yes { v } else { Value::Unit });
+            }
             Inst::Same { op, dst, a, b } => {
                 let v = machine::same(*op, &fr.get(*a), &fr.get(*b));
                 fr.set(*dst, v);
@@ -273,7 +278,7 @@ impl<'m> Exec<'m, '_, '_> {
                 fr.set(*dst, v);
             }
             Inst::Cast { ty, dst, src, span } => {
-                let v = machine::cast(*ty, fr.get(*src), *span)?;
+                let v = self.m.cast(*ty, fr.get(*src), *span)?;
                 fr.set(*dst, v);
             }
             Inst::View {

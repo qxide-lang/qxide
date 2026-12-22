@@ -139,6 +139,8 @@ struct EnumLayout {
 pub struct Layouts {
     map: HashMap<TyId, Layout>,
     enums: HashMap<TyId, EnumLayout>,
+    // The classes above each type and the interfaces it implements.
+    above: HashMap<Ty, Vec<Ty>>,
 }
 
 impl Layouts {
@@ -166,7 +168,33 @@ impl Layouts {
                 });
             }
         }
-        Rc::new(Layouts { map, enums })
+        let mut above = p.ancestors();
+        let owners = p
+            .structs
+            .iter()
+            .map(|s| (Ty::struct_named(&s.name.name), &s.implements));
+        let enums_of = p
+            .enums
+            .iter()
+            .map(|e| (Ty::enum_named(&e.name.name), &e.implements));
+        for (t, ifaces) in owners.chain(enums_of) {
+            above
+                .entry(t)
+                .or_default()
+                .extend(ifaces.iter().map(|i| i.0));
+        }
+        Rc::new(Layouts { map, enums, above })
+    }
+
+    /// `v instanceof want`; `null` is nothing.
+    pub fn is(&self, v: &Value, want: Ty) -> bool {
+        super::interp::dyn_type(v).is_some_and(|t| {
+            t == want
+                || self
+                    .above
+                    .get(&t)
+                    .is_some_and(|above| above.contains(&want))
+        })
     }
 
     /// Tag and payload types of variant `name` of enum type `ty`.

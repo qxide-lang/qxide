@@ -444,6 +444,7 @@ impl Scopes {
             ExprKind::Field { recv, .. }
             | ExprKind::Try { expr: recv, .. }
             | ExprKind::NonNull { expr: recv }
+            | ExprKind::Is { expr: recv, .. }
             | ExprKind::Inout { expr: recv } => self.expr(recv),
             ExprKind::Null => {}
             // The names in a lambda are not indexed yet.
@@ -502,6 +503,7 @@ fn import_prefix(segments: &[String]) -> String {
 
 fn parse(src: &str) -> Option<Program> {
     let mut p = parser::parse(lexer::lex(src).ok()?).ok()?;
+    p.inherit();
     p.lift_methods();
     Some(p)
 }
