@@ -38,6 +38,14 @@ pub fn null_value() -> String {
     "this value is `null`".into()
 }
 
+pub fn store_to_copy(ty: &str) -> String {
+    format!("this changes a copy: `{ty}` is a struct, and the value here is not kept")
+}
+
+pub fn help_store_to_copy() -> String {
+    "store through the index (`xs[i].f = v`), or change a variable and store it back, or declare the type as a `class`".into()
+}
+
 pub fn bad_parent(ty: &str) -> String {
     format!("`{ty}` cannot be extended: a class extends one class without type parameters")
 }

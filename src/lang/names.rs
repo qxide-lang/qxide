@@ -217,6 +217,7 @@ fn expr(e: &mut Expr, r: Visit<'_>) {
         | ExprKind::Try { expr: recv, .. }
         | ExprKind::NonNull { expr: recv }
         | ExprKind::Is { expr: recv, .. }
+        | ExprKind::Copy { expr: recv, .. }
         | ExprKind::Inout { expr: recv } => expr(recv, r),
         ExprKind::Null => {}
         ExprKind::Lambda { body, .. } => block(body, r),

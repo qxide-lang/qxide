@@ -163,12 +163,17 @@ fn lambda(e: &mut Expr, lambdas: &Lambdas, home: &Home, out: &mut Vec<StructDecl
         modern: home.modern,
         constant: false,
     };
-    let args = l.captures.iter().map(|(n, _, span)| Expr {
-        kind: ExprKind::Var(n.clone()),
-        span: *span,
+    // A captured value struct is a copy.
+    let args = l.captures.iter().map(|(n, ty, span)| {
+        let var = Expr {
+            kind: ExprKind::Var(n.clone()),
+            span: *span,
+        };
+        super::copies::copy(var, *ty)
     });
     let args: Vec<Expr> = args.collect();
     out.push(StructDecl {
+        value: false,
         parent: None,
         name,
         class: false,

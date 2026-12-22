@@ -445,6 +445,7 @@ impl Scopes {
             | ExprKind::Try { expr: recv, .. }
             | ExprKind::NonNull { expr: recv }
             | ExprKind::Is { expr: recv, .. }
+            | ExprKind::Copy { expr: recv, .. }
             | ExprKind::Inout { expr: recv } => self.expr(recv),
             ExprKind::Null => {}
             // The names in a lambda are not indexed yet.

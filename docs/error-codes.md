@@ -1227,6 +1227,34 @@ class Animal { int power() { return 1; } }
 class Dog extends Animal { int power() { return 2; } }
 ```
 
+## Q0238: a store that changes only a copy
+
+With `--experimental classes` a `struct` is a value: a function returns a copy, and so do `list.get(i)` and `map.getOrDefault(k, v)`. The variable of `for p in ps` is a copy too. Changing a field of such a copy would have no effect.
+
+Erroneous code example:
+
+```java
+struct Point { int x; int y; }
+
+void main() {
+    List<Point> ps = new List<Point>();
+    ps.add(new Point(1, 2));
+    ps.get(0).x = 5;  // error[Q0238]
+}
+```
+
+`ps[0].x = 5` stores in the list itself. Or change a variable and store it back.
+
+```java
+void main() {
+    List<Point> ps = new List<Point>();
+    ps.add(new Point(1, 2));
+    Point p = ps.get(0);
+    p.x = 5;
+    ps.set(0, p);
+}
+```
+
 ## Q0301: use of a consumed qubit
 
 A `Qubit` was used after it had already been consumed by being measured, discarded, or moved. In `.qx`, qubits have linear types checked at compile time, so once a qubit is consumed it is no longer available for further operations. This prevents a program from applying gates or other operations to a qubit whose quantum state has already been measured, discarded, or transferred.

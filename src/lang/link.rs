@@ -925,6 +925,7 @@ impl Linker<'_> {
             | ExprKind::Try { expr: recv, .. }
             | ExprKind::NonNull { expr: recv }
             | ExprKind::Is { expr: recv, .. }
+            | ExprKind::Copy { expr: recv, .. }
             | ExprKind::Inout { expr: recv } => self.rewrite_expr(scope, recv),
             ExprKind::Null => {}
             ExprKind::Lambda { body, .. } => self.rewrite_block(scope, body),

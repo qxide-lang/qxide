@@ -9,6 +9,7 @@ mod check;
 pub mod command;
 mod compound;
 mod constants;
+mod copies;
 mod diag;
 // `qxide doc`: the CLI only.
 #[allow(dead_code)]
@@ -187,6 +188,7 @@ fn front_in_edition(
         let _modern = numbers::lower(&mut program, &mut inferred.numbers);
         constants::inline(&mut program, &inferred.consts).map_err(|d| vec![d])?;
         nulls::lower(&mut program, &inferred);
+        copies::mark(&mut program, &inferred.copies);
         lambdas::lift(&mut program, &inferred.lambdas);
         let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
         // An instance such as `Wrap<Shape>` may reach itself through an interface.

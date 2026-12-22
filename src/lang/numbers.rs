@@ -384,6 +384,7 @@ impl Lower<'_> {
             | ExprKind::Try { expr: x, .. }
             | ExprKind::NonNull { expr: x }
             | ExprKind::Is { expr: x, .. }
+            | ExprKind::Copy { expr: x, .. }
             | ExprKind::Inout { expr: x } => self.expr(x),
             ExprKind::Null => {}
             ExprKind::Lambda { body, .. } => self.block(body),

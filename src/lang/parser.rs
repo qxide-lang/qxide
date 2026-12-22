@@ -917,6 +917,7 @@ impl Parser {
         Ok(StructDecl {
             name,
             class,
+            value: !class && features::modern() && features::classes(),
             params,
             parent,
             implements,

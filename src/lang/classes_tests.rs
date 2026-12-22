@@ -247,3 +247,95 @@ void main() {{ Gate g = new Spin(1); Qubit q = qubit(); Qubit p = qubit(); Bit b
     ));
     assert!(bad.contains("Q0314"), "{bad}");
 }
+
+// Every way a stored struct reaches a second place. Each case changes one of the two and returns
+// the other: `1` everywhere, as in C#. The same program with `class` shares the object.
+const VALUES: &str = "interface Reads { int read(); }
+KIND V implements Reads { int n; int read() { return this.n; } void inc() { this.n += 1; } V self() { return this; } }
+KIND Box2 { V v; int k; }
+KIND Pair2<A, B> { A a; B b; }
+class Holder { V v; }
+enum Opt2 { Some2(V v), None2 }
+V made() { return new V(1); }
+void change(V v) { v.n = 9; }
+V back(V v) { return v; }
+<T> T same(T t) { return t; }
+<T> List<T> twice(T t) { List<T> l = new List(); l.add(t); l.add(t); return l; }
+int var_() { V a = made(); V b = a; b.n = 9; return a.n; }
+int assign() { V a = made(); V b = made(); b = a; b.n = 9; return a.n; }
+int arg() { V a = made(); change(a); return a.n; }
+int ret() { V a = made(); V b = back(a); b.n = 9; return a.n; }
+int this_() { V a = made(); V b = a.self(); b.n = 9; return a.n; }
+int field() { V a = made(); Box2 b = new Box2(a, 0); b.v.n = 9; return a.n; }
+int fieldSet() { V a = made(); Box2 b = new Box2(made(), 0); b.v = a; a.n = 9; return b.v.n; }
+int fieldGet() { Box2 b = new Box2(made(), 0); V a = b.v; a.n = 9; return b.v.n; }
+int nested() { Box2 b = new Box2(made(), 0); Box2 c = b; c.v.n = 9; return b.v.n; }
+int inClass() { V a = made(); Holder h = new Holder(a); h.v.n = 9; return a.n; }
+int elem() { V a = made(); V[] xs = {a, a}; xs[0].n = 9; return xs[1].n; }
+int elemSet() { V[] xs = new V[2]; xs[0] = made(); xs[1] = xs[0]; xs[0].n = 9; return xs[1].n; }
+int elemGet() { V[] xs = {made()}; V a = xs[0]; a.n = 9; return xs[0].n; }
+int each() { V[] xs = {made()}; for x in xs { V y = x; y.n = 9; } return xs[0].n; }
+int listAdd() { V a = made(); List<V> l = new List<V>(); l.add(a); a.n = 9; return l.get(0).n; }
+int listGet() { List<V> l = new List<V>(); l.add(made()); V a = l.get(0); a.n = 9; return l[0].n; }
+int listEach() { List<V> l = new List<V>(); l.add(made()); for x in l { V y = x; y.n = 9; } return l[0].n; }
+int toArray() { List<V> l = new List<V>(); l.add(made()); V[] xs = l.toArray(); xs[0].n = 9; return l[0].n; }
+int map() { V a = made(); Map<String, V> m = new Map(); m.put(\"k\", a); a.n = 9; return m.getOrDefault(\"k\", a).n; }
+int mapGet() { Map<String, V> m = new Map(); m.put(\"k\", made()); match m.get(\"k\") { Some(v) => { v.n = 9; } None => { } } return m.getOrDefault(\"k\", made()).n; }
+int mapValues() { Map<String, V> m = new Map(); m.put(\"k\", made()); V[] xs = m.values(); xs[0].n = 9; return m.getOrDefault(\"k\", made()).n; }
+int payload() { V a = made(); Opt2 o = Opt2.Some2(a); a.n = 9; match o { Some2(v) => { return v.n; } None2 => { return 0; } } }
+int bound() { Opt2 o = Opt2.Some2(made()); match o { Some2(v) => { v.n = 9; } None2 => { } } match o { Some2(v) => { return v.n; } None2 => { return 0; } } }
+int iface() { V a = made(); Reads r = a; a.n = 9; return r.read(); }
+int unboxed() { V a = made(); Reads r = a; V b = (V) r; b.n = 9; return r.read(); }
+int lambda() { V a = made(); Reads r = () -> a.n; a.n = 9; return r.read(); }
+int generic() { V a = made(); V b = same(a); b.n = 9; return a.n; }
+int genericTwice() { List<V> l = twice(made()); l[0].n = 9; return l[1].n; }
+int genericPair() { V a = made(); Pair2<V, int> p = new Pair2(a, 1); Pair2<V, int> q = p; q.a.n = 9; return p.a.n; }
+int filled() { V a = made(); V[] xs = fill(2, i -> a); xs[0].n = 9; return xs[1].n; }
+int orElse() { V a = made(); Option<V> none = Option.None; V b = none.orElse(a); b.n = 9; return a.n; }
+void main() {
+    println(\"{} {} {} {} {} {} {} {} {} {}\", var_(), assign(), arg(), ret(), this_(), field(), fieldSet(), fieldGet(), nested(), inClass());
+    println(\"{} {} {} {} {} {} {} {} {} {}\", elem(), elemSet(), elemGet(), each(), listAdd(), listGet(), listEach(), toArray(), map(), mapGet());
+    println(\"{} {} {} {} {} {} {} {} {} {} {}\", mapValues(), payload(), bound(), iface(), unboxed(), lambda(), generic(), genericTwice(), genericPair(), filled(), orElse());
+}";
+
+#[test]
+fn structs_are_values_and_classes_are_not() {
+    let out = run(&VALUES.replace("KIND", "struct"));
+    let ones = |n: usize| vec!["1"; n].join(" ");
+    for line in [ones(10), ones(11)] {
+        assert!(out.contains(&line), "{out}");
+    }
+    assert!(!out.contains('9'), "{out}");
+    let shared = run(&VALUES
+        .replace("KIND", "class")
+        .replace("new V[2]", "fill(2, i -> made())"));
+    let nines = ["9"; 10].join(" ");
+    assert_eq!(shared.matches(&nines).count(), 3, "{shared}");
+}
+
+// Paths go through a struct without copying it.
+#[test]
+fn stores_reach_the_struct_in_place() {
+    prints(
+        "struct V { int n; void inc() { this.n += 1; } } struct B { V v; } class H { B b; V[] vs; }
+int go() {
+    H h = new H(new B(new V(1)), new V[2]); h.b.v.n = 5; h.b.v.inc(); h.vs[1].n = 7; h.vs[1].inc(); h.b.v.n += h.vs[1].n;
+    List<V> l = new List<V>(); l.add(new V(1)); l[0].n = 3; l[0].inc();
+    return h.b.v.n * 100 + h.vs[1].n * 10 + l[0].n + h.vs[0].n;
+}
+void main() { println(\"{}\", go()); }",
+        &["1484"],
+    );
+    reports(
+        "struct V { int n; } struct B { V v; } class C { V v; } V f() { return new V(1); } C c() { return new C(new V(1)); }",
+        &[
+            ("f().n = 2;", "Q0238"),
+            ("List<B> l = new List<B>(); l.add(new B(f())); l.get(0).v.n = 2;", "Q0238"),
+            ("c().v.n = 2; println(\"ok{}\", 1);", "ok1"),
+            ("V[] vs = {f()}; for v in vs { v.n = 2; }", "Q0238"),
+            ("List<B> l = new List<B>(); for b in l { b.v.n = 2; }", "Q0238"),
+            ("C[] cs = {c()}; for x in cs { x.v.n = 2; } println(\"ok{}\", cs[0].v.n);", "ok2"),
+            ("V? v = null;", "Q0236"),
+        ],
+    );
+}

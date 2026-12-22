@@ -40,6 +40,9 @@ struct Mono<'a> {
     // `new T[n]` in generic code, as (span, element type after substitution): checked once all
     // instances exist, since an interface element type has no default value.
     defaults: Vec<(Span, Ty)>,
+    // The value structs (generic ones by their base), and the types whose copy function is used.
+    values: HashSet<Ty>,
+    copied: Vec<Ty>,
 }
 
 pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
@@ -67,6 +70,8 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         p.structs.into_iter().partition(|s| !s.params.is_empty());
     let (gen_enums, enums): (Vec<EnumDecl>, Vec<EnumDecl>) =
         p.enums.into_iter().partition(|e| !e.params.is_empty());
+    let values = gen_structs.iter().chain(&structs).filter(|s| s.value);
+    let values = values.map(|s| Ty::struct_named(&s.name.name)).collect();
     let mut m = Mono {
         inferred,
         gen_fns: gen_fns
@@ -89,6 +94,8 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         count: 0,
         methods_of,
         defaults: Vec::new(),
+        values,
+        copied: Vec::new(),
     };
     // Concrete declarations may use instances too (`struct S { Pair<int, int> p; }`).
     let none = Subst::new();
@@ -128,6 +135,18 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         out.push(f);
     }
     m.check_defaults()?;
+    if !m.copied.is_empty() {
+        let decls = m.structs.iter();
+        let decls: HashMap<Ty, StructDecl> = decls
+            .map(|s| (Ty::struct_named(&s.name.name), s.clone()))
+            .collect();
+        let mut done = HashSet::new();
+        while let Some(t) = m.copied.pop() {
+            if done.insert(t) {
+                out.extend(super::copies::function(t, &decls, &mut m.copied));
+            }
+        }
+    }
     Ok(Program {
         consts: Default::default(),
         imports: p.imports,
@@ -506,6 +525,32 @@ impl Mono<'_> {
                 self.exprs(elems, map)
             }
             ExprKind::NonNull { expr } | ExprKind::Inout { expr } => self.expr(expr, map),
+            ExprKind::Copy { ty, expr } => {
+                let t = self.ty(*ty, map, e.span)?;
+                self.expr(expr, map)?;
+                let inner = std::mem::replace(
+                    &mut **expr,
+                    Expr {
+                        kind: ExprKind::Null,
+                        span: e.span,
+                    },
+                );
+                let s = t.elem().unwrap_or(t);
+                let base = s.generic_args().map_or(s, |(b, _)| b);
+                if self.values.contains(&base) {
+                    self.copied.push(t);
+                    e.kind = ExprKind::Call {
+                        name: Ident {
+                            name: super::copies::name(t),
+                            span: e.span,
+                        },
+                        args: vec![inner],
+                    };
+                } else {
+                    *e = inner;
+                }
+                Ok(())
+            }
             ExprKind::Is { expr, ty, .. } => {
                 *ty = self.ty(*ty, map, e.span)?;
                 self.expr(expr, map)

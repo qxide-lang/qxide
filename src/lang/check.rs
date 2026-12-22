@@ -118,6 +118,8 @@ pub struct Inferred {
     pub lambdas: lambdas::Lambdas,
     /// Uses of `T?` variables that cannot be `null` there, by span.
     pub nonnull: HashSet<(usize, usize)>,
+    /// Reads of stored values that a value struct may need a copy of.
+    pub copies: super::copies::Copies,
 }
 
 fn key(s: Span) -> (usize, usize) {
@@ -374,6 +376,7 @@ fn scan_expr(e: &Expr, out: &mut Scan) {
         | ExprKind::Try { expr: recv, .. }
         | ExprKind::NonNull { expr: recv }
         | ExprKind::Is { expr: recv, .. }
+        | ExprKind::Copy { expr: recv, .. }
         | ExprKind::Inout { expr: recv } => scan_expr(recv, out),
         ExprKind::Null => {}
         ExprKind::Lambda { body, .. } => {
@@ -455,10 +458,14 @@ struct Checker {
     narrow: HashSet<usize>,
     // `class` types (generic ones by their base).
     classes: HashSet<Ty>,
+    // Value structs (generic ones by their base).
+    values: HashSet<Ty>,
     // The classes above each class, nearest first.
     above: HashMap<Ty, Vec<Ty>>,
     // Variables an `instanceof` declares.
     patterns: HashSet<usize>,
+    // The variables of `for x in xs`.
+    each: HashSet<usize>,
     // The type expected of the call being checked.
     ret_hint: Option<Ty>,
     captured: Vec<(usize, Span)>,
@@ -557,8 +564,10 @@ impl Checker {
             key_structs: None,
             narrow: HashSet::new(),
             classes: HashSet::new(),
+            values: HashSet::new(),
             above: HashMap::new(),
             patterns: HashSet::new(),
+            each: HashSet::new(),
             ret_hint: None,
             captured: Vec::new(),
             assigned: HashSet::new(),
@@ -637,6 +646,9 @@ impl Checker {
             let ty = Ty::struct_named(&s.name.name);
             if s.class {
                 self.classes.insert(ty);
+            }
+            if s.value {
+                self.values.insert(ty);
             }
             if !names.insert(s.name.name.as_str()) {
                 self.err(
@@ -875,6 +887,40 @@ impl Checker {
         }
         let (a, b) = (l.opt().unwrap_or(l), r.opt().unwrap_or(r));
         a == Ty::Error || b == Ty::Error || self.implements(a, b) || self.implements(b, a)
+    }
+
+    fn is_value(&self, t: Ty) -> bool {
+        let base = t.generic_args().map_or(t, |(b, _)| b);
+        matches!(t, Ty::Struct(_)) && self.values.contains(&base)
+    }
+
+    // Records that `e`, of type `ty`, reads something stored, if `t` may be a value struct.
+    fn copied(&mut self, e: &Expr, t: Ty, ty: Ty) {
+        if features::classes() && (matches!(t, Ty::Param(_)) || self.is_value(t)) {
+            self.inferred.copies.exprs.insert(numbers::key(e), ty);
+        }
+    }
+
+    // Whether storing to a field of `e` changes only a copy: `f().x = 1`, `xs.get(0).pos.x = 1`,
+    // `for x in xs { x.y = 1; }`.
+    fn is_copy(&self, e: &Expr) -> bool {
+        let mut e = e;
+        loop {
+            // The checker recorded the types of the parts.
+            let t = self.inferred.numbers.exprs.get(&numbers::key(e));
+            if t.is_none_or(|t| !self.is_value(*t)) {
+                return false;
+            }
+            match &e.kind {
+                ExprKind::Field { recv, .. } => e = recv,
+                ExprKind::Index { .. } => return false,
+                // The copy a loop took of an element.
+                ExprKind::Var(n) => {
+                    return self.lookup(n).is_some_and(|id| self.each.contains(&id));
+                }
+                _ => return true,
+            }
+        }
     }
 
     fn is_class(&self, t: Ty) -> bool {
@@ -1492,6 +1538,7 @@ impl Checker {
         self.modern = f.modern;
         self.narrow.clear();
         self.patterns.clear();
+        self.each.clear();
         self.ints.clear();
         features::with_edition(f.modern, || {
             if f.constant {
@@ -1650,6 +1697,10 @@ impl Checker {
         if let Some(v) = &mut self.inferred.values {
             v.vars
                 .insert((v.current, name.span.start, name.span.end), ty);
+        }
+        if features::classes() && (matches!(ty, Ty::Param(_)) || self.is_value(ty)) {
+            let key = (name.span.start, name.span.end);
+            self.inferred.copies.binds.insert(key, ty);
         }
         self.vars.push(Var {
             name: name.name.clone(),
@@ -1884,6 +1935,12 @@ impl Checker {
                         .push(note(decl, msg::note_declared_here()));
                     // Already reported; do not report the leak again at scope end.
                     self.vars[id].state = State::Consumed(name.span);
+                }
+                // `var x = #it0[#i0];`, which starts the body of `for x in xs`.
+                if let ExprKind::Index { base, .. } = &init.kind {
+                    if matches!(&base.kind, ExprKind::Var(n) if n.starts_with("#it")) {
+                        self.each.insert(self.vars.len());
+                    }
                 }
                 // The parser's declaration of an `instanceof` variable.
                 if matches!(init.kind, ExprKind::Null) && init.span == name.span {
@@ -2516,6 +2573,17 @@ impl Checker {
         if let Some(v) = &mut self.inferred.values {
             v.exprs.insert((v.current, e.span.start, e.span.end), t);
         }
+        let stored = matches!(
+            e.kind,
+            ExprKind::Var(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Try { .. }
+                | ExprKind::Cast { .. }
+        );
+        if stored {
+            self.copied(e, t, t);
+        }
         if self.modern {
             self.inferred.numbers.exprs.insert(numbers::key(e), t);
         }
@@ -2526,6 +2594,8 @@ impl Checker {
         // Where `T?` is expected, a new value is a `T`.
         let hint = self.hint.take().map(|t| t.opt().unwrap_or(t));
         match &e.kind {
+            // `copies::mark` runs later.
+            ExprKind::Copy { expr, .. } => self.expr(expr),
             ExprKind::Null => Ty::null(),
             ExprKind::Is { expr, ty, bind } => {
                 let t = self.expr(expr);
@@ -2669,7 +2739,13 @@ impl Checker {
                     return copied;
                 }
                 match t {
-                    Ty::Native(_) => return self.native_method(t, name, args, e.span),
+                    Ty::Native(_) => {
+                        let r = self.native_method(t, name, args, e.span);
+                        // New arrays of the stored elements, or a stored element.
+                        let fresh = matches!(name.name.as_str(), "toArray" | "keys" | "values");
+                        self.copied(e, r.elem().filter(|_| fresh).unwrap_or(r), r);
+                        return r;
+                    }
                     Ty::Struct(_) | Ty::Enum(_) => {
                         return self.user_method(t, recv.span, name, args, e.span)
                     }
@@ -3562,6 +3638,10 @@ impl Checker {
             return;
         }
         let ft = self.field_ty(b, name);
+        if self.modern && self.is_copy(base) {
+            self.err(Code::StoreToCopy, span, msg::store_to_copy(b.name()))
+                .help = Some(msg::help_store_to_copy());
+        }
         if self.modern {
             let slot = numbers::key(&numbers::slot_marker(name));
             self.inferred.numbers.exprs.insert(slot, ft);

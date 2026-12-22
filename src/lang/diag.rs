@@ -90,6 +90,7 @@ codes! {
     BadLambda => "Q0235",
     NullableUse => "Q0236",
     Inheritance => "Q0237",
+    StoreToCopy => "Q0238",
     UseAfterConsume => "Q0301",
     NeverConsumed => "Q0302",
     DuplicateQubit => "Q0303",

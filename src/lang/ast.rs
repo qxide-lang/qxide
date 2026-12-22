@@ -637,6 +637,9 @@ pub struct StructDecl {
     pub name: Ident,
     // `class` of `--experimental classes`: a shared object; its fields may lead back to it.
     pub class: bool,
+    // `struct` of the 2026 edition with `--experimental classes`: a value, copied when it is
+    // stored or passed (src/lang/copies.rs).
+    pub value: bool,
     // Type parameters (`<A, B>`), empty for an ordinary struct.
     pub params: Vec<Ident>,
     // `extends Entity`, for a class: `Program::inherit` puts what it has before the class's own.
@@ -958,6 +961,12 @@ pub enum ExprKind {
     NewStruct {
         ty: Ty,
         args: Vec<Expr>,
+    },
+    // The value of `expr`, of type `ty`, for a second place: a copy of a value struct (and, from
+    // `toArray`, `keys` and `values`, of each element). `mono` removes it.
+    Copy {
+        ty: Ty,
+        expr: Box<Expr>,
     },
     // `x instanceof Player p`: whether the object is one. `p` is then the object, else `null`;
     // the parser declares it before the statement.

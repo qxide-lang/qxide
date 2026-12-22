@@ -1033,6 +1033,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 self.emit(Inst::Null { dst });
                 dst
             }
+            ExprKind::Copy { expr, .. } => self.expr(expr),
             ExprKind::Is { expr, ty, bind } => {
                 let src = self.expr(expr);
                 let object = self.reg(IrTy::of(Ty::opt_of(*ty)));
