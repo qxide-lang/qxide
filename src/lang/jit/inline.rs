@@ -4,7 +4,9 @@
 
 use super::super::ir::{Block, BlockId, Func, FuncId, Inst, Module, Reg, Slot, SlotId, Term};
 use super::super::{diag, msg};
-use super::{defined, read_regs, ref_kind, use_counts, MAX_SSA_REFS, MAX_VALUES};
+use super::{
+    borrowed_loads, defined, owned_refs, read_regs, ref_kind, use_counts, MAX_SSA_REFS, MAX_VALUES,
+};
 
 // What a function may cost, in instructions that do work (`cost`), to be copied into a caller,
 // and what may be copied into one function in total.
@@ -43,14 +45,8 @@ fn cost(f: &Func, id: FuncId) -> Option<usize> {
     (n <= SMALL && !f.host).then_some(n)
 }
 
-// The slots and registers of `f` that own a reference in native code, at most.
 fn refs(f: &Func) -> usize {
-    let slots = f.slots.iter().filter(|s| ref_kind(s.ty).is_some()).count();
-    let regs = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| {
-        !matches!(i, Inst::Load { .. })
-            && defined(i).is_some_and(|r| ref_kind(f.regs[r as usize]).is_some())
-    });
-    slots + regs.count()
+    owned_refs(f, &borrowed_loads(f))
 }
 
 struct Copy<'m> {
@@ -150,6 +146,12 @@ impl Copy<'_> {
                 {
                     if let Some(n) = self.fits(*func) {
                         self.left -= n;
+                        // The loads left out define nothing: their registers own no reference.
+                        for (load, _) in shared.0.iter().flatten() {
+                            if let Some(r) = defined(&b.insts[*load]) {
+                                self.out.regs[(regs + r) as usize] = super::IrTy::Unit;
+                            }
+                        }
                         self.call(*func, *dst, args, *span, &shared.0, slots);
                         continue;
                     }

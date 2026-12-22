@@ -1207,6 +1207,16 @@ fn borrowed_parts(f: &Func, borrowed: &mut [bool]) -> Vec<bool> {
     out
 }
 
+// The slots and registers of `f` that own a count in native code.
+fn owned_refs(f: &Func, borrowed: &[bool]) -> usize {
+    let slots = f.slots.iter().filter(|s| ref_kind(s.ty).is_some());
+    let regs = f.regs.iter().zip(borrowed);
+    slots.count()
+        + regs
+            .filter(|(t, borrowed)| !**borrowed && ref_kind(**t).is_some())
+            .count()
+}
+
 fn borrowed_loads(f: &Func) -> Vec<bool> {
     let n = f.regs.len();
     let mut defs = vec![0u32; n];
@@ -2171,14 +2181,7 @@ impl Gen<'_, '_> {
         self.load_budget();
         let flags = MemFlagsData::trusted();
         self.depth = self.b.ins().load(types::I64, flags, self.ctx, DEPTH);
-        let refs = src
-            .slots
-            .iter()
-            .filter(|s| ref_kind(s.ty).is_some())
-            .count()
-            + (0..src.regs.len())
-                .filter(|&k| !self.borrowed[k] && ref_kind(src.regs[k]).is_some())
-                .count();
+        let refs = owned_refs(src, &self.borrowed);
         if refs > MAX_SSA_REFS {
             self.frame = Some(self.b.create_sized_stack_slot(cl::StackSlotData::new(
                 cl::StackSlotKind::ExplicitSlot,

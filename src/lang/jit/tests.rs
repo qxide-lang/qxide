@@ -1752,8 +1752,14 @@ void main() {
         let all = f.blocks.iter().flat_map(|b| &b.insts);
         all.filter(|i| matches!(i, Inst::Call { .. })).count()
     };
+    for f in ["norm", "half", "at", "one"] {
+        let copied = inline::expand(&m, id(f)).expect("small calls");
+        assert_eq!(calls(&copied), 0, "{f}: {:?}", copied.blocks);
+    }
+    // Copying stops before the references of `work` no longer fit in registers.
     let copied = inline::expand(&m, id("work")).expect("small calls");
-    assert_eq!(calls(&copied), 0, "{:?}", copied.blocks);
+    assert!(calls(&copied) < 4, "{:?}", copied.blocks);
+    assert!(owned_refs(&copied, &borrowed_loads(&copied)) <= MAX_SSA_REFS);
     // A recursive call stays a call, and so does one back into a function being copied.
     assert_eq!(calls(&inline::expand(&m, id("down")).expect("`one`")), 1);
     assert_eq!(calls(&inline::expand(&m, id("even")).expect("`odd`")), 1);
@@ -1761,7 +1767,7 @@ void main() {
 
     let mut jit = Jit::new(&m).expect("Cranelift supports this machine");
     assert!(jit.has(id("work")));
-    assert!(jit.entries[id("add") as usize].is_none());
+    assert!(jit.entries[id("sq") as usize].is_none());
     let arr = Rc::new(RefCell::new(ArrayData::Int(vec![5, 6, 7])));
     let args = |bad| vec![Value::Array(arr.clone()), Value::Int(4), Value::Int(bad)];
     let steps = |n| Limits {
