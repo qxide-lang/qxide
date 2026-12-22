@@ -1147,7 +1147,12 @@ impl<'p, 'a> FnLower<'p, 'a> {
                         self.trap(internal(e.span));
                         return self.reg(IrTy::Unit);
                     };
-                    let mut regs = vec![v];
+                    // An object of a class goes as an interface value, which native code calls.
+                    let object = IrTy::of(Ty::iface_named("#object"));
+                    let mut regs = vec![self.widen_to(v, object)];
+                    if matches!(self.ty(v), IrTy::Iface(_)) {
+                        regs[0] = v;
+                    }
                     for (a, t) in args.iter().zip(params) {
                         let r = self.expr(a);
                         regs.push(self.widen_to(r, IrTy::of(t)));

@@ -226,7 +226,7 @@ impl Checker<'_> {
                 let Some(&recv) = args.first() else {
                     return Err(format!("call.dyn {method} without a receiver"));
                 };
-                if !matches!(self.ty(recv)?, IrTy::Iface(_) | IrTy::Struct(_)) {
+                if !matches!(self.ty(recv)?, IrTy::Iface(_)) {
                     return Err(format!("%{recv} is not an interface"));
                 }
                 for a in args.iter() {
