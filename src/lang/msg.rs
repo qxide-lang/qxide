@@ -203,6 +203,23 @@ pub fn unknown_fn(name: &str) -> String {
     format!("cannot find function `{name}` in this scope")
 }
 
+/// Gates of other quantum languages, written with the ones qxide has.
+pub fn help_missing_gate(name: &str) -> Option<String> {
+    let (call, body) = match name {
+        "y" => ("y(q)", "z(q); x(q);"),
+        "cz" => ("cz(a, b)", "h(b); cx(a, b); h(b);"),
+        "swap" => ("swap(a, b)", "cx(a, b); cx(b, a); cx(a, b);"),
+        "cp" => (
+            "cp(a, b, t)",
+            "rz(a, t / 2.0); rz(b, t / 2.0); cx(a, b); rz(b, -t / 2.0); cx(a, b);",
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "there is no `{name}` gate; `{call}` is the same as `{body}`"
+    ))
+}
+
 pub fn double_negation() -> String {
     "prefix `--` is double negation, not a decrement".into()
 }

@@ -4248,7 +4248,10 @@ impl Checker {
         }
         let known = !self.constant_fns.contains(n);
         let Some(sig) = self.fns.get(n).filter(|_| known) else {
-            self.err(Code::UnknownFn, name.span, msg::unknown_fn(n));
+            let d = self.err(Code::UnknownFn, name.span, msg::unknown_fn(n));
+            if let Some(help) = msg::help_missing_gate(n) {
+                d.help = Some(help);
+            }
             for a in args {
                 self.expr(a);
             }

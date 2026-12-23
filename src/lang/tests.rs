@@ -2911,3 +2911,27 @@ fn smallest_int_literal_follows_a_unary_minus() {
         "void main() {\n    int b = -9223372036854775808;\n}\n"
     );
 }
+
+#[test]
+fn missing_gates_are_explained_with_code_that_works() {
+    for (name, args) in [
+        ("y", "a"),
+        ("cz", "a, b"),
+        ("swap", "a, b"),
+        ("cp", "a, b, t"),
+    ] {
+        let program = |body: &str| {
+            format!(
+                "void main() {{ double t = 0.5; Qubit q = qubit(); Qubit a = qubit(); Qubit b = qubit();
+    {body}
+    discard(q); discard(a); discard(b); }}"
+            )
+        };
+        let call = program(&format!("{name}({args});"));
+        let failed = super::check_input(&super::Input::file("t.qx", &call)).unwrap_err();
+        let help = super::msg::help_missing_gate(name).unwrap();
+        assert!(failed.0.contains(&help), "{}", failed.0);
+        let body = help.split('`').nth(5).unwrap();
+        super::check_input(&super::Input::file("t.qx", &program(body))).unwrap();
+    }
+}
