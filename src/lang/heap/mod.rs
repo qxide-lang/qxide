@@ -33,6 +33,13 @@ pub enum Refs {
     At(Box<[u32]>),
     // Every element is one.
     Elements,
+    // The elements are structs of `size` bytes, each with references at these offsets from its
+    // own start. No engine makes such arrays yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Strided {
+        size: u32,
+        at: Box<[u32]>,
+    },
     // In the Rust value that the word after the header points at.
     Host,
 }
@@ -611,6 +618,20 @@ impl Heap {
                             see(self, word(HEADER + 8 * i));
                         }
                         end - from as usize
+                    }
+                    Refs::Strided { size, at } => {
+                        let from = from as usize;
+                        let end = (from + (CHUNK / at.len().max(1)).max(1)).min(len as usize);
+                        if end < len as usize {
+                            self.gray.push((r, end as u32));
+                        }
+                        for i in from..end {
+                            let elem = HEADER + *size as usize * i;
+                            for o in at.iter() {
+                                see(self, word(elem + *o as usize));
+                            }
+                        }
+                        (end - from) * at.len()
                     }
                     Refs::Host => {
                         let mut n = 0;

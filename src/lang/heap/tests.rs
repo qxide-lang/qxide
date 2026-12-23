@@ -13,6 +13,7 @@ const LEAF: ShapeId = 1; // text or numbers
 const PAIR: ShapeId = 2; // two references, then a number
 const LIST: ShapeId = 3; // elements
 const HOST: ShapeId = 4;
+const PARTS: ShapeId = 5; // elements of a number, then two references
 
 fn heap(least: usize, stress: bool) -> Heap {
     let shapes = vec![
@@ -21,6 +22,10 @@ fn heap(least: usize, stress: bool) -> Heap {
         Refs::At([8, 16].into()),
         Refs::Elements,
         Refs::Host,
+        Refs::Strided {
+            size: 24,
+            at: [8, 16].into(),
+        },
     ];
     Heap::new(shapes, least, stress)
 }
@@ -164,6 +169,47 @@ fn reachable_objects_stay_and_keep_their_contents() {
         assert!(s.held < 24 << 20, "{s:?}");
         let s = random_program(seed + 100, 1500, 0, true);
         assert_eq!(s.cycles, 1500);
+    }
+}
+
+#[test]
+fn references_inside_elements_are_followed() {
+    // None, one, and more than are looked at in one step.
+    for n in [0, 1, CHUNK / 2, CHUNK / 2 + 1, 3 * CHUNK] {
+        let mut h = heap(usize::MAX, false);
+        let parts = h.alloc(PARTS, n as u32, 24 * n);
+        let gone = h.alloc(LEAF, 0, 8);
+        put(&mut h, gone, 0, 7, false);
+        for i in 0..n {
+            // The number looks like a reference and must not count as one.
+            put(&mut h, parts, 3 * i, gone.0, false);
+            for k in 1..3 {
+                let leaf = h.alloc(LEAF, 0, 8);
+                put(&mut h, leaf, 0, (3 * i + k) as u64, false);
+                put(&mut h, parts, 3 * i + k, leaf.0, true);
+            }
+        }
+        let all = |h: &mut Heap| {
+            h.poison();
+            h.stress = true;
+            h.collect(&mut |see| see(parts), &mut std::iter::empty());
+        };
+        all(&mut h);
+        for i in 0..n {
+            for k in 1..3 {
+                let leaf = Ref(get(parts, 3 * i + k));
+                assert_eq!(get(leaf, 0), (3 * i + k) as u64, "{n} elements");
+            }
+        }
+        assert_ne!(get(gone, 0), 7, "{n} elements");
+        // What an element no longer refers to goes, and its neighbours stay.
+        if n > 0 {
+            let (last, first) = (get(parts, 3 * n - 1), get(parts, 1));
+            put(&mut h, parts, 3 * n - 1, 0, true);
+            all(&mut h);
+            assert_ne!(get(Ref(last), 0), (3 * n - 1) as u64);
+            assert_eq!(get(Ref(first), 0), 1);
+        }
     }
 }
 
