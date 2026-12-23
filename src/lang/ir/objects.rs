@@ -510,6 +510,11 @@ impl Objects {
 
     // `op` of two values of which one is a text at least.
     fn text_op(&mut self, m: &mut Machine, op: BinOp, l: &Value, r: &Value, at: Span) -> R<Value> {
+        // Joining two texts, the commonest, needs nothing between them and the new object.
+        if let (BinOp::Add, Some(a), Some(b)) = (op, as_text(l), as_text(r)) {
+            m.charge_text(a.len() + b.len(), at)?;
+            return Ok(Value::Obj(self.text(a, b, at)?));
+        }
         let text = |v| match as_text(v) {
             Some(s) => Ok(Cow::Borrowed(s)),
             None => machine::concat_text(v, at),
