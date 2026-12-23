@@ -51,8 +51,10 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
     let generic = p.fns.iter().any(|f| !f.tparams.is_empty())
         || p.structs.iter().any(|s| !s.params.is_empty())
         || p.enums.iter().any(|e| !e.params.is_empty());
-    // Method calls become calls of their method functions.
-    if !generic && !p.fns.iter().any(|f| f.method.is_some()) {
+    // Method calls become calls of their method functions, and copies of value structs calls of
+    // the functions that make them.
+    let more = p.fns.iter().any(|f| f.method.is_some()) || p.structs.iter().any(|s| s.value);
+    if !generic && !more {
         return Ok(p);
     }
     let mut methods_of: HashMap<Ty, Vec<String>> = HashMap::new();

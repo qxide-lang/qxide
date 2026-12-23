@@ -514,7 +514,8 @@ impl<'p> Interp<'p, '_> {
             ExprKind::Inout { expr } => self.expr(c, f, expr),
             ExprKind::Lambda { .. } => Err(machine::internal(e.span)),
             ExprKind::Null => Ok(Value::Unit),
-            ExprKind::Copy { expr, .. } => self.expr(c, f, expr),
+            // `mono` makes calls of these.
+            ExprKind::Copy { .. } => Err(machine::internal(e.span)),
             ExprKind::Is { expr, ty, bind } => {
                 let v = self.expr(c, f, expr)?;
                 let yes = self.m.layouts().is(&v, *ty);
