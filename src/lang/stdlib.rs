@@ -759,11 +759,18 @@ impl Host for NativeStd {
 /// fallback. `std.log` is discarded.
 pub struct NoEffects {
     pub what: &'static str,
+    /// The arguments of `main(String[] args)`: the circuit may depend on them.
+    pub args: Vec<String>,
 }
 
 impl Host for NoEffects {
-    fn call(&mut self, module: &str, function: &str, _args: Vec<HostValue>) -> StdResult {
+    fn call(&mut self, module: &str, function: &str, args: Vec<HostValue>) -> StdResult {
         match (module, function) {
+            ("process", "arg_count") => Ok(HostValue::Int(self.args.len() as i64)),
+            ("process", "arg") => Ok(usize::try_from(int_arg(&args, 0))
+                .ok()
+                .and_then(|i| self.args.get(i))
+                .map_or(HostValue::Unit, |a| HostValue::Str(a.clone()))),
             ("log", _) => Ok(HostValue::Unit),
             ("time", "currentTimeMillis") => Ok(HostValue::Int(now_millis())),
             ("time", "nowIso") => Ok(HostValue::Str(iso_utc(now_millis()))),

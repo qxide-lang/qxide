@@ -77,7 +77,7 @@ Commands:
   run [FILE] --backend ibm:DEVICE    {}
                                      {}
   check [FILE]                       Check a .qx program for errors without running it
-  qasm [FILE]                        Print the OpenQASM 3 circuit built by a .qx program
+  qasm [FILE] [-- ARGS...]           Print the OpenQASM 3 circuit built by a .qx program
   build [FILE] [-o OUT] [--engine E] [--shots N] [--seed S] [--allow fs|ffi]
                                      {}
   test [FILE|DIR] [--filter TEXT]    {}
@@ -580,7 +580,7 @@ fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let parsed = match (cmd, arg.as_str()) {
-            ("run", "--") => {
+            ("run" | "qasm", "--") => {
                 program_args.extend(rest.by_ref().cloned());
                 Ok(())
             }
@@ -719,10 +719,12 @@ fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
                     line.push('\n');
                     (line, false, 0)
                 }),
-                "qasm" => lang::qasm_input_with(&input, &limits).map(|out| (out, false, 0)),
+                "qasm" => {
+                    lang::qasm_input_with(&input, &limits, program_args).map(|out| (out, false, 0))
+                }
                 _ if backend.is_some() => {
                     let spec = backend.as_deref().unwrap_or_default();
-                    let exported = lang::export_input(&input)?;
+                    let exported = lang::export_input(&input, program_args)?;
                     qpu::provider(spec)
                         .and_then(|p| {
                             qpu::run(&exported, &*p, shots, &settings, &mut qpu::TerminalUi)

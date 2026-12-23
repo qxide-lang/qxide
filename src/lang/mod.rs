@@ -684,20 +684,26 @@ pub fn explain_entries() -> Vec<(String, String)> {
 /// `qxide qasm`: elaborate once and print the OpenQASM 3 of the resulting circuit. Effects are
 /// refused (`std.log` is dropped), so exporting a circuit never writes files.
 pub fn qasm_input(input: &Input) -> Result<String, Failure> {
-    qasm_input_with(input, &Limits::CLI)
+    qasm_input_with(input, &Limits::CLI, Vec::new())
 }
 
 /// `qasm` of a lone file with explicit resource limits.
 #[allow(dead_code)]
 pub fn qasm_with(name: &str, src: &str, limits: &Limits) -> Result<String, Failure> {
-    qasm_input_with(&Input::file(name, src), limits)
+    qasm_input_with(&Input::file(name, src), limits, Vec::new())
 }
 
 /// `qasm_input` with explicit resource limits (the playground passes its own).
 #[allow(dead_code)]
-pub fn qasm_input_with(input: &Input, limits: &Limits) -> Result<String, Failure> {
+/// `args` are those of `main(String[] args)`.
+pub fn qasm_input_with(
+    input: &Input,
+    limits: &Limits,
+    args: Vec<String>,
+) -> Result<String, Failure> {
     let mut host = stdlib::NoEffects {
         what: "`qxide qasm`",
+        args,
     };
     let (map, built) = build_input(input, &mut host, limits);
     let (program, e) = built.map_err(|e| render(&map, &e, limits))?;
@@ -720,10 +726,11 @@ pub struct Exported {
 /// Elaborates once like `qxide qasm` (effects refused) and keeps the output template, so records
 /// measured elsewhere print the same way as simulated shots.
 #[allow(dead_code)]
-pub fn export_input(input: &Input) -> Result<Exported, Failure> {
+pub fn export_input(input: &Input, args: Vec<String>) -> Result<Exported, Failure> {
     let limits = Limits::CLI;
     let mut host = stdlib::NoEffects {
         what: "`qxide run --backend`",
+        args,
     };
     let (map, built) = build_input(input, &mut host, &limits);
     let (program, e) = built.map_err(|e| render(&map, &e, &limits))?;

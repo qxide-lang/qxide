@@ -1608,3 +1608,30 @@ fn closed_stdout_pipe_is_not_a_panic() {
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(out.status.code(), Some(0), "{stderr}");
 }
+
+// A circuit for a paid device must be the one the arguments ask for.
+#[test]
+fn arguments_reach_circuits_that_are_exported() {
+    let dir = std::env::temp_dir().join(format!("qxide-args-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ghz.qx");
+    let src = "void main(String[] args) {
+    int n = 5;
+    if len(args) > 0 { n = args[0].parseInt(); }
+    QReg r = qreg(n); h(r[0]); BitReg c = measure(r);
+}";
+    std::fs::write(&file, src).unwrap();
+    let f = file.to_str().unwrap();
+    let ibm = ["run", f, "--backend", "ibm:ibm_fez", "--dry-run"];
+    for (args, want) in [
+        (vec!["qasm", f], "qubit[5] q;"),
+        (vec!["qasm", f, "--", "3"], "qubit[3] q;"),
+        (ibm.to_vec(), "qubit[5] q;"),
+        ([&ibm[..], &["--", "3"]].concat(), "qubit[3] q;"),
+    ] {
+        let out = qxide(&args);
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(text.contains(want), "{args:?}: {text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

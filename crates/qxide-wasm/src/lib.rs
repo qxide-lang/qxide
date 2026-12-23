@@ -106,7 +106,7 @@ pub fn execute(cmd: Command, name: &str, src: &str, shots: u64, seed: u64) -> Ou
     let mut host = lang::stdlib::LogOnly::default();
     let result = match cmd {
         Command::Check => lang::check_input_with(&input, &LIMITS).map(|()| format!("{name}: ok\n")),
-        Command::Qasm => lang::qasm_input_with(&input, &LIMITS),
+        Command::Qasm => lang::qasm_input_with(&input, &LIMITS, Vec::new()),
         Command::Run => {
             // Same wording as the CLI's own `--shots` validation.
             if shots == 0 {
