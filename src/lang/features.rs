@@ -16,8 +16,8 @@ pub const VALUE_SEMANTICS: &str = "value-semantics";
 /// (docs/design/heap.md). It changes no result, so it goes with every edition and feature.
 pub const OLD_HEAP: &str = "old-heap";
 
-/// Arrays and objects hold value structs themselves, not their addresses, in the `ir` engine
-/// with the traced heap. It changes no result.
+/// Arrays and objects hold value structs themselves, not their addresses, in the `ir`
+/// and `jit` engines with the traced heap. It changes no result.
 pub const FLAT: &str = "flat";
 
 // The traced heap, from when it was not the default. Accepted, and changes nothing.

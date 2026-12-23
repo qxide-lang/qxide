@@ -64,9 +64,7 @@ pub fn run_with(
     let objects = match features::heap() {
         HeapMode::Off => None,
         mode => {
-            // Native code does not know such arrays yet.
-            let flat = features::flat() && native.is_none();
-            let o = Objects::new(&module.layouts, mode, flat);
+            let o = Objects::new(&module.layouts, mode, features::flat());
             Some(o.ok_or_else(|| internal(Span::default()))?)
         }
     };

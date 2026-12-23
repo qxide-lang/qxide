@@ -1153,6 +1153,8 @@ pub fn to_word(o: &Objects, layouts: &Layouts, v: Value, t: IrTy) -> Option<u64>
         (Value::Int(n), IrTy::I64) => *n as u64,
         (Value::Double(x), IrTy::F64) => x.to_bits(),
         (Value::Bool(b), IrTy::Bool) => u64::from(*b),
+        // Its fields are where those of an object at that address would be.
+        (Value::Part(p), IrTy::Struct(id)) if p.ty == id => p.owner.0 + u64::from(p.at),
         (Value::Obj(r), _) => {
             let is = |want: Ty| o.dyn_type(&v).is_some_and(|t| layouts.is_type(t, want));
             let ok = match want {
@@ -1163,8 +1165,12 @@ pub fn to_word(o: &Objects, layouts: &Layouts, v: Value, t: IrTy) -> Option<u64>
                     None => o.owned(*r).is_some(),
                 },
                 IrTy::Array(id) => {
-                    let elem = Ty::Array(id).elem().and_then(Kind::of);
-                    elem.is_some() && o.array(&v).map(|(k, _, _)| k) == elem
+                    let elem = Ty::Array(id).elem();
+                    let kind = elem.and_then(Kind::of);
+                    match o.flat(&v) {
+                        Some((_, _, ty, _)) => elem == Some(Ty::Struct(ty)),
+                        None => kind.is_some() && o.array(&v).map(|(k, _, _)| k) == kind,
+                    }
                 }
                 IrTy::Struct(id) => is(Ty::Struct(id)),
                 IrTy::Enum(id) => is(Ty::Enum(id)),
@@ -1187,6 +1193,38 @@ pub fn from_word(w: u64, t: IrTy) -> Value {
         IrTy::Unit => Value::Unit,
         _ if w == 0 => Value::Unit,
         _ => Value::Obj(Ref(w)),
+    }
+}
+
+impl Objects {
+    /// Whether a value struct may be a place and not an object.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn has_places(&self) -> bool {
+        self.shapes.any_flat()
+    }
+
+    /// `from_word` for native code, where the word of a value struct may also be that of a `Part`.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn native_value(&self, w: u64, t: IrTy) -> Value {
+        let IrTy::Struct(ty) = t else {
+            return from_word(w, t);
+        };
+        if w == 0 || !self.shapes.is_flat(ty) {
+            return from_word(w, t);
+        }
+        // The bytes from `w` on hold the struct, so `w` is in the object that owns it, or in the
+        // frame of a function: only a frame of the interpreter would look for its header.
+        let Some(owner) = self.heap.object_at(w) else {
+            let owner = Ref(w);
+            return Value::Part(Part { owner, at: 0, ty });
+        };
+        // SAFETY: `object_at` finds live objects.
+        let shape = unsafe { Heap::header(owner) }.0;
+        if owner.0 == w && self.shapes.type_of(shape) == Some((Ty::Struct(ty), 0)) {
+            return Value::Obj(owner);
+        }
+        let at = (w - owner.0) as u32;
+        Value::Part(Part { owner, at, ty })
     }
 }
 

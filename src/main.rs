@@ -128,7 +128,7 @@ const OLD_HEAP_HELP: &str =
     "Make --engine ir and jit count references instead of collecting garbage (also QXIDE_EXPERIMENTAL)";
 
 const FLAT_HELP: &str =
-    "Store value structs inside arrays and objects with --engine ir (also QXIDE_EXPERIMENTAL)";
+    "Store value structs inside arrays and objects with --engine ir and jit (also QXIDE_EXPERIMENTAL)";
 
 const BACKEND_HELP: &str =
     "Run a .qx program on an IBM quantum computer (prompts before submitting; uses QPU time)";

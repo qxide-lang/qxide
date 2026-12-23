@@ -29,6 +29,7 @@ use super::msg;
 use super::pure;
 use super::stdlib::HostValue;
 
+mod flat;
 mod inline;
 mod layout;
 #[cfg(test)]
@@ -2076,6 +2077,7 @@ impl<'m> Jit<'m> {
             traced,
             traces: self.traced.as_ref(),
             known: std::collections::HashSet::new(),
+            places: flat::Places::default(),
             lens: std::collections::HashMap::new(),
             budget: self.budget,
             steps: Variable::from_u32(0),
@@ -2237,6 +2239,7 @@ struct Gen<'a, 'b> {
     traces: Option<&'a Traces>,
     // References known not to be 0 at this point of the current block, on the traced heap.
     known: std::collections::HashSet<cl::Value>,
+    places: flat::Places,
     // The length of the array in a slot of the traced heap, kept while the slot holds it.
     lens: std::collections::HashMap<u32, Variable>,
     budget: bool,
@@ -2307,6 +2310,9 @@ impl Gen<'_, '_> {
         }
         if self.traced {
             self.plan_lengths();
+            if let Some(t) = self.traces.filter(|t| t.shapes().any_flat()) {
+                self.places = flat::Places::of(self.ir, self.src, t);
+            }
         } else {
             self.plan_cache();
         }
@@ -2741,6 +2747,10 @@ impl Gen<'_, '_> {
                 }
             }
             Inst::Upcast { dst, src: r } => {
+                if self.flat_struct(*r).is_some() {
+                    let x = self.whole(*r)?;
+                    return self.set(*dst, x);
+                }
                 let x = self.get(*r)?;
                 // An object as one of a class above it is the same word.
                 let kind = ref_kind(src.regs[*r as usize]).ok_or("upcast operand")?;
@@ -4449,10 +4459,7 @@ impl Gen<'_, '_> {
             Term::Ret(r) => {
                 if let Some(r) = r {
                     // The caller gets its own count of a returned reference.
-                    let v = self.give(*r)?;
-                    self.b
-                        .ins()
-                        .store(MemFlagsData::trusted(), v, self.ctx, RET);
+                    self.returned(*r)?;
                 }
                 self.release_all(false);
                 self.store_budget();

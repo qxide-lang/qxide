@@ -489,19 +489,23 @@ A? no() { return null; } void main() { BODY }";
 // What the heap did when it ran `src`, which prints `text`: the fewest cycles and the most memory
 // of the engines that use it.
 fn stats_of(src: &str, text: &str) -> Stats {
-    let _heap = features::hold_heap(HeapMode::On);
-    let run = |engine| {
-        objects::STATS.with(|s| s.set(Default::default()));
-        let out = features::with_edition(true, || super::super::edition_tests::on(engine, src));
-        assert!(out.contains(text), "{engine:?}: {out}");
-        objects::STATS.with(|s| s.get())
-    };
-    let (a, b) = (run(Engine::Ir), run(Engine::Jit));
+    let (a, b) = (
+        stats_on(Engine::Ir, src, text),
+        stats_on(Engine::Jit, src, text),
+    );
     Stats {
         cycles: a.cycles.min(b.cycles),
         live: a.live.max(b.live),
         held: a.held.max(b.held),
     }
+}
+
+fn stats_on(engine: Engine, src: &str, text: &str) -> Stats {
+    let _heap = features::hold_heap(HeapMode::On);
+    objects::STATS.with(|s| s.set(Default::default()));
+    let out = features::with_edition(true, || super::super::edition_tests::on(engine, src));
+    assert!(out.contains(text), "{engine:?}: {out}");
+    objects::STATS.with(|s| s.get())
 }
 
 #[test]
@@ -780,5 +784,132 @@ void main() {
     println(\"{} {} {}\", sum, last.s, last.a!.v);
 }",
         "s3999 3999",
+    );
+}
+
+#[test]
+fn places_that_are_kept_become_objects() {
+    let fields: String = (0..20).map(|i| format!("long f{i}; ")).collect();
+    let zeros = vec!["0L"; 20].join(", ");
+    let src = format!(
+        "struct Small {{ byte b; short s; }}
+struct Wide {{ {fields}String name; Small tail; byte end; }}
+struct Name implements Named {{ String s; int n; String name() {{ return this.s + this.n; }} void more() {{ this.n += 1; }} }}
+interface Named {{ String name(); }}
+class Holder {{ Wide wide; Name name; Named any; Holder? next; }}
+enum Kept {{ Nothing, Both(Name n, Wide w, Small s) }}
+Wide wide(int k) {{ Wide w = new Wide({zeros}, \"w\" + k, new Small((byte) k, (short) (k * 300)), (byte) (k + 1)); w.f0 = k; w.f19 = k * 7L; return w; }}
+String text(Wide w) {{ return w.name + \":\" + w.f0 + \":\" + w.f19 + \":\" + w.tail.s + \":\" + w.end; }}
+Named box(Name n) {{ return n; }}
+void keep(List<Name> l, List<Wide> ws, Name n, Wide w) {{ l.add(n); l.set(0, n); ws.add(w); n.more(); w.f0 += 1L; }}
+Name pick(Name a, Name b, boolean first) {{ if first {{ return a; }} return b; }}
+void put(Holder h, Wide[] all, Name[] names, int i) {{ h.wide = all[i]; all[i].f19 = -1L; h.name = names[i]; h.any = names[i]; names[i].more(); all[i] = h.wide; h.wide.tail.b = (byte) 99; }}
+void main() {{
+    Wide[] all = new Wide[4]; Name[] names = new Name[4];
+    for i in 0..4 {{ all[i] = wide(i); names[i] = new Name(\"n\", i); }}
+    Holder h = new Holder(all[1], names[1], names[2], null);
+    List<Name> l = new List<Name>(); List<Wide> ws = new List<Wide>();
+    long sum = 0L;
+    for r in 0..300 {{
+        put(h, all, names, r % 4);
+        keep(l, ws, names[r % 4], all[(r + 1) % 4]); keep(l, ws, h.name, h.wide);
+        Named b = box(names[(r + 2) % 4]); names[(r + 2) % 4].more(); sum += b.name().length();
+        Name p = pick(h.name, names[0], r % 2 == 0); p.more(); sum += p.n + h.name.n;
+        Kept k = Kept.Both(names[3], all[2], all[1].tail); all[2].f0 += 5L; names[3].more();
+        match k {{ Nothing => {{ }} Both(n, w, s) => {{ sum += n.n + w.f0 + s.s; }} }}
+        h = new Holder(all[r % 4], names[r % 4], h.any, h);
+        if r % 50 == 0 {{ h.next = null; l = new List<Name>(); ws = new List<Wide>(); l.add(p); }}
+    }}
+    println(\"{{}} {{}} {{}} {{}}\", sum, l.size(), ws.size(), h.any.name());
+    for i in 0..4 {{ println(\"{{}} {{}}\", text(all[i]), names[i].name()); }}
+    println(\"{{}} {{}} {{}} {{}}\", text(h.wide), h.wide.tail.b, text(ws[ws.size() - 1]), l[l.size() - 1].name());
+}}"
+    );
+    flat_modes(&src, " 99 ");
+}
+
+#[test]
+fn structs_in_a_native_frame_are_values_too() {
+    flat_modes(
+        "class N { int v; }
+struct V { double x; double y; V plus(V o) { return new V(this.x + o.x, this.y + o.y); } void turn() { double t = this.x; this.x = this.y; this.y = t + 1.0; } }
+struct R { N n; String s; V v; int k; }
+class Box { V at; R r; }
+interface Seen { double see(); }
+struct Eye implements Seen { V v; double see() { return this.v.x; } }
+V last(V a, int n) { V best = a; for i in 0..n { V next = best.plus(new V(i, 1.0)); if i % 3 == 0 { best = next; next.x = -1.0; } next.turn(); } return best; }
+V either(V a, V b, int k) { V c = b; if k == 0 { return a; } if k == 1 { return b; } c.x += 1.0; return c; }
+V deep(V a, int k) { V mine = a; mine.x += k; if k == 0 { return mine; } V low = deep(mine, k - 1); mine.y += low.x; return mine; }
+R made(int k) { R r = new R(new N(k), \"r\" + k, new V(k, 0.5), k); R old = r; for i in 0..20 { r = new R(new N(old.n.v + 1), old.s + i % 2, r.v.plus(old.v), i); if i % 5 == 0 { old = r; } int[] waste = new int[40]; waste[0] = i; old.k += waste[0]; } r.s += \"!\"; r.v.x += old.k; return r; }
+void swap(V[] xs, Box b) { V t = xs[0]; xs[0] = xs[1]; xs[1] = b.at; b.at = t; V a = xs[0]; V c = xs[1]; for i in 0..3 { V u = a; a = c; c = u; c.x += i; } xs[0] = a; b.r.v = c; }
+void show(V v) { println(\"{} {}\", v.x, v.y); }
+void main() {
+    show(last(new V(1.0, 2.0), 10)); V p = new V(3.0, 4.0); V q = new V(5.0, 6.0);
+    for k in 0..3 { V e = either(p, q, k); e.y = 0.0; show(e); } show(p); show(q);
+    show(deep(p, 6)); show(p);
+    long sum = 0L; List<R> kept = new List<R>();
+    for i in 0..40 { R r = made(i); kept.add(r); r.n.v += 1; r.v.x = 0.0; sum += r.k + r.s.length(); }
+    for r in kept { sum += r.n.v; } show(kept[7].v); println(\"{} {}\", sum, kept[39].s);
+    V[] xs = {p, q}; Box b = new Box(new V(8.0, 9.0), made(3)); for i in 0..5 { swap(xs, b); } show(xs[0]); show(xs[1]); show(b.at); show(b.r.v);
+    double all = 0.0; for i in 0..30 { V w = new V(i, i * 2.0); Seen s = new Eye(w); Seen t = new Eye(w.plus(w)); w.x = 100.0; all += s.see() + t.see(); } println(\"{}\", all);
+}",
+        "5.0 6.0",
+    );
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn structs_that_stay_in_a_function_are_not_allocated() {
+    let src = "struct V { double x; double y; V plus(V o) { return new V(this.x + o.x, this.y + o.y); } }
+class Body { V at; V by; }
+double run(Body b, V[] xs, int n) { for i in 0..n { V old = b.at; b.at = b.at.plus(b.by); V d = new V(old.y, old.x); xs[i % 4] = d; b.by = xs[(i + 1) % 4]; } return b.at.x; }
+void main() { println(\"{}\", run(new Body(new V(1.0, 2.0), new V(0.5, 0.25)), new V[4], 300000)); }";
+    features::hold_flat(Some(true));
+    let stats = stats_on(Engine::Jit, src, "");
+    features::hold_flat(None);
+    assert_eq!(stats.cycles, 0, "{stats:?}");
+    assert!(stats.held < 4 << 20, "{stats:?}");
+}
+
+#[test]
+fn structs_made_again_do_not_change_older_ones() {
+    flat_modes(
+        "struct V { double x; double y; }
+struct P { V a; V b; String s; }
+struct F { long a; long b; long c; long d; long e; long f; long g; long h; long i; long j; long k; long l; long m; long n; }
+V id(V v) { return v; }
+P flip(P p) { return new P(p.b, p.a, p.s); }
+P grow(P p, int k) { return new P(new V(p.b.x + k, p.a.y), id(p.a), p.s + k); }
+class Node { P p; Node? next; }
+long down(F f, int k) {
+    if k == 0 { return f.a + f.n; }
+    F g = new F(f.b, f.c, f.d, f.e, f.f, f.g, f.h, f.i, f.j, f.k, f.l, f.m, f.n, f.a + 1L);
+    F h = g; h.a += 1L; F i = h; i.b += 1L; F j = i; j.c += 1L;
+    return down(g, k - 1) + h.a % 3L + i.b % 5L + j.c % 7L;
+}
+void show(P p) { println(\"{} {} {} {} {}\", p.a.x, p.a.y, p.b.x, p.b.y, p.s); }
+void main() {
+    P p = new P(new V(1.0, 2.0), new V(3.0, 4.0), \"s\");
+    P prev = p; P best = p; V held = p.a;
+    for i in 0..7 {
+        P now = new P(p.b, p.a, \"n\" + i);
+        if i == 2 { best = now; }
+        if i == 4 { held = now.b; }
+        prev = p; p = now;
+        p = new P(p.b, new V(p.a.x + 1.0, p.b.y), p.s);
+        p = flip(p); p = grow(p, i); p = flip(flip(p));
+    }
+    show(p); show(prev); show(best); println(\"{} {}\", held.x, held.y);
+    Node? all = null; P q = p;
+    for i in 0..500 { all = new Node(q, all); q = grow(flip(q), i % 3); if q.s.length() > 40 { q.s = \"r\" + i; } }
+    int n = 0; double sum = 0.0; int chars = 0; Node? c = all;
+    while c != null { n += 1; sum += c.p.a.x + c.p.b.y; chars += c.p.s.length(); c = c.next; }
+    println(\"{} {} {}\", n, sum, chars);
+    println(\"{}\", down(new F(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L, 13L, 14L), 150));
+    V[] xs = new V[4]; V cur = new V(0.0, 0.0);
+    for i in 0..12 { V old = cur; cur = new V(old.y + 1.0, old.x); xs[i % 4] = cur; if i % 3 == 0 { cur = xs[(i + 3) % 4]; cur.x += 0.5; } if old.x > 3.0 { xs[0] = old; } }
+    for v in xs { println(\"{} {}\", v.x, v.y); } println(\"{} {}\", cur.x, cur.y);
+}",
+        "939",
     );
 }

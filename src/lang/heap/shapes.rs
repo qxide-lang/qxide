@@ -224,6 +224,16 @@ impl Shapes {
         Some(((first + i) as ShapeId, self.flat[i].1))
     }
 
+    /// Whether structs lie inside arrays and objects.
+    pub fn any_flat(&self) -> bool {
+        !self.flat.is_empty()
+    }
+
+    /// Whether structs of type `t` may lie inside other objects.
+    pub fn is_flat(&self, t: TyId) -> bool {
+        self.flat.iter().any(|(id, _)| *id == t)
+    }
+
     /// The type and the size of the structs in an array of shape `s`.
     pub fn flat_elem(&self, s: ShapeId) -> Option<(TyId, usize)> {
         let i = (s as usize).checked_sub(OBJECTS as usize + self.objects.len())?;

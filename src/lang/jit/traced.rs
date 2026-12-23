@@ -10,6 +10,7 @@ use super::super::ir::exec::Traced;
 use super::super::ir::objects::list::{DATA, LEN};
 use super::super::ir::objects::{from_word, to_word};
 use super::super::native::{self, ELEM_BYTES};
+use super::flat::{inline, place_at};
 use super::*;
 
 // The registers a called function has to preserve: native code may keep references in them across
@@ -106,7 +107,19 @@ pub extern "C" fn qx_object(ctx: *mut Ctx, site: u32, ops: *const u64) -> u8 {
         rt.err = Some(internal(s.span));
         return 1;
     }
+    let regs = || words.iter().zip(&s.regs);
+    // What a place is in takes a look at the heap.
+    let places: Vec<(Reg, Value)> = match o.has_places() {
+        true => regs()
+            .filter(|(_, (_, t))| matches!(t, IrTy::Struct(_)))
+            .map(|(w, (r, t))| (*r, o.native_value(*w, *t)))
+            .collect(),
+        false => Vec::new(),
+    };
     let get = |r: Reg| {
+        if let Some((_, v)) = places.iter().find(|(x, _)| *x == r) {
+            return v.clone();
+        }
         let k = s.regs.iter().position(|(x, _)| *x == r);
         k.map_or(Value::Unit, |k| from_word(words[k], s.regs[k].1))
     };
@@ -181,7 +194,8 @@ impl Jit<'_> {
         match f.ret {
             IrTy::Unit => Ok(Value::Unit),
             t if is_ref(t) && ctx.ret == 0 && !nullable(t) => Err(internal(f.span)),
-            t => Ok(from_word(ctx.ret, t)),
+            // SAFETY: the heap of this run.
+            t => Ok(unsafe { &*rt.objects }.native_value(ctx.ret, t)),
         }
     }
 }
@@ -206,11 +220,15 @@ pub struct Traces {
 
 impl Traces {
     pub fn of(m: &Module, mode: HeapMode) -> Option<Traces> {
-        let (shapes, _) = Shapes::of(&m.layouts, false)?;
+        let (shapes, _) = Shapes::of(&m.layouts, features::flat())?;
         Some(Traces {
             shapes,
             inline: mode == HeapMode::On,
         })
+    }
+
+    pub fn shapes(&self) -> &Shapes {
+        &self.shapes
     }
 }
 
@@ -322,6 +340,10 @@ impl Gen<'_, '_> {
                     return Ok(false);
                 };
                 let at = self.element_at(i, *base, *index, t)?;
+                if self.flat_elem(t).is_some() {
+                    self.set_place(*dst, at, 0)?;
+                    return Ok(true);
+                }
                 self.read(*dst, at, t)?;
             }
             Inst::SetIndex {
@@ -338,6 +360,11 @@ impl Gen<'_, '_> {
                     return Ok(false);
                 };
                 let at = self.element_at(i, *base, *index, t)?;
+                if self.flat_elem(t).is_some() {
+                    self.charge(1, vec![(1, *span)]);
+                    self.copy_to(*value, at, false)?;
+                    return Ok(true);
+                }
                 self.write(at, *op, *value, t, *span)?;
             }
             Inst::GetField {
@@ -350,6 +377,10 @@ impl Gen<'_, '_> {
                     return Ok(false);
                 }
                 let w = self.object_in(*recv, i)?;
+                if inline(slot.kind) {
+                    self.set_place(*dst, w, place_at(slot.at))?;
+                    return Ok(true);
+                }
                 let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
                 self.read(*dst, at, t)?;
             }
@@ -367,6 +398,12 @@ impl Gen<'_, '_> {
                     return Ok(false);
                 }
                 let w = self.object_in(*base, i)?;
+                if inline(slot.kind) {
+                    self.charge(1, vec![(1, *span)]);
+                    let to = self.b.ins().iadd_imm_s(w, place_at(slot.at));
+                    self.copy_to(*value, to, false)?;
+                    return Ok(true);
+                }
                 let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
                 self.write(at, *op, *value, t, *span)?;
             }
@@ -386,7 +423,7 @@ impl Gen<'_, '_> {
                     return Ok(false);
                 };
                 let o = self.shapes()?.variant(id, *tag).ok_or("variant shape")?;
-                let (shape, at) = (o.shape, o.slots[*index as usize].at);
+                let (shape, slot) = (o.shape, o.slots[*index as usize]);
                 let w = self.object_in(*src, i)?;
                 let found = self.header(w, 0);
                 let same = self
@@ -394,7 +431,11 @@ impl Gen<'_, '_> {
                     .ins()
                     .icmp_imm_u(IntCC::Equal, found, i64::from(shape));
                 self.leave_unless(same, i)?;
-                let at = self.b.ins().iadd_imm_s(w, i64::from(at));
+                if inline(slot.kind) {
+                    self.set_place(*dst, w, place_at(slot.at))?;
+                    return Ok(true);
+                }
+                let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
                 self.read(*dst, at, t)?;
             }
             Inst::EnumTag { dst, src, .. } => {
@@ -495,13 +536,19 @@ impl Gen<'_, '_> {
         Ok(self.declared(base, Some(f)).zip(slot.copied()))
     }
 
-    // The address of an element, declared `t`, of the array in `base`.
+    // The address of an element, declared `t`, of the array in `base`: its place if the array holds
+    // the structs themselves.
     fn element_at(&mut self, i: &Inst, base: Reg, index: Reg, t: Ty) -> Result<cl::Value, String> {
+        let flat = self.flat_elem(t);
         let size = Kind::of(t).ok_or("element kind")?.size();
         let (w, n) = self.array_in(base, i)?;
         let k = self.get(index)?;
         let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
         self.leave_unless(inside, i)?;
+        if let Some(size) = flat {
+            let off = self.b.ins().imul_imm_s(k, size as i64);
+            return Ok(self.b.ins().iadd(w, off));
+        }
         let shift = i64::from(size.trailing_zeros());
         let off = self.b.ins().ishl_imm_u(k, shift);
         let at = self.b.ins().iadd(w, off);
@@ -614,8 +661,12 @@ impl Gen<'_, '_> {
                 self.b.switch_to_block(fast);
                 let bytes = ELEM_BYTES * STR_BYTE_STEPS;
                 self.charge(1 + bytes, vec![(1, span), (bytes, span)]);
+                let v = self.copied(*value)?;
                 let at = self.slot_at(w, n, t)?;
-                let v = self.get(*value)?;
+                let v = match v {
+                    Some(v) => v,
+                    None => self.get(*value)?,
+                };
                 // The slot is empty: no reference is lost.
                 match number(Kind::of(t).ok_or("element kind")?) {
                     Some(kind) => self.save_kind(at, v, kind, t),
@@ -658,13 +709,12 @@ impl Gen<'_, '_> {
             return self.store_through(at, op, value, (kind, t), span);
         }
         self.charge(1, vec![(1, span)]);
-        let v = self.get(value)?;
+        let v = self.whole(value)?;
         // The deletion barrier: while the heap is marking, it is shown what goes away.
         let flags = MemFlagsData::trusted();
         let (show, store) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(show);
-        let marking = self.b.ins().load(types::I64, flags, self.ctx, MARKING);
-        let marking = self.b.ins().load(types::I8, flags, marking, 0);
+        let marking = self.marking();
         self.b.ins().brif(marking, show, &[], store, &[]);
         self.b.switch_to_block(show);
         let old = self.b.ins().load(types::I64, flags, at, 0);
@@ -673,6 +723,13 @@ impl Gen<'_, '_> {
         self.b.switch_to_block(store);
         self.b.ins().store(flags, v, at, 0);
         Ok(())
+    }
+
+    // Whether the heap is marking.
+    pub fn marking(&mut self) -> cl::Value {
+        let flags = MemFlagsData::trusted();
+        let marking = self.b.ins().load(types::I64, flags, self.ctx, MARKING);
+        self.b.ins().load(types::I8, flags, marking, 0)
     }
 
     // `x instanceof C` and `(C) x`: the object has the shape of `C` or of one of the few below it.
@@ -721,11 +778,29 @@ impl Gen<'_, '_> {
         if steps > 0 {
             self.charge(steps, vec![(steps, span)]);
         }
-        let w = self.allocate(shape, body)?;
-        // Nothing can collect before every field is there.
+        // Nothing can collect between here and the last field, so copies are made before.
+        let mut vals = Vec::with_capacity(args.len());
+        for (r, slot) in args.iter().zip(slots) {
+            vals.push(match slot.kind {
+                Kind::Ref => self.copied(*r)?,
+                _ => None,
+            });
+        }
+        let w = match self.room(dst, body) {
+            Some(w) => w,
+            None => self.allocate(shape, body)?,
+        };
         let flags = MemFlagsData::trusted();
-        for ((r, slot), t) in args.iter().zip(slots).zip(tys) {
-            let v = self.get(*r)?;
+        for (((r, v), slot), t) in args.iter().zip(vals).zip(slots).zip(tys) {
+            if inline(slot.kind) {
+                let to = self.b.ins().iadd_imm_s(w, place_at(slot.at));
+                self.copy_to(*r, to, true)?;
+                continue;
+            }
+            let v = match v {
+                Some(v) => v,
+                None => self.get(*r)?,
+            };
             let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
             match number(slot.kind) {
                 Some(kind) => self.save_kind(at, v, kind, *t),
@@ -739,7 +814,7 @@ impl Gen<'_, '_> {
     }
 
     // A new object: the next free cell of its size, or `qx_object_new` when the run is used up.
-    fn allocate(&mut self, shape: u32, body: usize) -> Result<cl::Value, String> {
+    pub fn allocate(&mut self, shape: u32, body: usize) -> Result<cl::Value, String> {
         let flags = MemFlagsData::trusted();
         let inline = self.traces.is_some_and(|t| t.inline);
         let ptr = self.config.pointer_type();
