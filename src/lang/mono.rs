@@ -40,14 +40,21 @@ struct Mono<'a> {
     // `new T[n]` in generic code, as (span, element type after substitution): checked once all
     // instances exist, since an interface element type has no default value.
     defaults: Vec<(Span, Ty)>,
+    // The value structs (generic ones by their base), and the types whose copy function is used.
+    values: HashSet<Ty>,
+    copied: Vec<Ty>,
+    // The types whose store function is used.
+    stored: Vec<Ty>,
 }
 
 pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
     let generic = p.fns.iter().any(|f| !f.tparams.is_empty())
         || p.structs.iter().any(|s| !s.params.is_empty())
         || p.enums.iter().any(|e| !e.params.is_empty());
-    // Method calls become calls of their method functions.
-    if !generic && !p.fns.iter().any(|f| f.method.is_some()) {
+    // Method calls become calls of their method functions, and copies of value structs calls of
+    // the functions that make them.
+    let more = p.fns.iter().any(|f| f.method.is_some()) || p.structs.iter().any(|s| s.value);
+    if !generic && !more {
         return Ok(p);
     }
     let mut methods_of: HashMap<Ty, Vec<String>> = HashMap::new();
@@ -67,6 +74,8 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         p.structs.into_iter().partition(|s| !s.params.is_empty());
     let (gen_enums, enums): (Vec<EnumDecl>, Vec<EnumDecl>) =
         p.enums.into_iter().partition(|e| !e.params.is_empty());
+    let values = gen_structs.iter().chain(&structs).filter(|s| s.value);
+    let values = values.map(|s| Ty::struct_named(&s.name.name)).collect();
     let mut m = Mono {
         inferred,
         gen_fns: gen_fns
@@ -89,6 +98,9 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         count: 0,
         methods_of,
         defaults: Vec::new(),
+        values,
+        copied: Vec::new(),
+        stored: Vec::new(),
     };
     // Concrete declarations may use instances too (`struct S { Pair<int, int> p; }`).
     let none = Subst::new();
@@ -128,7 +140,27 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         out.push(f);
     }
     m.check_defaults()?;
+    if !m.copied.is_empty() || !m.stored.is_empty() {
+        let decls = m.structs.iter();
+        let decls: HashMap<Ty, StructDecl> = decls
+            .map(|s| (Ty::struct_named(&s.name.name), s.clone()))
+            .collect();
+        let mut done = HashSet::new();
+        while let Some(t) = m.copied.pop() {
+            if done.insert(t) {
+                out.extend(super::copies::function(t, &decls, &mut m.copied));
+            }
+        }
+        done.clear();
+        while let Some(t) = m.stored.pop() {
+            if done.insert(t) {
+                let f = super::copies::store_function(t, &decls, &mut m.stored);
+                out.extend(f);
+            }
+        }
+    }
     Ok(Program {
+        consts: Default::default(),
         imports: p.imports,
         structs: m.structs,
         enums: m.enums,
@@ -164,10 +196,8 @@ impl Mono<'_> {
     // Creates the declarations of the instance types `t` mentions.
     fn need(&mut self, t: Ty, at: Span) -> R<()> {
         let mut stack = vec![t];
-        while let Some(mut t) = stack.pop() {
-            while let Some(e) = t.elem() {
-                t = e;
-            }
+        while let Some(t) = stack.pop() {
+            let t = t.innermost();
             // `List<T>` and `Map<K, V>` declare nothing themselves, but their type arguments
             // and the `Option` their `get`, `pop` and `remove` return are needed.
             if let Some((base, args)) = super::native::kind(t) {
@@ -194,7 +224,7 @@ impl Mono<'_> {
             }
             self.count(at)?;
             let name = Ident {
-                name: t.name().to_string(),
+                name: t.key_name().to_string(),
                 span: Span::default(),
             };
             let sub = |params: &[Ident], ty: Ty| {
@@ -254,7 +284,7 @@ impl Mono<'_> {
 
     // Names the instance `name<args>` of the generic function `name` and queues it once.
     fn instance_fn(&mut self, name: &str, tys: Vec<Ty>, at: Span) -> R<String> {
-        let names: Vec<&str> = tys.iter().map(|t| t.name()).collect();
+        let names: Vec<&str> = tys.iter().map(|t| t.key_name()).collect();
         let inst = format!("{name}<{}>", names.join(", "));
         if self.fns_done.insert(inst.clone()) {
             self.count(at)?;
@@ -283,7 +313,7 @@ impl Mono<'_> {
                 Ty::Iface(_) => false,
                 Ty::Struct(_) => s
                     .get(&t)
-                    .is_none_or(|x| x.fields.iter().all(|f| ok(f.ty, s, e, d + 1))),
+                    .is_none_or(|x| !x.class && x.fields.iter().all(|f| ok(f.ty, s, e, d + 1))),
                 Ty::Enum(_) => e.get(&t).is_none_or(|x| {
                     x.variants
                         .first()
@@ -336,8 +366,8 @@ impl Mono<'_> {
                     return Ok(());
                 }
                 match t.generic_args() {
-                    Some((base, args)) => (format!("{}.{}", base.name(), name.name), args),
-                    None => (format!("{}.{}", t.name(), name.name), Vec::new()),
+                    Some((base, args)) => (format!("{}.{}", base.key_name(), name.name), args),
+                    None => (format!("{}.{}", t.key_name(), name.name), Vec::new()),
                 }
             }
             _ => return Ok(()),
@@ -382,6 +412,23 @@ impl Mono<'_> {
     }
 
     fn stmt(&mut self, s: &mut Stmt, map: &Subst) -> R<()> {
+        self.stmt_parts(s, map)?;
+        let (Stmt::SetField { span, .. } | Stmt::SetIndex { span, .. }) = s else {
+            return Ok(());
+        };
+        let stores = &self.inferred.copies.stores;
+        if let Some(&slot) = stores.get(&(span.start, span.end)) {
+            let t = self.ty(slot, map, *span)?;
+            let base = t.generic_args().map_or(t, |(b, _)| b);
+            if self.values.contains(&base) {
+                self.stored.push(t);
+                super::copies::store(s, t);
+            }
+        }
+        Ok(())
+    }
+
+    fn stmt_parts(&mut self, s: &mut Stmt, map: &Subst) -> R<()> {
         match s {
             Stmt::Decl {
                 ty, ty_span, init, ..
@@ -400,6 +447,7 @@ impl Mono<'_> {
                 self.expr(end, map)?;
                 self.block(body, map)
             }
+            Stmt::Checked(b) => self.block(b, map),
             Stmt::While { cond, body, .. } => {
                 self.expr(cond, map)?;
                 self.block(body, map)
@@ -505,7 +553,41 @@ impl Mono<'_> {
                 }
                 self.exprs(elems, map)
             }
-            ExprKind::Inout { expr } => self.expr(expr, map),
+            ExprKind::NonNull { expr } | ExprKind::Inout { expr } => self.expr(expr, map),
+            ExprKind::Copy { ty, elems, expr } => {
+                let elems = *elems;
+                let t = self.ty(*ty, map, e.span)?;
+                self.expr(expr, map)?;
+                let inner = std::mem::replace(
+                    &mut **expr,
+                    Expr {
+                        kind: ExprKind::Null,
+                        span: e.span,
+                    },
+                );
+                let s = t.elem().filter(|_| elems).unwrap_or(t);
+                let base = s.generic_args().map_or(s, |(b, _)| b);
+                if self.values.contains(&base) {
+                    self.copied.push(t);
+                    e.kind = ExprKind::Call {
+                        name: Ident {
+                            name: super::copies::name(t),
+                            span: e.span,
+                        },
+                        args: vec![inner],
+                    };
+                } else {
+                    *e = inner;
+                }
+                Ok(())
+            }
+            ExprKind::Is { expr, ty, .. } => {
+                *ty = self.ty(*ty, map, e.span)?;
+                self.expr(expr, map)
+            }
+            ExprKind::Null => Ok(()),
+            // `lambdas::lift` runs first.
+            ExprKind::Lambda { .. } => Ok(()),
         }
     }
 }

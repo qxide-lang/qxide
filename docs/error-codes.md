@@ -394,6 +394,8 @@ void main() {
 }
 ```
 
+The same code reports a comparison that a type does not have. `==` and `!=` work on numbers, `boolean` and `String`, and `<`, `<=`, `>` and `>=` only on numbers. For a struct, compare the fields; for an enum, use `match`; for an array, compare the lengths and then the elements.
+
 ## Q0205: duplicate function or parameter name
 
 This error occurs when two functions or two parameters share the same name within the same scope. Each function and parameter name must be unique so the compiler can resolve every reference to a single definition without ambiguity. Disallowing duplicate names ensures that calls and references always refer to the intended declaration.
@@ -1024,7 +1026,7 @@ void main() {
 
 ## Q0230: invalid type arguments or generic code
 
-A generic type or function violated the rules for type arguments or generic code, such as naming a generic struct or enum without type arguments (`Pair p`), passing the wrong number of type arguments (`Pair<int>` for `Pair<A, B>`), or leaving type arguments that cannot be inferred because neither values nor an expected type fix them (such as `var o = Option.None;`). Type arguments must be classical value types—`int`, `double`, `boolean`, `String`, arrays, structs, enums, or interfaces—rather than `Qubit`, `QReg`, `Bit`, `BitReg`, or `void`, so the qubit ownership rules never meet a generic value. Every type parameter of a generic function must appear in at least one parameter type, because call sites never write type arguments and an unused type parameter could never be inferred. Inside a generic body, a value of a type parameter `T` can only be moved (assigned, passed, returned, or stored): arithmetic, `==`, printing, casts, and methods are rejected because the body is checked once for every possible `T`, except that when `T` has an interface bound (`<T extends Shape>`), that interface's methods may be called on a `T` (see Q0232). Finally, because generic code is copied once per set of type arguments before it runs, a generic function that calls itself with an ever larger type (such as `f(new Box(x))` inside `f`) stops at 1000 instances or at types with more than 64 type constructors, reported at the call or construction that asked for the next instance. The built-in `List<T>` and `Map<K, V>` types also require their type arguments (written in `new` or given by the declared type), and a `Map` key type must be `int`, `String`, or `boolean`.
+A generic type or function violated the rules for type arguments or generic code, such as naming a generic struct or enum without type arguments (`Pair p`), passing the wrong number of type arguments (`Pair<int>` for `Pair<A, B>`), or leaving type arguments that cannot be inferred because neither values nor an expected type fix them (such as `var o = Option.None;`). Type arguments must be classical value types—`int`, `double`, `boolean`, `String`, arrays, structs, enums, or interfaces—rather than `Qubit`, `QReg`, `Bit`, `BitReg`, or `void`, so the qubit ownership rules never meet a generic value. Every type parameter of a generic function must appear in at least one parameter type, because call sites never write type arguments and an unused type parameter could never be inferred. Inside a generic body, a value of a type parameter `T` can only be moved (assigned, passed, returned, or stored): arithmetic, `==`, printing, casts, and methods are rejected because the body is checked once for every possible `T`, except that when `T` has an interface bound (`<T extends Shape>`), that interface's methods may be called on a `T` (see Q0232). Finally, because generic code is copied once per set of type arguments before it runs, a generic function that calls itself with an ever larger type (such as `f(new Box(x))` inside `f`) stops at 1000 instances or at types with more than 64 type constructors, reported at the call or construction that asked for the next instance. The built-in `List<T>` and `Map<K, V>` types also require their type arguments (written in `new` or given by the declared type), and a `Map` key type must be `int`, `String`, or `boolean` (in the 2026 edition also a smaller integer type, `long`, or a struct with only such fields).
 
 Erroneous code example:
 
@@ -1143,6 +1145,116 @@ To fix it, declare the function with `int` and `double` values only.
 
 ```java
 extern "m" double pow(double x, double y);
+```
+
+## Q0234: invalid constant
+
+A top-level constant (`final int SEA = 63;`, edition 2026) has a value that is not known when the program is checked, a type other than a number, `boolean` or `String`, or a value that depends on itself. Constants are computed once during the check and their uses become plain values, so an initializer may only use literals, operators, casts and other constants.
+
+Erroneous code example:
+
+```java
+final int SIZE = readSize();  // error[Q0234]
+```
+
+To fix it, write the value out, or compute it in a function or a local `final` variable.
+
+```java
+final int SIDE = 16;
+final int SIZE = SIDE * SIDE;
+```
+
+## Q0235: invalid lambda
+
+A lambda (`x -> x + 1`, edition 2026) stands where no interface with exactly one method is expected, takes another number of parameters than that method, or captures something it cannot keep. A lambda keeps the values its variables have when it is created, so a captured variable must not be assigned again. It cannot capture a `Qubit`, `QReg`, `Bit` or `BitReg`, because it could run later or more than once, when the qubit is already measured.
+
+Erroneous code example:
+
+```java
+var add = (a, b) -> a + b;  // error[Q0235]
+```
+
+To fix it, declare an interface with one method and use it as the type.
+
+```java
+interface IntOp { int apply(int a, int b); }
+
+void main() {
+    IntOp add = (a, b) -> a + b;
+    println("{}", add.apply(1, 2));
+}
+```
+
+## Q0236: a value that may be `null`
+
+In the 2026 edition, only a type written `T?` can hold `null`, where `T` is a class, an interface, an array, `String`, `List` or `Map`. A field, method or element of a `T?` cannot be used before the program has ruled `null` out.
+
+Erroneous code example:
+
+```java
+class Node { int value; Node? next; }
+
+int second(Node first) {
+    return first.next.value;  // error[Q0236]
+}
+```
+
+Test a variable first; the compiler remembers the result until the variable is assigned again. Or write `x!`, which stops the program with `Q0423` if `x` is `null`.
+
+```java
+int second(Node first) {
+    Node? next = first.next;
+    if next == null {
+        return 0;
+    }
+    return next.value;
+}
+```
+
+## Q0237: a class that cannot extend another
+
+`class A extends B` needs `B` to be a class. Neither may have type parameters, and a class cannot be above itself. A method with the name of a method above replaces it, and must have the same parameter types, `consume` markers and return type, because a call on a `B` may run it.
+
+Erroneous code example:
+
+```java
+class Animal { int power() { return 1; } }
+class Dog extends Animal { double power() { return 2.0; } }  // error[Q0237]
+```
+
+Keep the signature, or give the method another name.
+
+```java
+class Animal { int power() { return 1; } }
+class Dog extends Animal { int power() { return 2; } }
+```
+
+## Q0238: a store that changes only a copy
+
+In the 2026 edition a `struct` is a value: a function returns a copy, and so do `list.get(i)` and `map.getOrDefault(k, v)`. The variable of `for p in ps` is a copy too. Changing a field of such a copy would have no effect.
+
+Erroneous code example:
+
+```java
+struct Point { int x; int y; }
+
+void main() {
+    List<Point> ps = new List<Point>();
+    ps.add(new Point(1, 2));
+    ps.get(0).x = 5;  // error[Q0238]
+}
+```
+
+`ps[0].x = 5` stores in the list itself. Or change a variable and store it back.
+
+```java
+void main() {
+    List<Point> ps = new List<Point>();
+    ps.add(new Point(1, 2));
+    Point p = ps.get(0);
+    p.x = 5;
+    ps.set(0, p);
+}
 ```
 
 ## Q0301: use of a consumed qubit
@@ -2307,6 +2419,60 @@ int square(int x) {
 
 void main() {
     test.assertEquals("9", "" + square(3));
+}
+```
+
+## Q0423: `null` where a value is needed
+
+`x!` turns a `T?` into a `T`, and the value was `null`. 
+Erroneous code example:
+
+```java
+class Node { int value; Node? next; }
+
+void main() {
+    Node last = new Node(1, null);
+    println("{}", last.next!.value);  // error[Q0423]
+}
+```
+
+Test the value where `null` can happen.
+
+```java
+void main() {
+    Node last = new Node(1, null);
+    Node? next = last.next;
+    if next != null {
+        println("{}", next.value);
+    }
+}
+```
+
+## Q0424: the object is of another class
+
+`(Dog) x` stops the program when `x` is an object of a class that is not `Dog` and does not extend it. `null` stays `null`.
+
+Erroneous code example:
+
+```java
+class Animal { int hp; }
+class Dog extends Animal { int bite; }
+class Cat extends Animal { }
+
+void main() {
+    Animal a = new Cat(1);
+    println("{}", ((Dog) a).bite);  // error[Q0424]
+}
+```
+
+Ask first when other classes can occur.
+
+```java
+void main() {
+    Animal a = new Cat(1);
+    if a instanceof Dog d {
+        println("{}", d.bite);
+    }
 }
 ```
 

@@ -79,19 +79,22 @@ pub fn lower(p: &Program) -> Module {
     let layouts = super::super::record::Layouts::of(p);
     let ifaces: HashMap<&str, &IfaceDecl> =
         p.ifaces.iter().map(|d| (d.name.name.as_str(), d)).collect();
+    let dispatch = p.dispatch();
+    let virtuals = Virtuals {
+        fns: &p.fns,
+        table: &dispatch,
+    };
     let funcs = p
         .fns
         .iter()
-        .map(|f| FnLower::new(f, &index, &sigs, &layouts, &ifaces).lower(f))
+        .map(|f| FnLower::new(f, &index, &sigs, &layouts, &ifaces, virtuals).lower(f))
         .collect();
     let mut methods: HashMap<Ty, HashMap<String, FuncId>> = HashMap::new();
-    for (i, f) in p.fns.iter().enumerate() {
-        if let (Some(m), Some(this)) = (&f.method, f.params.first()) {
-            methods
-                .entry(this.ty)
-                .or_default()
-                .insert(m.clone(), i as FuncId);
-        }
+    for (&(t, m), &i) in &dispatch {
+        methods
+            .entry(t)
+            .or_default()
+            .insert(m.to_string(), i as FuncId);
     }
     Module {
         funcs,
@@ -101,7 +104,15 @@ pub fn lower(p: &Program) -> Module {
     }
 }
 
+// The methods of classes, for calls that the object's own class decides.
+#[derive(Clone, Copy)]
+struct Virtuals<'p, 'a> {
+    fns: &'p [FnDecl],
+    table: &'a HashMap<(Ty, &'p str), usize>,
+}
+
 struct FnLower<'p, 'a> {
+    virtuals: Virtuals<'p, 'a>,
     index: &'a HashMap<String, FuncId>,
     sigs: &'a HashMap<&'p str, Sig>,
     func: Func,
@@ -127,6 +138,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
         sigs: &'a HashMap<&'p str, Sig>,
         layouts: &'a super::super::record::Layouts,
         ifaces: &'a HashMap<&'p str, &'p IfaceDecl>,
+        virtuals: Virtuals<'p, 'a>,
     ) -> Self {
         let params = f
             .params
@@ -141,6 +153,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
             })
             .collect();
         FnLower {
+            virtuals,
             index,
             sigs,
             func: Func {
@@ -370,7 +383,10 @@ impl<'p, 'a> FnLower<'p, 'a> {
             let dst = self.reg(IrTy::F64);
             self.emit(Inst::Widen { dst, src: r });
             dst
-        } else if matches!(want, IrTy::Iface(_)) && matches!(have, IrTy::Struct(_) | IrTy::Enum(_))
+        } else if (matches!(want, IrTy::Iface(_))
+            && matches!(have, IrTy::Struct(_) | IrTy::Enum(_)))
+            || (matches!(want, IrTy::Opt(_)) && have != want)
+            || (matches!((want, have), (IrTy::Struct(_), IrTy::Struct(_))) && have != want)
         {
             let dst = self.reg(want);
             self.emit(Inst::Upcast { dst, src: r });
@@ -416,16 +432,31 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 end,
                 body,
             } => self.for_stmt(var, start, end, body),
+            Stmt::Checked(b) => self.block(b),
             Stmt::While { cond, body, span } => self.while_stmt(cond, body, *span),
             Stmt::SetIndex {
                 base,
                 index,
                 op,
                 value,
+                index_first,
                 span,
             } => {
                 let base = self.expr(base);
                 let index = self.expr(index);
+                if *index_first {
+                    // Reads the element, for the error alone (`interp::set_index`).
+                    let base = self.again(base);
+                    if let Some(t) = self.ty(base).elem() {
+                        let dst = self.reg(t);
+                        self.emit(Inst::Index {
+                            dst,
+                            base,
+                            index,
+                            span: *span,
+                        });
+                    }
+                }
                 let value = self.expr(value);
                 self.emit(Inst::SetIndex {
                     base,
@@ -482,7 +513,8 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 | IrTy::Struct(_)
                 | IrTy::Enum(_)
                 | IrTy::Iface(_)
-                | IrTy::Native(_)) => t,
+                | IrTy::Native(_)
+                | IrTy::Opt(_)) => t,
                 _ => IrTy::I64,
             },
         };
@@ -700,10 +732,9 @@ impl<'p, 'a> FnLower<'p, 'a> {
             self.switch(body);
             let mut scope = Vec::new();
             if let (PatKind::Variant { name, binds, .. }, IrTy::Enum(id)) = (&p.kind, self.ty(v)) {
-                let tys = self
+                let (tag, tys) = self
                     .layouts
                     .variant(Ty::Enum(id), &name.name)
-                    .map(|(_, t)| t)
                     .unwrap_or_default();
                 for (i, b) in binds.iter().enumerate() {
                     if b.name == "_" {
@@ -714,6 +745,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
                     self.emit(Inst::EnumField {
                         dst: r,
                         src: v,
+                        tag,
                         index: i as u32,
                         span: b.span,
                     });
@@ -787,6 +819,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
             self.emit(Inst::EnumField {
                 dst: r,
                 src: v,
+                tag: fail,
                 index: 0,
                 span,
             });
@@ -809,6 +842,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
         self.emit(Inst::EnumField {
             dst,
             src: v,
+            tag: ok,
             index: 0,
             span,
         });
@@ -1010,6 +1044,53 @@ impl<'p, 'a> FnLower<'p, 'a> {
             ExprKind::Try { expr, .. } => self.try_expr(expr, e.span),
             // `values::lower` removes `inout` markers; an argument is its place.
             ExprKind::Inout { expr } => self.expr(expr),
+            ExprKind::Null => {
+                let dst = self.reg(IrTy::of(Ty::null()));
+                self.emit(Inst::Null { dst });
+                dst
+            }
+            ExprKind::Copy { expr, .. } => self.expr(expr),
+            ExprKind::Is { expr, ty, bind } => {
+                let src = self.expr(expr);
+                let object = self.reg(IrTy::of(Ty::opt_of(*ty)));
+                self.emit(Inst::As {
+                    dst: object,
+                    src,
+                    ty: *ty,
+                });
+                if let Some(p) = bind {
+                    let (slot, scanned) = self.lookup(&p.name);
+                    if let Some(slot) = slot {
+                        self.emit(Inst::Store { slot, src: object });
+                    }
+                    self.charge(scanned, p.span);
+                }
+                let null = self.reg(IrTy::of(Ty::null()));
+                self.emit(Inst::Null { dst: null });
+                let dst = self.reg(IrTy::Bool);
+                self.emit(Inst::Same {
+                    op: BinOp::NotSame,
+                    dst,
+                    a: object,
+                    b: null,
+                });
+                dst
+            }
+            ExprKind::NonNull { expr } => {
+                let src = self.expr(expr);
+                let IrTy::Opt(id) = self.ty(src) else {
+                    return src;
+                };
+                let inner = Ty::Opt(id).opt().unwrap_or(Ty::Error);
+                let dst = self.reg(IrTy::of(inner));
+                self.emit(Inst::NonNull {
+                    dst,
+                    src,
+                    span: e.span,
+                });
+                dst
+            }
+            ExprKind::Lambda { .. } => unreachable!("`lambdas::lift` removes lambdas"),
             ExprKind::ArrayLit { ty, elems } => {
                 let elems: Box<[Reg]> = elems.iter().map(|x| self.expr(x)).collect();
                 let Some(ty) = *ty else {
@@ -1064,12 +1145,30 @@ impl<'p, 'a> FnLower<'p, 'a> {
                     });
                     return dst;
                 }
-                if let IrTy::Iface(id) = self.ty(v) {
-                    let Some((params, ret)) = self.iface_sig(Ty::Iface(id), &name.name) else {
+                let sig = match self.ty(v) {
+                    IrTy::Iface(id) => Some(self.iface_sig(Ty::Iface(id), &name.name)),
+                    IrTy::Struct(id) => {
+                        let key = (Ty::Struct(id), name.name.as_str());
+                        let f = self
+                            .virtuals
+                            .table
+                            .get(&key)
+                            .map(|&i| &self.virtuals.fns[i]);
+                        Some(f.map(|f| (f.params[1..].iter().map(|q| q.ty).collect(), f.ret)))
+                    }
+                    _ => None,
+                };
+                if let Some(sig) = sig {
+                    let Some((params, ret)) = sig else {
                         self.trap(internal(e.span));
                         return self.reg(IrTy::Unit);
                     };
-                    let mut regs = vec![v];
+                    // An object of a class goes as an interface value, which native code calls.
+                    let object = IrTy::of(Ty::iface_named("#object"));
+                    let mut regs = vec![self.widen_to(v, object)];
+                    if matches!(self.ty(v), IrTy::Iface(_)) {
+                        regs[0] = v;
+                    }
                     for (a, t) in args.iter().zip(params) {
                         let r = self.expr(a);
                         regs.push(self.widen_to(r, IrTy::of(t)));
@@ -1102,7 +1201,13 @@ impl<'p, 'a> FnLower<'p, 'a> {
             }
             ExprKind::Cast { ty, expr } => {
                 let v = self.expr(expr);
-                let dst = self.reg(IrTy::of(*ty));
+                let object = matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_));
+                let to = if object && matches!(self.ty(v), IrTy::Opt(_)) {
+                    Ty::opt_of(*ty)
+                } else {
+                    *ty
+                };
+                let dst = self.reg(IrTy::of(to));
                 self.emit(Inst::Cast {
                     ty: *ty,
                     dst,
@@ -1151,6 +1256,45 @@ impl<'p, 'a> FnLower<'p, 'a> {
         dst
     }
 
+    // The array or struct in `r`, just evaluated, read once more without charging for it: native
+    // code only borrows a register that is used once. `r` itself if that could read another value.
+    fn again(&mut self, r: Reg) -> Reg {
+        let insts = &self.blocks[self.cur].0;
+        // Only reads and arithmetic since then: they change nothing.
+        let from = insts.iter().rposition(|i| {
+            !matches!(
+                i,
+                Inst::Charge { .. }
+                    | Inst::Const { .. }
+                    | Inst::Load { .. }
+                    | Inst::IntOp { .. }
+                    | Inst::GetField { .. }
+                    | Inst::Index { .. }
+            )
+        });
+        let read = insts[from.map_or(0, |k| k + 1)..].iter().find(|i| {
+            matches!(i, Inst::Load { dst, .. } | Inst::GetField { dst, .. } | Inst::Index { dst, .. } if *dst == r)
+        });
+        let Some(mut read) = read.cloned() else {
+            return r;
+        };
+        let new = self.reg(self.ty(r));
+        match &mut read {
+            Inst::Load { dst, .. } => *dst = new,
+            Inst::GetField { dst, recv, .. } => {
+                *recv = self.again(*recv);
+                *dst = new;
+            }
+            Inst::Index { dst, base, .. } => {
+                *base = self.again(*base);
+                *dst = new;
+            }
+            _ => return r,
+        }
+        self.emit(read);
+        new
+    }
+
     fn var(&mut self, name: &str, at: Span) -> Reg {
         if let Some(v) = check::constant(name) {
             return self.konst(Const::F64(v));
@@ -1188,6 +1332,12 @@ impl<'p, 'a> FnLower<'p, 'a> {
             Float,
             Bool,
             Dyn,
+        }
+        if matches!(op, Same | NotSame) {
+            let dst = self.reg(IrTy::Bool);
+            let (a, b) = (l, r);
+            self.emit(Inst::Same { op, dst, a, b });
+            return dst;
         }
         let (lt, rt) = (self.ty(l), self.ty(r));
         let cmp = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);

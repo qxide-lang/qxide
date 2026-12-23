@@ -1,0 +1,567 @@
+// Programs on the traced heap: what they print, the steps they take and their errors are those of
+// the reference counted values of the `ast` engine, however often the heap collects. The other
+// unit tests run this way too with `QXIDE_TEST_HEAP=off`, `always` or `busy`.
+
+use super::super::edition_tests::run;
+use super::super::engine::{self, Engine};
+use super::super::features::{self, HeapMode};
+use super::super::heap::Stats;
+use super::super::interp::Value;
+use super::super::stdlib::LogOnly;
+use super::super::{front, Limits};
+use super::objects;
+
+// Runs `src` in every mode; `text` is what it prints or reports.
+fn all_modes(src: &str, text: &str) {
+    for mode in [HeapMode::On, HeapMode::Always, HeapMode::Busy] {
+        let _heap = features::hold_heap(mode);
+        let out = run(src);
+        assert!(out.contains(text), "{mode:?}: want {text}\n{out}");
+    }
+}
+
+#[test]
+fn references_are_found_wherever_a_program_keeps_them() {
+    all_modes(
+            "interface Named { String name(); }
+class Node implements Named { int v; Node? next; Node?[] all; String name() { return \"n\" + this.v; } }
+struct Pair { Node a; String s; }
+enum Tree { Leaf, Fork(Tree l, Node n, Tree r) }
+Tree grow(int d) { if d == 0 { return Tree.Leaf; } return Tree.Fork(grow(d - 1), new Node(d, null, new Node?[1]), grow(d - 1)); }
+int sum(Tree t) { match t { Leaf => { return 0; } Fork(l, n, r) => { return sum(l) + n.v + sum(r); } } }
+Node pass(Node n, int k) { if k == 0 { return n; } Node m = new Node(k, n, new Node?[2]); return pass(m, k - 1); }
+void main() {
+    List<Node> l = new List<Node>();
+    Map<String, Node> m = new Map<String, Node>();
+    for i in 0..30 { Node n = new Node(i, null, new Node?[3]); l.add(n); m.put(\"k\" + (i % 7), n); n.all[1] = n; }
+    Pair p = new Pair(l[3], \"s\" + \"t\");
+    Named q = l.removeAt(5);
+    String?[] texts = new String?[4];
+    for i in 0..4 { texts[i] = q.name() + p.s; }
+    int s = 0;
+    for n in l { if n.all[1] != null { s += n.v; } }
+    for n in m.values() { s += n.v; }
+    Node end = pass(l[0], 20);
+    while end.next != null { s += end.v; end = end.next!; }
+    println(\"{} {} {} {}\", s, sum(grow(5)), texts[3]!, end == l[0]);
+}",
+            "\"822 57 n5st true\\n\"",
+        );
+}
+
+#[test]
+fn what_is_taken_out_of_an_object_while_marking_stays() {
+    all_modes(
+        "class N { int v; N? next; }
+class Hold { N? one; N?[] many; List<N> list; Map<int, N> map; }
+N chain(int k, int v) { N n = new N(v, null); for i in 1..k { n = new N(v + i, n); } return n; }
+N or(Option<N> o, N x) { match o { Some(v) => { return v; } None => { return x; } } }
+int total(N? n) { int s = 0; N? at = n; while at != null { s += at.v; at = at.next; } return s; }
+void main() {
+    Hold h = new Hold(chain(9, 1), new N?[2], new List<N>(), new Map<int, N>());
+    h.many[0] = chain(9, 1);
+    for i in 0..4 { h.list.add(chain(9, 1)); h.map.put(i, chain(9, 1)); }
+    int s = 0;
+    for round in 0..40 {
+        N? a = h.one; h.one = null; N x = a!; h.one = chain(9, 1);
+        N? b = h.many[0]; h.many[0] = chain(9, 1);
+        N c = h.list.removeAt(round % 4); h.list.add(chain(9, 1));
+        N d = h.list[0]; h.list.set(0, chain(9, 1));
+        N e = or(h.map.get(round % 4), x); h.map.put(round % 4, chain(9, 1));
+        N f = or(h.map.remove((round + 1) % 4), x); h.map.put((round + 1) % 4, chain(9, 1));
+        N g = or(h.list.pop(), x); h.list.insert(0, chain(9, 1));
+        s += total(x) + total(b) + total(c) + total(d) + total(e) + total(f) + total(g);
+    }
+    N last = h.list[1]; h.list.clear(); N kept = or(h.map.get(2), last); h.map.clear();
+    s += total(chain(50, 1)) + total(last) + total(kept);
+    println(\"{}\", s);
+}",
+        // 45 a chain, 7 of them a round, then 1275 and two more.
+        "\"13965\\n\"",
+    );
+}
+
+#[test]
+fn a_field_overwritten_before_marking_comes_to_it_keeps_its_old_value() {
+    // A cycle of `Busy` takes about as many safe points as there are objects, so each `x` is
+    // taken at another moment of one and read after its end.
+    all_modes(
+            "class N { int v; N? next; }
+class Hold { N? one; N?[] many; }
+int spin(int n) { int s = 0; for i in 0..n { s += i % 2; } return s; }
+void main() {
+    Hold[] hs = new Hold[]{HOLDS};
+    int s = 0;
+    for r in 0..60 {
+        Hold h = hs[(r * 7) % 16];
+        N x = h.one!; h.one = new N(r, new N(1, null));
+        N y = h.many[r % 2]!; h.many[r % 2] = new N(r, new N(1, null));
+        spin(90 + r * 3);
+        s += x.next!.v + y.next!.v;
+    }
+    println(\"{}\", s);
+}"
+            .replace(
+                "HOLDS",
+                &["new Hold(new N(1, new N(1, null)), new N?[]{new N(1, new N(1, null)), new N(1, new N(1, null))})"; 16].join(", "),
+            )
+            .as_str(),
+            "\"120\\n\"",
+        );
+}
+
+// Expected texts, not a comparison: the engines share the code for texts. Lengths and places count
+// characters, and an object holds bytes.
+#[test]
+fn texts_of_any_length_and_alphabet() {
+    all_modes(
+        r#"import std.path;
+enum Kind { Odd(String s), Even }
+Kind kind(String s) { if s.length() % 2 == 1 { return Kind.Odd(s); } return Kind.Even; }
+String show(Result<long, String> r) { match r { Ok(n) => { return "ok " + n; } Err(e) => { return "no " + e; } } }
+void main() {
+    String s = "가나" + "é" + "x🙂" + "";
+    String all = "";
+    for i in 0..s.length() { all = all + s.charAt(i) + "."; }
+    println("{} {} {} {}", all, s.length(), len(s), s.indexOf("x"));
+    println("{} {} [{}] {}", s.substring(1, 4), s.substring(5, 5) == "", s.substring(2, 3), "abc".substring(1, 2));
+    String[] parts = "a,,나무,b".split(",");
+    println("{} {} {}", len(parts), "-".join(parts), parts[1] == "");
+    println("{} {} {}", "|".join(s.chars()), "|".join(" 한 글\tx ".splitWhitespace()), "|".join("a\r\n\nb".lines()));
+    println("{} {} {}", s.toUpperCase(), "ß".toUpperCase(), "가a가".replace("가", "bc"));
+    println("{} {} {}", "é".repeat(3), show("12".tryParseInt()), show("나".tryParseInt()));
+    println("{} {} {} {}", 1 + "a", "a" + 1.5, "a" + true, path.fileName("x/가.qx"));
+    String[] none = new String[3]; none[1] = none[1] + "z"; none[2] += "가" + 1;
+    println("[{}] [{}] [{}]", none[0], none[1], none[2]);
+    Map<String, String> m = new Map<String, String>();
+    for w in "가 a 가 b a 가".split(" ") { m.put(w, m.getOrDefault(w, "") + "1"); }
+    println("{} {} {}", "|".join(m.keys()), "|".join(m.values()), m.containsKey("b" + ""));
+    match kind("가" + "나" + "다") { Odd(t) => { println("{}", t); } Even => { println("even"); } }
+    int big = 0; for i in 0..200 { String t = "가".repeat(i * 20); big += t.length() + t.trim().length(); }
+    println("{}", big);
+}"#,
+        &[
+            "가.나.é.x.🙂. 5 5 3",
+            "나éx true [é] b",
+            "4 a--나무-b true",
+            "가|나|é|x|🙂 한|글|x a||b",
+            "가나ÉX🙂 SS bcabc",
+            "ééé ok 12 no cannot parse `나` as `long`",
+            "1a a1.5 atrue 가.qx",
+            "[] [z] [가1]",
+            "가|a|b 111|11|1 true",
+            "가나다",
+            "796000",
+        ]
+        .join("\\n"),
+    );
+}
+
+// An array is marked 2048 elements at a time, and its elements before the next part of it: those
+// moved to the part already seen meanwhile must not be missed.
+#[test]
+fn elements_that_move_within_a_long_list_stay() {
+    all_modes(
+        "class N { int v; int[] w; }
+void main() {
+    List<N> l = new List<N>();
+    for i in 0..5000 { l.add(new N(i, new int[]{i})); }
+    int s = 0;
+    for r in 0..9000 {
+        N x = l.removeAt(r % 3);
+        if x.v != x.w[0] { s += 1; }
+        l.add(new N(r, new int[]{r}));
+    }
+    for x in l { if x.v != x.w[0] { s += 1; } }
+    println(\"{} {} {}\", s, len(l), l[4999].w[0]);
+}",
+        "\"0 5000 8999\\n\"",
+    );
+}
+
+#[test]
+fn what_leaves_a_list_before_marking_comes_to_it_stays() {
+    // One way to leave at a time, at many moments of a cycle: another one would show the barrier
+    // what this one does not.
+    for leave in [
+        "l.set(r % 3, new N(r, new N(1, null)));",
+        "l.pop(); l.add(new N(r, new N(1, null)));",
+        "l.clear(); for i in 0..3 { l.add(new N(r, new N(1, null))); }",
+        "l.removeAt(r % 3); l.add(new N(r, new N(1, null)));",
+    ] {
+        let src = "class N { int v; N? next; }
+int spin(int n) { int s = 0; for i in 0..n { s += i % 2; } return s; }
+void main() {
+    List<N>[] ls = new List<N>[16];
+    for l in ls { for i in 0..3 { l.add(new N(i, new N(1, null))); } }
+    int s = 0;
+    for r in 0..90 {
+        List<N> l = ls[(r * 7) % 16];
+        N x = l[r % 3]; N y = l[2];
+        LEAVE
+        spin(90 + r * 3);
+        s += x.next!.v + y.next!.v;
+    }
+    println(\"{}\", s);
+}";
+        all_modes(&src.replace("LEAVE", leave), "\"180\\n\"");
+    }
+}
+
+#[test]
+fn lists_of_every_kind_of_element() {
+    all_modes(
+        "struct P { int a; int b; }
+void main() {
+    List<byte> b = new List<byte>(); List<short> h = new List<short>(); List<int> n = new List<int>();
+    List<long> l = new List<long>(); List<float> f = new List<float>(); List<double> d = new List<double>();
+    List<boolean> t = new List<boolean>(); List<String> s = new List<String>(); List<String?> o = new List<String?>();
+    List<P> p = new List<P>(); List<int[]> a = new List<int[]>(); List<List<int>> ll = new List<List<int>>();
+    for i in 0..70 {
+        b.add((byte) (i * 5)); h.add((short) (i * 700)); n.add(i * 50000000); l.add(1L << (i % 63)); f.add(0.1f * i);
+        d.add(i); t.add(i % 3 == 0); s.add(\"s\" + i); o.add(null); p.add(new P(i, -i)); a.add(new int[]{i}); ll.add(new List<int>());
+        ll[i].add(i); if i % 2 == 0 { o.set(i, \"o\" + i); d.set(i / 2, 7); b.set(0, (byte) 200); }
+    }
+    P q = p[3]; q.a = 100;
+    println(\"{} {} {} {} {} {} {} {}\", b[60], b[0], h[69], n[69], l[62], f[3], d[69], d[10]);
+    println(\"{} {} {} {} {} {} {}\", t[69], s[69], o[68]!, o[69] == null, p[3].a, a[69][0], ll[69][0]);
+    println(\"{} {} {} {}\", len(b.toArray()), f.toArray()[69], s.toArray()[7], new List<P>().isEmpty());
+    List<int>[] many = new List<int>[3]; many[1].add(4); s.clear(); s.add(\"again\");
+    println(\"{} {} {} {}\", len(many[0]), many[1][0], s[0], s.size());
+}",
+        [
+            "44 -56 -17236 -844967296 4611686018427387904 0.3 69.0 7.0",
+            "true s69 o68 true 3 69 69",
+            "70 6.9 s7 true",
+            "0 4 again 1",
+        ]
+        .join("\\n")
+        .as_str(),
+    );
+}
+
+#[test]
+fn places_outside_a_list_are_errors() {
+    for (call, text) in [
+        ("l.get(3)", "length is 3 but the index is 3"),
+        ("l[-1]", "length is 3 but the index is -1"),
+        ("l.removeAt(3)", "length is 3 but the index is 3"),
+        ("set(l, 3)", "length is 3 but the index is 3"),
+        ("insert(l, 4)", "length is 3 but the index is 4"),
+        ("new List<int>().get(0)", "length is 0 but the index is 0"),
+    ] {
+        let src = "int set(List<int> l, int i) { l.set(i, 1); return 0; }
+int insert(List<int> l, int i) { l.insert(3, 1); l.pop(); l.insert(i, 1); return 0; }
+int f(List<int> l) { return CALL; }
+void main() { List<int> l = new List<int>(); l.add(1); l.add(2); l.add(3); println(\"{}\", f(l)); }";
+        all_modes(&src.replace("CALL", call), text);
+    }
+}
+
+#[test]
+fn maps_keep_their_order_and_copies_of_struct_keys() {
+    all_modes(
+        r#"struct K { int a; String s; }
+struct Q { K k; boolean b; }
+void main() {
+    Map<int, int> m = new Map<int, int>();
+    for i in 0..200 { m.put(i * 7 % 200, i); }
+    for i in 0..200 { if i % 3 != 0 { m.remove(i); } }
+    m.put(1, -1); m.put(3, -3);
+    int h = 0; for k in m.keys() { h = h * 31 + k; } for v in m.values() { h = h * 31 + v; }
+    println("{} {} {} {}", m.size(), h, m.keys()[0], m.keys()[67]);
+    Map<K, String> t = new Map<K, String>();
+    for i in 0..12 { K k = new K(i % 5, "s" + i % 4); t.put(k, "v" + i); k.a = 100; }
+    K one = new K(1, "s" + 1); K[] ks = t.keys(); ks[1].a = 50;
+    println("{} {} {} {}", t.size(), t.getOrDefault(one, "none"), t.containsKey(new K(100, "s0")), t.keys()[1].a);
+    Map<Q, long> q = new Map<Q, long>();
+    for i in 0..40 { q.put(new Q(new K(i % 10, "x"), i % 2 == 0), i); }
+    println("{} {} {}", q.size(), q.getOrDefault(new Q(new K(3, "x"), false), 0), q.getOrDefault(new Q(new K(3, "x"), true), 0));
+    Map<String, byte> b = new Map<String, byte>(); Map<boolean, double> d = new Map<boolean, double>();
+    for w in "b a c a b d e f g h i j a".split(" ") { b.put(w, (byte) (b.getOrDefault(w, (byte) 100) + 100)); }
+    b.remove("c"); b.remove("zz"); d.put(true, 1); d.put(false, 2); d.put(true, 3);
+    println("{} {} {} {} {}", "".join(b.keys()), b.getOrDefault("a", (byte) 0), b.size(), d.values()[0], d.size());
+    Map<int, int> few = new Map<int, int>(); for i in 0..5 { few.put(i, i); }
+    few.remove(1); few.remove(4); few.put(1, 9); int f = 0; for k in few.keys() { f = f * 10 + k; }
+    m.clear(); m.put(5, 6); println("{} {} {} {}", f, few.values()[3], m.size(), m.values()[0]);
+}"#,
+        [
+            "68 -807511040 0 1",
+            "12 v1 false 1",
+            "10 33 0",
+            "badefghij -112 9 3.0 2",
+            "231 9 1 6",
+        ]
+        .join("\\n")
+        .as_str(),
+    );
+}
+
+#[test]
+fn what_leaves_a_map_before_marking_comes_to_it_stays() {
+    // As for lists. Maps of 3 have no index, those of 20 do. Keys are read from the array that
+    // `keys` made, values from variables.
+    for n in ["3", "20"] {
+        for leave in [
+            "m.put(k, new N(r, new N(1, null)));",
+            "m.remove(k); m.put(k, new N(r, new N(1, null)));",
+            "m.clear(); for i in 0..COUNT { m.put(\"k\" + i, new N(i, new N(1, null))); }",
+            "for i in 0..COUNT { m.remove(\"k\" + i); } for i in 0..COUNT { m.put(\"k\" + i, new N(i, new N(1, null))); }",
+        ] {
+            let src = "class N { int v; N? next; }
+int spin(int n) { int s = 0; for i in 0..n { s += i % 2; } return s; }
+void main() {
+    N none = new N(0, null);
+    Map<String, N>[] ms = new Map<String, N>[8];
+    for m in ms { for i in 0..COUNT { m.put(\"k\" + i, new N(i, new N(1, null))); } }
+    int s = 0;
+    for r in 0..60 {
+        Map<String, N> m = ms[(r * 5) % 8];
+        String k = m.keys()[r % 3];
+        N x = m.getOrDefault(k, none); N y = m.getOrDefault(\"k2\", none);
+        LEAVE
+        spin(90 + r * 5);
+        s += x.next!.v + y.next!.v + k.length();
+    }
+    println(\"{}\", s);
+}";
+            let src = src.replace("LEAVE", leave).replace("COUNT", n);
+            all_modes(&src, "\"240");
+        }
+    }
+}
+
+// Removing makes holes, and closing them moves entries past the part of the arrays seen so far.
+#[test]
+fn entries_that_move_within_a_long_map_stay() {
+    all_modes(
+        r#"class N { int v; int[] w; }
+void main() {
+    N none = new N(0, new int[]{1});
+    Map<String, N> m = new Map<String, N>();
+    for i in 0..1500 { m.put("k" + i, new N(i, new int[]{i})); }
+    int s = 0;
+    for r in 1500..20000 {
+        m.put("k" + r, new N(r, new int[]{r}));
+        if r >= 1600 {
+            N x = m.getOrDefault("k" + (r - 100), none);
+            if x.v != x.w[0] { s += 1; }
+            m.remove("k" + (r - 100));
+        }
+    }
+    for k in m.keys() { N x = m.getOrDefault(k, none); if x.v != x.w[0] { s += 1; } if k.length() < 2 { s += 1; } }
+    println("{} {} {}", s, m.size(), m.keys()[1500]);
+}"#,
+        "\"0 1600 k19900",
+    );
+}
+
+#[test]
+fn json_objects_of_any_size_find_their_members() {
+    all_modes(
+        r#"import std.json;
+Json read(String t) { match json.parse(t) { Ok(v) => { return v; } Err(e) => { println("{}", e); return json.ofNull(); } } }
+Json part(Json o, String k) { match o.get(k) { Some(v) => { return v; } None => { return o; } } }
+int at(Json o, String k) { match o.get(k) { Some(v) => { return (int) v.asInt(); } None => { return -1; } } }
+void main() {
+    for n in new int[]{0, 1, 8, 9, 13, 700} {
+        String t = "{{";
+        for i in 0..n { t = t + "\"k" + i + "\":" + i + ","; }
+        // Each third name once more: it keeps its place and takes the last value.
+        for i in 0..n { if i % 3 == 0 { t = t + "\"k" + i + "\":" + (i + 1000) + ","; } }
+        Json o = read(t + "\"end\":[]}}");
+        int wrong = 0;
+        for i in 0..n {
+            int want = i; if i % 3 == 0 { want = i + 1000; }
+            if at(o, "k" + i) != want { wrong += 1; }
+            if o.keys()[i] != "k" + i { wrong += 1; }
+        }
+        println("{} {} {} {}", o.size(), wrong, o.has("k" + n), json.stringify(read(json.stringify(o))) == json.stringify(o));
+    }
+    Json leaf = read("{{\"\\u00e9\\n\": [\"a\\\"b\", \"\", \"é\", 1.0, -5, true, null]}}");
+    Json both = json.ofArray(new Json[]{leaf, leaf});
+    for i in 0..5 { both = json.ofArray(new Json[]{both, both}); }
+    println("{} {}", json.stringify(leaf), json.stringify(both).length());
+    println("{} {}", part(leaf, "é\n").items()[0].asString(), read("[1, {{\"a\": tru}}]").isNull());
+}"#,
+        r##"1 0 false true\n2 0 false true\n9 0 false true\n10 0 false true\n14 0 false true\n701 0 false true\n{\"é\\n\":[\"a\\\"b\",\"\",\"é\",1.0,-5,true,null]} 2749\ninvalid JSON at line 1, column 11: unexpected character 't'\na\"b true"##,
+    );
+}
+
+#[test]
+fn what_a_returned_call_used_is_gone() {
+    all_modes(
+        "int blank(int k) { String[] a = new String[k + 1]; String t = \"x\" + k; return len(a[k]) + len(t); }
+void main() { int s = 0; for i in 0..50 { s += blank(i % 3); } println(\"{}\", s); }",
+        "\"100\\n\"",
+    );
+}
+
+#[test]
+fn arguments_from_the_host_are_roots() {
+    let src = "String twice(String s, int n) { int k = 0; for i in 0..n { String t = \"a\" + i; k += len(t); } return s + s; } void main() {}";
+    let p = front(src).unwrap_or_else(|e| panic!("{e:?}"));
+    for mode in [HeapMode::On, HeapMode::Always, HeapMode::Busy] {
+        let _heap = features::hold_heap(mode);
+        let args = vec![Value::Str("host".into()), Value::Int(300)];
+        let mut host = LogOnly::default();
+        let r = engine::elaborate_call(&p, "twice", args, &mut host, &Limits::CLI);
+        let v = r.unwrap_or_else(|e| panic!("{e:?}")).1;
+        assert_eq!(format!("{v:?}"), "Str(\"hosthost\")", "{mode:?}");
+    }
+}
+
+#[test]
+fn values_cross_into_the_library_and_back() {
+    all_modes(
+        "import std.json;
+struct K { int a; String b; }
+enum Kind { Num(int n), Text(String s), None0 }
+String again(String text) { match json.parse(text) { Ok(j) => { return json.stringify(j); } Err(e) => { return e; } } }
+void main() {
+    Map<K, List<String>> m = new Map<K, List<String>>();
+    for i in 0..6 { List<String> l = new List<String>(); l.add(\"v\" + i); m.put(new K(i % 3, \"b\"), l); }
+    K[] ks = m.keys();
+    Map<String, Json> o = new Map<String, Json>();
+    o.put(\"list\", json.ofArray(new Json[]{json.ofInt(1), json.ofString(\"x\" + \"y\")}));
+    List<Json> js = new List<Json>(); js.add(json.ofBoolean(true)); js.add(o.getOrDefault(\"list\", json.ofNull()));
+    o.put(\"more\", json.ofList(js));
+    String text = json.stringify(json.ofMap(o));
+    String[] parts = \"a,b,,c\".split(\",\");
+    int[][] grid = new int[3][4]; grid[2][3] = 7;
+    println(\"{} {} {} {} {} {}\", ks[2].a, ks[2].b, text, text == again(text), \"-\".join(parts), grid[2][3] + len(grid[1]));
+}",
+        "2 b {\\\"list\\\":[1,\\\"xy\\\"],\\\"more\\\":[true,[1,\\\"xy\\\"]]} true a-b--c 11",
+    );
+}
+
+#[test]
+fn errors_are_those_of_the_other_engines() {
+    for (body, code) in [
+        ("int[] a = new int[2]; a[2] = 1;", "Q0403"),
+        ("int n = -1; int[] a = new int[n];", "Q0408"),
+        ("List<int> l = new List<int>(); l.removeAt(0);", "Q0403"),
+        (
+            "String s = \"abc\"; println(\"{}\", s.substring(2, 9));",
+            "Q04",
+        ),
+    ] {
+        all_modes(&format!("void main() {{ {body} }}"), code);
+    }
+    let src = "class A { int v; } class B extends A { } A mk(int k) { return new A(k); }
+A? no() { return null; } void main() { BODY }";
+    for (body, code) in [("B b = (B) mk(1);", "Q0424"), ("A a = no()!;", "Q0423")] {
+        all_modes(&src.replace("BODY", body), code);
+    }
+}
+
+// What the heap did when it ran `src`, which prints `text`: the fewest cycles and the most memory
+// of the engines that use it.
+fn stats_of(src: &str, text: &str) -> Stats {
+    let _heap = features::hold_heap(HeapMode::On);
+    let run = |engine| {
+        objects::STATS.with(|s| s.set(Default::default()));
+        let out = features::with_edition(true, || super::super::edition_tests::on(engine, src));
+        assert!(out.contains(text), "{engine:?}: {out}");
+        objects::STATS.with(|s| s.get())
+    };
+    let (a, b) = (run(Engine::Ir), run(Engine::Jit));
+    Stats {
+        cycles: a.cycles.min(b.cycles),
+        live: a.live.max(b.live),
+        held: a.held.max(b.held),
+    }
+}
+
+#[test]
+fn trees_of_json_are_freed() {
+    let src = "import std.json;
+int size(String t) { match json.parse(t) { Ok(v) => { return v.size(); } Err(e) => { return 0; } } }
+void main() {
+    Json[] a = new Json[2000]; for i in 0..2000 { a[i] = json.ofInt(i); }
+    String t = json.stringify(json.ofArray(a)); int s = 0;
+    for i in 0..400 { s += size(t); }
+    println(\"{}\", s);
+}";
+    // About 20 MB of nodes.
+    let stats = stats_of(src, "800000");
+    assert!(stats.cycles >= 3, "{stats:?}");
+}
+
+#[test]
+fn objects_in_cycles_are_freed() {
+    // About 34 MB of rings, one of them alive at a time.
+    let src = "class N { N? other; int[] data; }
+void main() { int s = 0; for i in 0..700 { N a = new N(null, new int[12000]); N b = new N(a, new int[4]); a.other = b; s += len(b.other!.data); } println(\"{}\", s); }";
+    let stats = stats_of(src, "8400000");
+    assert!(stats.cycles > 2, "{stats:?}");
+    assert!(stats.held < 24 << 20, "{stats:?}");
+}
+
+// Native code collects while the interpreter below it holds qubits and objects of its own, and
+// while its own references are only in registers and stack slots.
+#[test]
+fn native_code_collects_below_a_function_with_qubits() {
+    all_modes(
+            "class Node { int v; Node? next; int[] data; }
+Node chain(int n) { Node head = new Node(0, null, new int[3]); for i in 1..n { Node m = new Node(i, head, new int[2 + i % 5]); m.data[0] = i; head = m; } return head; }
+int total(Node? n) { int sum = 0; while n != null { sum += n!.v + n!.data[0]; n = n!.next; } return sum; }
+int deep(Node n, int k) { if k == 0 { return n.v; } Node m = new Node(k, n, new int[1]); int below = deep(m, k - 1); return below + m.v + n.v + total(chain(3)); }
+void main() {
+    Qubit q = qubit();
+    h(q);
+    Node mine = chain(20);
+    String s = \"a\" + mine.v;
+    Node far = chain(300);
+    int d = deep(mine, 40);
+    Bit b = measure(q);
+    println(\"{} {} {} {}\", total(mine), total(far), d, s);
+}",
+            "380 89700 ",
+        );
+}
+
+// Moves references between fields and elements with nothing but a local variable holding them in
+// between, while the heap marks one object at every allocation.
+#[test]
+fn native_stores_show_the_heap_what_they_overwrite() {
+    all_modes(
+            "class Node { int v; Node? next; }
+int churn(Node?[] a, Node?[] b, Node[] c, int rounds) {
+    int junk = 0;
+    for r in 0..rounds {
+        int i = r * 7 % 48; int j = r * 11 % 48; int k = r * 5 % 48;
+        Node? x = a[i]; a[i] = null;
+        int[] t = new int[3]; junk += t[1];
+        Node? y = b[j]; b[j] = x;
+        junk += new Node(r, null).v;
+        Node? z = c[k].next; c[k].next = y;
+        junk += new Node(r, null).v;
+        a[i] = z;
+    }
+    return junk % 1000;
+}
+int sum(Node?[] a) { int s = 0; for i in 0..48 { if a[i] != null { s += a[i]!.v; } } return s; }
+void main() {
+    Node?[] a = new Node?[48]; Node?[] b = new Node?[48]; Node[] c = nodes(48);
+    for i in 0..48 { a[i] = new Node(i, null); b[i] = new Node(100 + i, null); c[i].next = new Node(1000 + i, null); }
+    churn(a, b, c, 6000);
+    int s = sum(a) + sum(b);
+    for i in 0..48 { if c[i].next != null { s += c[i].next!.v; } }
+    println(\"{}\", s);
+}
+Node[] nodes(int n) { List<Node> l = new List<Node>(); for i in 0..n { l.add(new Node(i, null)); } return l.toArray(); }",
+            "56184",
+        );
+}
+
+#[test]
+fn small_objects_made_in_a_loop_are_freed() {
+    // 32 MB of objects made without any other call, one of them alive at a time.
+    let src = "class N { long v; long w; }
+long make(int n) { long s = 0; for i in 0..n { N a = new N(i, 1); s += a.w; } return s; }
+void main() { println(\"{}\", make(1000000)); }";
+    let stats = stats_of(src, "1000000");
+    assert!(stats.cycles > 2, "{stats:?}");
+    assert!(stats.held < 12 << 20, "{stats:?}");
+}

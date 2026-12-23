@@ -26,6 +26,8 @@ pub struct Manifest {
     pub repository: Option<String>,
     /// Required `qxide` language version, such as `>=0.6`.
     pub qxide: Option<VersionReq>,
+    /// `edition = "2026"`: written in that language edition.
+    pub modern: bool,
     pub dependencies: BTreeMap<String, Dep>,
 }
 
@@ -108,6 +110,11 @@ pub fn parse(text: &str, dir: &Path) -> Result<Manifest> {
             VersionReq::parse(&r).map_err(|_| invalid(dir, msg::reason_bad_req("qxide", &r)))?,
         ),
     };
+    let modern = match string(pkg, "edition", dir)?.as_deref() {
+        None => false,
+        Some(crate::lang::features::EDITION_2026) => true,
+        Some(e) => return Err(invalid(dir, msg::reason_bad_edition(e))),
+    };
     let authors = match pkg.get("authors") {
         None => Vec::new(),
         Some(i) => i
@@ -140,6 +147,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Manifest> {
         authors,
         repository: string(pkg, "repository", dir)?,
         qxide,
+        modern,
         dependencies,
     })
 }

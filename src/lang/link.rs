@@ -4,14 +4,14 @@
 // the checker and interpreter see a single program and enforce linearity across modules
 // through ordinary function signatures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::ast::*;
 use super::check::BUILTINS;
 use super::diag::{Code, Diagnostic, Note, SourceMap, Span};
 use super::stdlib::{self, Access, Permissions};
-use super::{lexer, msg, parser};
+use super::{features, lexer, msg, parser};
 
 /// One package whose modules can be imported.
 #[derive(Debug, Clone)]
@@ -22,6 +22,8 @@ pub struct PackageRoot {
     pub src_dir: PathBuf,
     /// Indices into `Project::packages` of the packages this one may import.
     pub deps: Vec<usize>,
+    /// Written in the 2026 edition (`edition = "2026"` in its `qxide.toml`).
+    pub modern: bool,
 }
 
 /// The packages an entry file can import from; built by the package manager from `qxide.toml`.
@@ -53,6 +55,8 @@ struct Module {
     targets: Vec<Option<usize>>,
     // For each import, the alias of a module import (`import std.fs;` -> `fs`).
     aliases: Vec<Option<String>>,
+    // The text, where it starts in the source map and whether it is of the 2026 edition.
+    source: (String, usize, bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +76,9 @@ struct Linker<'a> {
     // Imports on the current DFS path as (importing module, import span).
     path: Vec<(usize, Span)>,
     errors: Vec<Diagnostic>,
+    // Qualified names of the top-level constants, and where they may be named (`Program::consts`).
+    constants: HashSet<String>,
+    consts: super::constants::Uses,
 }
 
 /// Lexes, parses and links `src` plus every module it imports. The source map covers all files
@@ -93,24 +100,35 @@ pub fn link(
         visit: Vec::new(),
         path: Vec::new(),
         errors: Vec::new(),
+        constants: HashSet::new(),
+        consts: HashMap::new(),
     };
-    let program = match parse_at(src, 0) {
+    let entry = project.and_then(|p| p.packages.get(p.entry_package));
+    let modern = entry.map_or_else(features::modern, |p| p.modern);
+    let program = match features::with_edition(modern, || parse_at(src, 0)) {
         Ok(p) => p,
         Err(d) => return (l.map, Err(vec![d])),
     };
-    // Single-file programs without imports take the old path unchanged.
-    if program.imports.is_empty() {
+    // Single-file programs without imports take the old path unchanged; constants need resolving.
+    if program.imports.is_empty() && !program.fns.iter().any(|f| f.constant) {
         let errors = extern_errors(&program, perms, true);
         if !errors.is_empty() {
             return (l.map, Err(errors));
         }
         let mut program = program;
         add_prelude(&mut l.map, &mut program);
+        program.inherit();
         program.lift_methods();
         return (l.map, Ok(program));
     }
     let pkg = project.map(|p| p.entry_package);
-    l.push_module(pkg, String::new(), String::new(), program);
+    l.push_module(
+        pkg,
+        String::new(),
+        String::new(),
+        program,
+        (src.to_string(), 0, modern),
+    );
     if let (Some(p), Some(path)) = (project, project.and_then(|p| p.entry_module.clone())) {
         l.by_key.insert((p.entry_package, path), 0);
     }
@@ -122,6 +140,7 @@ pub fn link(
         }
     }
     if l.errors.is_empty() {
+        l.free_parameters();
         l.resolve_names();
     }
     if !l.errors.is_empty() {
@@ -156,8 +175,10 @@ pub fn link(
         enums,
         ifaces,
         fns,
+        consts: std::mem::take(&mut l.consts),
     };
     add_prelude(&mut l.map, &mut program);
+    program.inherit();
     program.lift_methods();
     (l.map, Ok(program))
 }
@@ -241,11 +262,23 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
                 || (*n == "Option" && (map.mentions("List") || map.mentions("Map")))
         })
         .collect();
+    if p.has_classes()
+        && map.mentions("fill")
+        && !p.fns.iter().any(|f| f.name.name == "fill")
+        && !p.ifaces.iter().any(|i| i.name.name == "FillFunction")
+    {
+        let base = map.add("std/classes.qx", stdlib::CLASSES_PRELUDE);
+        let parsed = prelude(stdlib::CLASSES_PRELUDE, base, true, p);
+        if let Ok(fill) = parsed {
+            p.fns.extend(fill.fns);
+            p.ifaces.extend(fill.ifaces);
+        }
+    }
     // `Shared<T>` with `--experimental value-semantics`: a handle that shares one value.
     if let Some(name) = parser::values_prelude_struct() {
         if !declared(p, name) && map.mentions(name) {
             let base = map.add("std/shared.qx", stdlib::SHARED_PRELUDE);
-            if let Ok(shared) = parse_at(stdlib::SHARED_PRELUDE, base) {
+            if let Ok(shared) = prelude(stdlib::SHARED_PRELUDE, base, false, p) {
                 let structs = shared.structs.into_iter();
                 p.structs
                     .extend(structs.map(|s| StructDecl { prelude: true, ..s }));
@@ -256,7 +289,7 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
         return;
     }
     let base = map.add("std/prelude.qx", stdlib::PRELUDE);
-    let Ok(prelude) = parse_at(stdlib::PRELUDE, base) else {
+    let Ok(prelude) = prelude(stdlib::PRELUDE, base, false, p) else {
         return;
     };
     p.enums.extend(
@@ -285,11 +318,110 @@ fn shift_diag(mut d: Diagnostic, base: usize) -> Diagnostic {
     d
 }
 
-fn parse_at(src: &str, base: usize) -> Result<Program, Diagnostic> {
+// The prelude and the standard library are written in the first edition.
+fn first_edition(src: &str, base: usize) -> Result<Program, Diagnostic> {
+    features::with_edition(false, || parse_at(src, base))
+}
+
+// A prelude source for the program `p`. A type parameter is known by its name (`Option<T>`), so
+// one that `p` has a type of (`struct T`) goes by a name `p` does not use.
+fn prelude(src: &str, base: usize, modern: bool, p: &Program) -> Result<Program, Diagnostic> {
+    let structs = p.structs.iter().map(|s| &s.name.name);
+    let enums = p.enums.iter().map(|e| &e.name.name);
+    let ifaces = p.ifaces.iter().map(|i| &i.name.name);
+    let types: HashSet<&str> = structs.chain(enums).chain(ifaces).map(|n| &**n).collect();
+    let clash: Vec<&str> = PRELUDE_PARAMS
+        .iter()
+        .copied()
+        .filter(|n| types.contains(n))
+        .collect();
+    parse_renamed(src, base, modern, &clash, &types)
+}
+
+// `src` with each name of `clash` replaced by a new one, which is not in `types` or `src` either.
+fn parse_renamed(
+    src: &str,
+    base: usize,
+    modern: bool,
+    clash: &[&str],
+    types: &HashSet<&str>,
+) -> Result<Program, Diagnostic> {
+    features::with_edition(modern, || {
+        let mut toks = lex_at(src, base)?;
+        let word = |t: &lexer::Token| match &t.tok {
+            lexer::Tok::Ident(n) => Some(n.clone()),
+            _ => None,
+        };
+        let used: HashSet<String> = toks.iter().filter_map(word).collect();
+        let free = |name: &str| {
+            let mut all = (1..).map(|i| format!("{name}{i}"));
+            all.find(|n| !types.contains(n.as_str()) && !used.contains(n))
+        };
+        let new: HashMap<&str, String> =
+            clash.iter().filter_map(|n| Some((*n, free(n)?))).collect();
+        for t in &mut toks {
+            if let lexer::Tok::Ident(name) = &mut t.tok {
+                if let Some(n) = new.get(name.as_str()) {
+                    *name = n.clone();
+                }
+            }
+        }
+        parser::parse(toks)
+    })
+}
+
+fn types_of(p: &Program) -> HashSet<String> {
+    let structs = p.structs.iter().map(|s| &s.name.name);
+    let enums = p.enums.iter().map(|e| &e.name.name);
+    let ifaces = p.ifaces.iter().map(|i| &i.name.name);
+    structs.chain(enums).chain(ifaces).cloned().collect()
+}
+
+// The type parameters of the module, and the names of its functions, fields, methods, variants and
+// imports.
+fn names_of(p: &Program) -> (HashSet<String>, HashSet<String>) {
+    let methods = p.structs.iter().flat_map(|s| &s.methods);
+    let methods = methods.chain(p.enums.iter().flat_map(|e| &e.methods));
+    let fns: Vec<&FnDecl> = methods.chain(&p.fns).collect();
+    let params = p.structs.iter().flat_map(|s| &s.params);
+    let params = params
+        .chain(p.enums.iter().flat_map(|e| &e.params))
+        .chain(p.ifaces.iter().flat_map(|i| &i.params))
+        .chain(fns.iter().flat_map(|f| &f.tparams));
+    let visible = p
+        .structs
+        .iter()
+        .flat_map(|s| s.fields.iter().map(|f| &f.name));
+    let visible = visible
+        .chain(
+            p.enums
+                .iter()
+                .flat_map(|e| e.variants.iter().map(|v| &v.name)),
+        )
+        .chain(
+            p.ifaces
+                .iter()
+                .flat_map(|i| i.methods.iter().map(|m| &m.name)),
+        )
+        .chain(p.imports.iter().flat_map(|i| &i.module))
+        .chain(fns.iter().map(|f| &f.name));
+    let text = |i: &Ident| i.name.clone();
+    (params.map(text).collect(), visible.map(text).collect())
+}
+
+// The type parameters of the prelude sources (`stdlib::PRELUDE` and its companions).
+const PRELUDE_PARAMS: &[&str] = &["T", "E"];
+
+fn lex_at(src: &str, base: usize) -> Result<Vec<lexer::Token>, Diagnostic> {
     let mut toks = lexer::lex(src).map_err(|d| shift_diag(d, base))?;
     for t in &mut toks {
         t.span = shift(t.span, base);
     }
+    Ok(toks)
+}
+
+fn parse_at(src: &str, base: usize) -> Result<Program, Diagnostic> {
+    let toks = lex_at(src, base)?;
     // Token spans are already shifted, so parser diagnostics are too.
     parser::parse(toks)
 }
@@ -317,7 +449,14 @@ pub fn module_file(src_dir: &Path, path: &[String]) -> PathBuf {
 }
 
 impl Linker<'_> {
-    fn push_module(&mut self, pkg: Option<usize>, display: String, prefix: String, p: Program) {
+    fn push_module(
+        &mut self,
+        pkg: Option<usize>,
+        display: String,
+        prefix: String,
+        p: Program,
+        source: (String, usize, bool),
+    ) {
         let n = p.imports.len();
         self.modules.push(Module {
             pkg,
@@ -326,8 +465,34 @@ impl Linker<'_> {
             program: p,
             targets: vec![None; n],
             aliases: vec![None; n],
+            source,
         });
         self.visit.push(None);
+    }
+
+    // A type parameter of one module may have the name of a type of another (`<T>` and `struct T`),
+    // which neither can see: the parameter gets a new name. In one module it is an error (`Q0205`).
+    fn free_parameters(&mut self) {
+        let types: Vec<HashSet<String>> =
+            self.modules.iter().map(|m| types_of(&m.program)).collect();
+        for (k, m) in self.modules.iter_mut().enumerate() {
+            let others = types.iter().enumerate().filter(|(o, _)| *o != k);
+            let others: HashSet<&str> = others.flat_map(|(_, t)| t).map(String::as_str).collect();
+            let (params, visible) = names_of(&m.program);
+            let clash: Vec<&str> = params
+                .iter()
+                .map(String::as_str)
+                // A name that other modules can use has to stay.
+                .filter(|n| others.contains(n) && !types[k].contains(*n) && !visible.contains(*n))
+                .collect();
+            if clash.is_empty() {
+                continue;
+            }
+            let (src, base, modern) = &m.source;
+            if let Ok(p) = parse_renamed(src, *base, *modern, &clash, &others) {
+                m.program = p;
+            }
+        }
     }
 
     fn err(&mut self, code: Code, span: Span, message: String) -> &mut Diagnostic {
@@ -568,7 +733,11 @@ impl Linker<'_> {
         };
         let src = src.strip_prefix('\u{feff}').unwrap_or(&src).to_string();
         let base = self.map.add(&file.display().to_string(), &src);
-        let program = match parse_at(&src, base) {
+        let modern = self
+            .project
+            .and_then(|p| p.packages.get(key.0))
+            .is_some_and(|p| p.modern);
+        let program = match features::with_edition(modern, || parse_at(&src, base)) {
             Ok(p) => p,
             Err(d) => {
                 self.errors.push(d);
@@ -577,7 +746,7 @@ impl Linker<'_> {
         };
         let prefix = format!("{display}.");
         let id = self.modules.len();
-        self.push_module(Some(key.0), display, prefix, program);
+        self.push_module(Some(key.0), display, prefix, program, (src, base, modern));
         self.by_key.insert(key, id);
         Some(id)
     }
@@ -587,7 +756,7 @@ impl Linker<'_> {
         let name = key.1.first()?.clone();
         let src = stdlib::module_source(&name)?;
         let base = self.map.add(&format!("std/{name}.qx"), src);
-        let program = match parse_at(src, base) {
+        let program = match first_edition(src, base) {
             Ok(p) => p,
             Err(d) => {
                 self.errors.push(d);
@@ -597,7 +766,13 @@ impl Linker<'_> {
         let display = format!("std.{name}");
         let prefix = format!("{display}.");
         let id = self.modules.len();
-        self.push_module(Some(STD_PKG), display, prefix, program);
+        self.push_module(
+            Some(STD_PKG),
+            display,
+            prefix,
+            program,
+            (src.to_string(), base, false),
+        );
         self.by_key.insert(key, id);
         Some(id)
     }
@@ -613,6 +788,12 @@ impl Linker<'_> {
     fn resolve_names(&mut self) {
         // Every scope is built before any function is renamed, since scopes look up bare names.
         let scopes: Vec<Scope> = (0..self.modules.len()).map(|m| self.scope(m)).collect();
+        for m in &self.modules {
+            for f in m.program.fns.iter().filter(|f| f.constant) {
+                self.constants
+                    .insert(format!("{}{}", m.prefix, f.name.name));
+            }
+        }
         for (m, scope) in scopes.iter().enumerate() {
             let mut fns = std::mem::take(&mut self.modules[m].program.fns);
             for f in &mut fns {
@@ -777,6 +958,7 @@ impl Linker<'_> {
                     self.rewrite_expr(scope, end);
                     self.rewrite_block(scope, body);
                 }
+                Stmt::Checked(b) => self.rewrite_block(scope, b),
                 Stmt::While { cond, body, .. } => {
                     self.rewrite_expr(scope, cond);
                     self.rewrite_block(scope, body);
@@ -883,12 +1065,25 @@ impl Linker<'_> {
             }
             ExprKind::Field { recv, .. }
             | ExprKind::Try { expr: recv, .. }
+            | ExprKind::NonNull { expr: recv }
+            | ExprKind::Is { expr: recv, .. }
+            | ExprKind::Copy { expr: recv, .. }
             | ExprKind::Inout { expr: recv } => self.rewrite_expr(scope, recv),
-            ExprKind::Int(_)
-            | ExprKind::Double(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Str(_)
-            | ExprKind::Var(_) => {}
+            ExprKind::Null => {}
+            ExprKind::Lambda { body, .. } => self.rewrite_block(scope, body),
+            ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {}
+            ExprKind::Var(n) => {
+                let q = match (
+                    scope.local.get(n).or_else(|| scope.explicit.get(n)),
+                    scope.wild.get(n).map(Vec::as_slice),
+                ) {
+                    (Some(q), _) | (None, Some([(q, _)])) => q,
+                    _ => return,
+                };
+                if self.constants.contains(q) {
+                    self.consts.insert((e.span.start, e.span.end), q.clone());
+                }
+            }
         }
     }
 }

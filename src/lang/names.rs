@@ -102,17 +102,36 @@ pub fn rename(p: &mut Program, renames: &HashMap<(usize, usize), String>) {
         return;
     }
     for f in &mut p.fns {
-        block(&mut f.body, renames);
+        visit(&mut f.body, &mut |e| {
+            if let ExprKind::Call { name, .. } | ExprKind::Method { name, .. } = &mut e.kind {
+                if let Some(new) = renames.get(&(name.span.start, name.span.end)) {
+                    name.name = new.clone();
+                }
+            }
+        });
     }
 }
 
-fn block(b: &mut Block, r: &HashMap<(usize, usize), String>) {
+/// Calls `r` with every expression of `b`, an expression before its operands.
+pub fn visit(b: &mut Block, r: Visit<'_>) {
+    block(b, r);
+}
+
+/// `visit` for one expression.
+pub fn visit_expr(e: &mut Expr, r: Visit<'_>) {
+    expr(e, r);
+}
+
+type Visit<'a> = &'a mut dyn FnMut(&mut Expr);
+
+fn block(b: &mut Block, r: Visit<'_>) {
     for s in &mut b.stmts {
         match s {
             Stmt::Decl { init: e, .. } | Stmt::Assign { value: e, .. } | Stmt::Expr(e) => {
                 expr(e, r)
             }
             Stmt::If(i) => if_stmt(i, r),
+            Stmt::Checked(b) => block(b, r),
             Stmt::For {
                 start, end, body, ..
             } => {
@@ -153,7 +172,7 @@ fn block(b: &mut Block, r: &HashMap<(usize, usize), String>) {
     }
 }
 
-fn if_stmt(i: &mut IfStmt, r: &HashMap<(usize, usize), String>) {
+fn if_stmt(i: &mut IfStmt, r: Visit<'_>) {
     expr(&mut i.cond, r);
     block(&mut i.then, r);
     match &mut i.els {
@@ -163,20 +182,15 @@ fn if_stmt(i: &mut IfStmt, r: &HashMap<(usize, usize), String>) {
     }
 }
 
-fn expr(e: &mut Expr, r: &HashMap<(usize, usize), String>) {
+fn expr(e: &mut Expr, r: Visit<'_>) {
+    r(e);
     match &mut e.kind {
-        ExprKind::Call { name, args } => {
-            if let Some(new) = r.get(&(name.span.start, name.span.end)) {
-                name.name = new.clone();
-            }
+        ExprKind::Call { args, .. } => {
             for a in args {
                 expr(a, r);
             }
         }
-        ExprKind::Method { recv, name, args } => {
-            if let Some(new) = r.get(&(name.span.start, name.span.end)) {
-                name.name = new.clone();
-            }
+        ExprKind::Method { recv, args, .. } => {
             expr(recv, r);
             for a in args {
                 expr(a, r);
@@ -201,7 +215,12 @@ fn expr(e: &mut Expr, r: &HashMap<(usize, usize), String>) {
         }
         ExprKind::Field { recv, .. }
         | ExprKind::Try { expr: recv, .. }
+        | ExprKind::NonNull { expr: recv }
+        | ExprKind::Is { expr: recv, .. }
+        | ExprKind::Copy { expr: recv, .. }
         | ExprKind::Inout { expr: recv } => expr(recv, r),
+        ExprKind::Null => {}
+        ExprKind::Lambda { body, .. } => block(body, r),
         ExprKind::Int(_)
         | ExprKind::Double(_)
         | ExprKind::Bool(_)

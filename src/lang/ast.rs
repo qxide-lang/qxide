@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::diag::Span;
+use super::features;
 
 /// A compound type registered in the process-wide interner: an array type (keyed by its
 /// element type) or a struct or enum name. Programs in one process (LSP, parallel tests) share ids
@@ -12,22 +13,33 @@ use super::diag::Span;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TyId(u32);
 
+impl TyId {
+    /// The number native code compares (`jit::class_test`).
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     Array(Ty),
+    Opt(Ty),
     Named(String),
     Param(String),
     // `List`, `Map<String, int>`: built-in types and their instances, apart from any program
     // type of the same name.
     Native(String),
+    // An instance with a type parameter among its arguments.
+    Open(Ty, Vec<Ty>),
 }
 
-// Append-only: (element type of an array, source name), with a hash index so N types intern in
+// Append-only: (element type of an array, name, name in the 2026 edition), with a hash index so N types intern in
 // O(N). Bounded by the distinct array types, struct and enum names (generic instances included:
 // `Pair<int, String>` is the named type of that text) and type parameters ever written.
 #[derive(Default)]
 struct Interner {
-    entries: Vec<(Option<Ty>, &'static str)>,
+    entries: Vec<(Option<Ty>, &'static str, &'static str)>,
     index: HashMap<Key, u32>,
     // Instance id -> (generic base type, type arguments).
     insts: HashMap<u32, (Ty, Vec<Ty>)>,
@@ -43,12 +55,22 @@ fn types() -> MutexGuard<'static, Interner> {
 
 // `name` runs before the lock is taken: naming an element type locks the interner too.
 fn intern(key: Key, elem: Option<Ty>, name: String) -> TyId {
+    intern_as(key, elem, name, None)
+}
+
+// `modern`: the name in the 2026 edition where it differs.
+fn intern_as(key: Key, elem: Option<Ty>, name: String, modern: Option<String>) -> TyId {
     let mut t = types();
     if let Some(&i) = t.index.get(&key) {
         return TyId(i);
     }
     let i = t.entries.len() as u32;
-    t.entries.push((elem, Box::leak(name.into_boxed_str())));
+    let name: &'static str = Box::leak(name.into_boxed_str());
+    let modern = match modern {
+        Some(m) if m != name => Box::leak(m.into_boxed_str()),
+        _ => name,
+    };
+    t.entries.push((elem, name, modern));
     t.index.insert(key, i);
     TyId(i)
 }
@@ -59,8 +81,15 @@ fn named(name: &str) -> TyId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ty {
+    // 64 bits: `int` in the first edition, `long` in the 2026 edition.
     Int,
     Double,
+    // `int`, `short`, `byte` and `float` of the 2026 edition (docs/design/edition-2026.md). Values
+    // are a sign-extended `Value::Int` and a `Value::Double` that an `f32` represents.
+    I32,
+    I16,
+    I8,
+    F32,
     Boolean,
     // Immutable text; a build-time value like `int`.
     String,
@@ -86,13 +115,46 @@ pub enum Ty {
     Iface(TyId),
     // `List<int>`, `Map<String, int>`, `Random`: built-in reference types (src/lang/native.rs).
     Native(TyId),
+    // `Body?`: a reference or `null` (docs/design/classes.md).
+    Opt(TyId),
 }
 
 impl Ty {
     /// The array type with elements of type `elem`.
     pub fn array_of(elem: Ty) -> Ty {
-        let name = format!("{}[]", elem.name());
-        Ty::Array(intern(Key::Array(elem), Some(elem), name))
+        let name = format!("{}[]", elem.key_name());
+        let modern = format!("{}[]", elem.modern_name());
+        Ty::Array(intern_as(Key::Array(elem), Some(elem), name, Some(modern)))
+    }
+
+    /// `t?`: `t` or `null`.
+    pub fn opt_of(t: Ty) -> Ty {
+        let name = format!("{}?", t.key_name());
+        let modern = format!("{}?", t.modern_name());
+        Ty::Opt(intern_as(Key::Opt(t), Some(t), name, Some(modern)))
+    }
+
+    /// The type of `null` itself, which any `T?` takes.
+    pub fn null() -> Ty {
+        let t = Ty::Error;
+        Ty::Opt(intern_as(Key::Opt(t), Some(t), "null".to_string(), None))
+    }
+
+    /// `T` of `T?`.
+    pub fn opt(self) -> Option<Ty> {
+        match self {
+            Ty::Opt(TyId(i)) => types().entries.get(i as usize).and_then(|(e, ..)| *e),
+            _ => None,
+        }
+    }
+
+    /// The type without the arrays and `?` around it.
+    pub fn innermost(self) -> Ty {
+        let mut t = self;
+        while let Some(e) = t.elem().or_else(|| t.opt()) {
+            t = e;
+        }
+        t
     }
 
     /// The type of the `struct` named `name`.
@@ -127,12 +189,18 @@ impl Ty {
     /// `Base<args>`: an instance of the generic struct or enum `base`. Its name is the source
     /// text, so `struct_named("Pair<int, String>")` is the same type.
     pub fn instance(base: Ty, args: &[Ty]) -> Ty {
-        let names: Vec<&str> = args.iter().map(|a| a.name()).collect();
-        let name = format!("{}<{}>", base.name(), names.join(", "));
-        let id = match base {
-            Ty::Native(_) => intern(Key::Native(name.clone()), None, name),
-            _ => named(&name),
+        let text = |of: fn(Ty) -> &'static str| {
+            let names: Vec<&str> = args.iter().map(|a| of(*a)).collect();
+            format!("{}<{}>", of(base), names.join(", "))
         };
+        let (name, modern) = (text(Ty::key_name), text(Ty::modern_name));
+        let key = match base {
+            // `Option<T>` of a parameter `T` reads like that of a `struct T`, which it is not.
+            _ if args.iter().any(|a| a.has_param()) => Key::Open(base, args.to_vec()),
+            Ty::Native(_) => Key::Native(name.clone()),
+            _ => Key::Named(name.clone()),
+        };
+        let id = intern_as(key, None, name, Some(modern));
         types()
             .insts
             .entry(id.0)
@@ -166,6 +234,10 @@ impl Ty {
                 Some(e) => Ty::array_of(e.subst(f)),
                 None => self,
             },
+            Ty::Opt(_) => match self.opt() {
+                Some(e) => Ty::opt_of(e.subst(f)),
+                None => self,
+            },
             _ => match self.generic_args() {
                 Some((base, args)) => {
                     let args: Vec<Ty> = args.iter().map(|a| a.subst(f)).collect();
@@ -181,6 +253,7 @@ impl Ty {
         match self {
             Ty::Param(_) => true,
             Ty::Array(_) => self.elem().is_some_and(Ty::has_param),
+            Ty::Opt(_) => self.opt().is_some_and(Ty::has_param),
             Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_) | Ty::Native(_) => self
                 .generic_args()
                 .is_some_and(|(_, a)| a.iter().any(|t| t.has_param())),
@@ -192,6 +265,7 @@ impl Ty {
     pub fn size(self) -> usize {
         match self {
             Ty::Array(_) => 1 + self.elem().map_or(0, Ty::size),
+            Ty::Opt(_) => 1 + self.opt().map_or(0, Ty::size),
             Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_) | Ty::Native(_) => {
                 1 + self
                     .generic_args()
@@ -204,7 +278,7 @@ impl Ty {
     /// The element type of an array type.
     pub fn elem(self) -> Option<Ty> {
         match self {
-            Ty::Array(TyId(i)) => types().entries.get(i as usize).and_then(|(e, _)| *e),
+            Ty::Array(TyId(i)) => types().entries.get(i as usize).and_then(|(e, ..)| *e),
             _ => None,
         }
     }
@@ -215,6 +289,10 @@ impl Ty {
         matches!(
             self,
             Ty::Int
+                | Ty::I32
+                | Ty::I16
+                | Ty::I8
+                | Ty::F32
                 | Ty::Double
                 | Ty::Boolean
                 | Ty::String
@@ -224,20 +302,69 @@ impl Ty {
                 | Ty::Param(_)
                 | Ty::Iface(_)
                 | Ty::Native(_)
+                | Ty::Opt(_)
         )
     }
 
+    /// The name in diagnostics, as the edition at hand writes it.
     pub fn name(self) -> &'static str {
+        if features::modern() {
+            self.modern_name()
+        } else {
+            self.key_name()
+        }
+    }
+
+    fn entry_name(self, modern: bool) -> &'static str {
         match self {
             Ty::Array(TyId(i))
             | Ty::Struct(TyId(i))
             | Ty::Enum(TyId(i))
             | Ty::Param(TyId(i))
             | Ty::Iface(TyId(i))
-            | Ty::Native(TyId(i)) => types()
+            | Ty::Native(TyId(i))
+            | Ty::Opt(TyId(i)) => types()
                 .entries
                 .get(i as usize)
-                .map_or("{error}", |(_, n)| *n),
+                .map_or("{error}", |(_, n, m)| if modern { *m } else { *n }),
+            _ => "{error}",
+        }
+    }
+
+    /// The name in the 2026 edition.
+    fn modern_name(self) -> &'static str {
+        match self {
+            Ty::Int => "long",
+            Ty::I32 => "int",
+            Ty::I16 => "short",
+            Ty::I8 => "byte",
+            Ty::F32 => "float",
+            Ty::Array(_)
+            | Ty::Struct(_)
+            | Ty::Enum(_)
+            | Ty::Param(_)
+            | Ty::Iface(_)
+            | Ty::Native(_)
+            | Ty::Opt(_) => self.entry_name(true),
+            _ => self.key_name(),
+        }
+    }
+
+    /// The name that identifies the type in every edition: instances and method functions are
+    /// named with it. The narrow types' names cannot be written in a program.
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Ty::Array(_)
+            | Ty::Struct(_)
+            | Ty::Enum(_)
+            | Ty::Param(_)
+            | Ty::Iface(_)
+            | Ty::Native(_)
+            | Ty::Opt(_) => self.entry_name(false),
+            Ty::I32 => "int:32",
+            Ty::I16 => "int:16",
+            Ty::I8 => "int:8",
+            Ty::F32 => "float:32",
             Ty::Int => "int",
             Ty::Double => "double",
             Ty::Boolean => "boolean",
@@ -255,6 +382,16 @@ impl Ty {
 
     /// Type names as written in source (`void` is only valid as a return type).
     pub fn from_name(s: &str) -> Option<Ty> {
+        if features::modern() {
+            match s {
+                "int" => return Some(Ty::I32),
+                "long" => return Some(Ty::Int),
+                "short" => return Some(Ty::I16),
+                "byte" => return Some(Ty::I8),
+                "float" => return Some(Ty::F32),
+                _ => {}
+            }
+        }
         Some(match s {
             "int" => Ty::Int,
             "double" => Ty::Double,
@@ -278,7 +415,27 @@ impl Ty {
     }
 
     pub fn is_numeric(self) -> bool {
-        matches!(self, Ty::Int | Ty::Double)
+        self.is_int() || matches!(self, Ty::F32 | Ty::Double)
+    }
+
+    /// An integer type of any width.
+    pub fn is_int(self) -> bool {
+        matches!(self, Ty::Int | Ty::I32 | Ty::I16 | Ty::I8)
+    }
+
+    /// Whether a value of type `from` is accepted here without a cast: Java's widening of
+    /// numbers.
+    pub fn widens_from(self, from: Ty) -> bool {
+        let rank = |t| match t {
+            Ty::I8 => 1,
+            Ty::I16 => 2,
+            Ty::I32 => 3,
+            Ty::Int => 4,
+            Ty::F32 => 5,
+            Ty::Double => 6,
+            _ => 0,
+        };
+        rank(from) != 0 && rank(from) < rank(self)
     }
 }
 
@@ -295,13 +452,111 @@ pub struct Program {
     pub enums: Vec<EnumDecl>,
     pub ifaces: Vec<IfaceDecl>,
     pub fns: Vec<FnDecl>,
+    // Names that stand for a constant unless a variable in scope hides it, found when linking:
+    // their span and the constant's qualified name.
+    pub consts: super::constants::Uses,
 }
 
 impl Program {
+    /// Whether a file of the program is in the 2026 edition, whose types need more work
+    /// (`features::with_classes`). The entry's edition is the one at hand.
+    pub fn has_classes(&self) -> bool {
+        super::features::modern()
+            || self.structs.iter().any(|s| s.class || s.value)
+            || self.fns.iter().any(|f| f.modern)
+    }
+
     /// Moves the methods of every struct and enum into `fns` as ordinary functions: `len` of
     /// `Vec2` becomes `Vec2.len` with a first parameter `this` of the type (`Box<T>` for a generic
     /// type, whose parameters the method shares). Linking and the IDE call this once the bodies
     /// are final; later passes see methods only through `FnDecl::method`.
+    /// The classes above each class, nearest first; empty for one whose parents form a cycle or
+    /// are not ordinary classes (the checker reports those).
+    pub fn ancestors(&self) -> HashMap<Ty, Vec<Ty>> {
+        let parents: HashMap<Ty, Ty> = self
+            .structs
+            .iter()
+            .filter(|s| s.class && s.params.is_empty())
+            .map(|s| {
+                let t = Ty::struct_named(&s.name.name);
+                (t, s.parent.map_or(t, |(p, _)| p))
+            })
+            .collect();
+        let mut out = HashMap::new();
+        for (&t, &p) in &parents {
+            let (mut above, mut at) = (Vec::new(), (t, p));
+            while at.0 != at.1 {
+                let Some(&next) = parents.get(&at.1) else {
+                    above.clear();
+                    break;
+                };
+                if at.1 == t || above.contains(&at.1) {
+                    above.clear();
+                    break;
+                }
+                above.push(at.1);
+                at = (at.1, next);
+            }
+            out.insert(t, above);
+        }
+        out
+    }
+
+    /// Gives every class the fields and interfaces of the classes above it, their fields first:
+    /// a field has the same index in an object of a class and of the classes below it.
+    pub fn inherit(&mut self) {
+        let above = self.ancestors();
+        if above.values().all(Vec::is_empty) {
+            return;
+        }
+        type Own = (Vec<Field>, Vec<(Ty, Span)>);
+        let own: HashMap<Ty, Own> = self
+            .structs
+            .iter()
+            .map(|s| {
+                let t = Ty::struct_named(&s.name.name);
+                (t, (s.fields.clone(), s.implements.clone()))
+            })
+            .collect();
+        for s in &mut self.structs {
+            let Some(list) = above.get(&Ty::struct_named(&s.name.name)) else {
+                continue;
+            };
+            for a in list {
+                let (fields, ifaces) = &own[a];
+                s.fields.splice(0..0, fields.iter().cloned());
+                for i in ifaces {
+                    if !s.implements.iter().any(|(t, _)| *t == i.0) {
+                        s.implements.push(*i);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The method a call runs on an object of each type: its own or the nearest class's above.
+    pub fn dispatch(&self) -> HashMap<(Ty, &str), usize> {
+        let mut own: HashMap<Ty, Vec<(&str, usize)>> = HashMap::new();
+        for (i, f) in self.fns.iter().enumerate() {
+            if let (Some(m), Some(this)) = (f.method.as_deref(), f.params.first()) {
+                own.entry(this.ty).or_default().push((m, i));
+            }
+        }
+        let above = self.ancestors();
+        let mut out = HashMap::new();
+        for (&t, ms) in &own {
+            out.extend(ms.iter().map(|&(m, i)| ((t, m), i)));
+        }
+        for (&t, list) in &above {
+            for a in list {
+                for &(m, i) in own.get(a).into_iter().flatten() {
+                    out.entry((t, m)).or_insert(i);
+                }
+            }
+        }
+        out
+    }
+
     pub fn lift_methods(&mut self) {
         let mut lifted = Vec::new();
         let owners = self
@@ -400,8 +655,15 @@ pub struct Variant {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub name: Ident,
+    // `class` of the 2026 edition: a shared object; its fields may lead back to it.
+    pub class: bool,
+    // `struct` of the 2026 edition: a value, copied when it is
+    // stored or passed (src/lang/copies.rs).
+    pub value: bool,
     // Type parameters (`<A, B>`), empty for an ordinary struct.
     pub params: Vec<Ident>,
+    // `extends Entity`, for a class: `Program::inherit` puts what it has before the class's own.
+    pub parent: Option<(Ty, Span)>,
     // `implements Shape, Ordered<Money>`: the interfaces and where each is written.
     pub implements: Vec<(Ty, Span)>,
     pub fields: Vec<Field>,
@@ -447,6 +709,10 @@ pub struct FnDecl {
     // Span of `inout` before a method's return type (`--experimental value-semantics` only): the
     // method may change `this`, whose parameter then has `inout`.
     pub mutating: Option<Span>,
+    // Written in the 2026 edition, until `numbers::lower` has made its operations explicit.
+    pub modern: bool,
+    // A top-level constant (src/lang/constants.rs): no parameters, and `return value;` as the body.
+    pub constant: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +786,9 @@ pub enum Stmt {
         index: Expr,
         op: Option<BinOp>,
         value: Expr,
+        // With `op`: `value` may report an error, and that of a wrong index comes before it
+        // (`compound::lower`).
+        index_first: bool,
         span: Span,
     },
     // `match e { pattern => { ... } ... }`; `span` is the `match` keyword.
@@ -528,6 +797,9 @@ pub enum Stmt {
         arms: Vec<Arm>,
         span: Span,
     },
+    // `checked { ... }` of the 2026 edition: `int` and `long` arithmetic written in it reports
+    // overflow (`numbers::lower`).
+    Checked(Block),
     Expr(Expr),
 }
 
@@ -588,6 +860,9 @@ pub enum UnOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
+    // `==` and `!=` of references and `null`: the same object? `nulls::lower` makes them.
+    Same,
+    NotSame,
     Add,
     Sub,
     Mul,
@@ -608,9 +883,58 @@ pub enum BinOp {
     Shl,
     Shr,
     UShr,
+    // An operation of the 2026 edition on numbers of a given width; the ones above are the first
+    // edition's 64-bit rules. Only `numbers::lower` makes these.
+    In(Num, Arith),
+}
+
+/// The numbers a `BinOp::In` computes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Num {
+    // Wrap around.
+    I64,
+    I32,
+    // `checked { }`: a result outside the type is `Q0401`.
+    C32,
+    C16,
+    C8,
+    // The result is rounded to an `f32`.
+    F32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arith {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    UShr,
+    // Only in `slot op= v` of a `checked` block, whose result may not fit the slot.
+    And,
+    Or,
+    Xor,
 }
 
 impl BinOp {
+    /// The operation without its number rules.
+    pub fn arith(self) -> Option<Arith> {
+        Some(match self {
+            BinOp::Add => Arith::Add,
+            BinOp::Sub => Arith::Sub,
+            BinOp::Mul => Arith::Mul,
+            BinOp::Div => Arith::Div,
+            BinOp::Rem => Arith::Rem,
+            BinOp::Shl => Arith::Shl,
+            BinOp::Shr => Arith::Shr,
+            BinOp::UShr => Arith::UShr,
+            BinOp::In(_, a) => a,
+            _ => return None,
+        })
+    }
+
     pub fn is_bitwise(self) -> bool {
         matches!(
             self,
@@ -664,6 +988,33 @@ pub enum ExprKind {
     NewStruct {
         ty: Ty,
         args: Vec<Expr>,
+    },
+    // The value of `expr`, of type `ty`, for a second place: a copy of a value struct or, with
+    // `elems`, the new array from `toArray`, `keys` or `values` with a copy of each element. Other
+    // arrays are shared: their elements stay the same places. `mono` removes it.
+    Copy {
+        ty: Ty,
+        elems: bool,
+        expr: Box<Expr>,
+    },
+    // `x instanceof Player p`: whether the object is one. `p` is then the object, else `null`;
+    // the parser declares it before the statement.
+    Is {
+        expr: Box<Expr>,
+        ty: Ty,
+        bind: Option<Ident>,
+    },
+    // `null`, and `x!`: the value of a `T?`, which must not be `null` (`Q0423`).
+    Null,
+    NonNull {
+        expr: Box<Expr>,
+    },
+    // `(x, y) -> x * y` (`value`: the body is `return x * y;`) or `() -> { ... }` of the 2026
+    // edition; `lambdas::lift` removes it after the check.
+    Lambda {
+        params: Vec<Ident>,
+        body: Block,
+        value: bool,
     },
     // `Shape.Circle(2.0)` or `Shape.Empty`: the payload in declaration order.
     Variant {

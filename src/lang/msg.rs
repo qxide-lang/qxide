@@ -22,6 +22,131 @@ pub fn invalid_escape(ch: char) -> String {
     format!("unknown escape sequence `\\{ch}`")
 }
 
+pub fn edition_with_values() -> String {
+    "edition 2026 does not work with `--experimental value-semantics`".into()
+}
+
+pub fn not_constant() -> String {
+    "a top-level constant must be made of literals, operators and other constants".into()
+}
+
+pub fn constant_type(ty: &str) -> String {
+    format!("a top-level constant is a number, `boolean` or `String`; found `{ty}`")
+}
+
+pub fn null_value() -> String {
+    "this value is `null`".into()
+}
+
+pub fn no_value_pattern(ty: &str) -> String {
+    format!("`instanceof` cannot name a `{ty}`: it is a value, not an object")
+}
+
+pub fn help_no_value_pattern(ty: &str) -> String {
+    format!("test with `x instanceof {ty}` and take a copy with `({ty}) x`")
+}
+
+pub fn store_to_copy(ty: &str) -> String {
+    format!("this changes a copy: `{ty}` is a struct, and the value here is not kept")
+}
+
+pub fn help_store_to_copy() -> String {
+    "store through the index (`xs[i].f = v`), or change a variable and store it back, or declare the type as a `class`".into()
+}
+
+pub fn bad_parent(ty: &str) -> String {
+    format!("`{ty}` cannot be extended: a class extends one class without type parameters")
+}
+
+pub fn parent_cycle(ty: &str) -> String {
+    format!("class `{ty}` extends itself")
+}
+
+pub fn override_mismatch(m: &str, parent: &str) -> String {
+    format!("`{m}` replaces a method of `{parent}` and needs the same parameter types, `consume` markers and return type")
+}
+
+pub fn never_is(from: &str, to: &str) -> String {
+    format!("a value of type `{from}` is never a `{to}`")
+}
+
+pub fn bind_shadows(name: &str) -> String {
+    format!("variable `{name}` already exists here")
+}
+
+pub fn wrong_object(found: &str, want: &str) -> String {
+    format!("the object is a `{found}`, not a `{want}`")
+}
+
+pub fn maybe_null(ty: &str) -> String {
+    format!("a value of type `{ty}` may be `null` here")
+}
+
+pub fn help_maybe_null() -> String {
+    "test it first (`if x != null { ... }`; a field goes into a variable), or write `x!` to stop the program if it is `null`".into()
+}
+
+pub fn bad_nullable(ty: &str) -> String {
+    format!("`{ty}?` is not a type: only classes, interfaces, arrays, `String`, `List` and `Map` can be `null`")
+}
+
+pub fn null_needs_type() -> String {
+    "`null` needs a declared type such as `Body? x = null;`".into()
+}
+
+pub fn no_default_class(ty: &str) -> String {
+    format!("elements of class `{ty}` have no default value")
+}
+
+pub fn help_no_default_class(ty: &str) -> String {
+    format!("make each one, `fill(n, i -> new {ty}(...))`, or start with `null`: `new {ty}?[n]`")
+}
+
+pub fn lambda_target(found: Option<&str>) -> String {
+    match found {
+        Some(t) => format!("a lambda needs an interface with exactly one method here, not `{t}`"),
+        None => "a lambda needs a declared type: an interface with exactly one method".into(),
+    }
+}
+
+pub fn lambda_reassigned(name: &str) -> String {
+    format!("a lambda cannot capture `{name}`, which is assigned again; copy it to another variable first")
+}
+
+pub fn lambda_consume(method: &str) -> String {
+    format!("a lambda cannot implement `{method}`, which consumes a qubit; write a struct that implements the interface")
+}
+
+pub fn lambda_quantum(name: &str) -> String {
+    format!(
+        "a lambda cannot capture `{name}`: qubits and measurement results stay in their function"
+    )
+}
+
+pub fn constant_main() -> String {
+    "`main` is the program's entry function and cannot be a constant".into()
+}
+
+pub fn constant_cycle(name: &str) -> String {
+    format!("the constant `{name}` depends on itself")
+}
+
+pub fn int32_too_large() -> String {
+    "integer literal is too large for `int`; add `L` for a `long`".into()
+}
+
+pub fn bad_radix_number() -> String {
+    "this hexadecimal or binary literal has no digits or does not fit 64 bits".into()
+}
+
+pub fn help_narrow(ty: &str) -> String {
+    format!("convert it with a cast: `({ty}) value`")
+}
+
+pub fn help_float_literal() -> String {
+    "write a `float` literal with `f`, as in `1.5f`, or cast with `(float)`".into()
+}
+
 pub fn int_too_large() -> String {
     "integer literal is too large for `int`".into()
 }
@@ -92,6 +217,26 @@ pub fn arity(name: &str, want: usize, got: usize) -> String {
 
 pub fn type_mismatch(want: &str, found: &str) -> String {
     format!("mismatched types: expected `{want}`, found `{found}`")
+}
+
+pub fn no_comparison(op: &str, ty: &str) -> String {
+    format!("`{op}` does not work on `{ty}`")
+}
+
+pub fn help_compare_struct() -> String {
+    "compare the fields instead, as in `a.x == b.x`".to_string()
+}
+
+pub fn help_compare_enum() -> String {
+    "use `match` to find out which variant a value is".to_string()
+}
+
+pub fn help_compare_array() -> String {
+    "compare the lengths and then each element in a loop".to_string()
+}
+
+pub fn help_order_string() -> String {
+    "strings can be compared only with `==` and `!=`".to_string()
 }
 
 pub fn duplicate_def(name: &str) -> String {
@@ -298,7 +443,10 @@ pub fn random_bound(bound: i64) -> String {
     format!("invalid bound for `nextInt`: bound must be positive, got {bound}")
 }
 
-pub fn map_key(ty: &str) -> String {
+pub fn map_key(ty: &str, structs: bool) -> String {
+    if structs {
+        return format!("invalid key type `{ty}`: `Map` keys must be integers, `String`, `boolean`, or structs with only such fields");
+    }
     format!("invalid key type `{ty}`: `Map` keys must be `int`, `String`, or `boolean`")
 }
 
@@ -852,7 +1000,7 @@ pub fn help_ffi_not_entry() -> String {
 }
 
 pub fn bad_extern_type(ty: &str) -> String {
-    format!("`extern` functions take and return only `int` (C `int64_t`) and `double`, or return `void`; found `{ty}`")
+    format!("`extern` functions take and return only `{}` (C `int64_t`) and `double`, or return `void`; found `{ty}`", super::ast::Ty::Int.name())
 }
 
 pub fn extern_too_many(max: usize) -> String {
@@ -1031,8 +1179,17 @@ pub fn cannot_infer(ty: &str) -> String {
     format!("cannot infer type arguments for `{ty}`")
 }
 
-pub fn help_cannot_infer(ty: &str) -> String {
-    format!("specify the type arguments explicitly, as in `{ty}<int>.None`, or declare the variable with its full type")
+/// A type argument for an example where none is known: the error of a `Result` and the key of a
+/// `Map` are most often text.
+pub fn example_arg(ty: &str, i: usize) -> &'static str {
+    match (ty, i) {
+        ("Result", 1) | ("Map", 0) => "String",
+        _ => "int",
+    }
+}
+
+pub fn help_cannot_infer(example: &str) -> String {
+    format!("specify the type arguments explicitly, as in `{example}`, or declare the variable with its full type")
 }
 
 pub fn unused_type_param(param: &str, name: &str) -> String {

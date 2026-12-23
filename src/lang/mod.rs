@@ -4,9 +4,13 @@
 mod array;
 mod ast;
 mod check;
+mod classify;
 // The desktop runtime (crates/qxide-app-runtime) uses all of it; the CLI only checks commands.
 #[allow(dead_code)]
 pub mod command;
+mod compound;
+mod constants;
+mod copies;
 mod diag;
 // `qxide doc`: the CLI only.
 #[allow(dead_code)]
@@ -16,6 +20,7 @@ mod explain;
 pub mod features;
 mod ffi;
 mod fmt;
+mod heap;
 pub mod ide;
 mod interp;
 pub mod ir;
@@ -23,6 +28,7 @@ pub mod ir;
 #[cfg(feature = "jit")]
 mod jit;
 mod json;
+mod lambdas;
 mod lexer;
 mod link;
 mod machine;
@@ -30,6 +36,8 @@ mod mono;
 mod msg;
 mod names;
 mod native;
+mod nulls;
+mod numbers;
 mod parser;
 mod pure;
 mod record;
@@ -61,6 +69,12 @@ mod limits_tests;
 #[cfg(test)]
 mod app_limits_tests;
 
+#[cfg(test)]
+mod classes_tests;
+#[cfg(test)]
+mod compound_tests;
+#[cfg(test)]
+mod edition_tests;
 #[cfg(test)]
 mod names_tests;
 
@@ -118,6 +132,13 @@ pub fn read_file(path: &Path) -> std::io::Result<String> {
 }
 
 impl<'a> Input<'a> {
+    /// Whether the source is in the 2026 edition: as its package says, else as the command line.
+    pub fn modern(&self) -> bool {
+        self.project
+            .and_then(|p| p.packages.get(p.entry_package))
+            .map_or_else(features::modern, |p| p.modern)
+    }
+
     /// A lone file: no project, so any `import` other than `std` is an error. Standard modules
     /// as in `qxide run` without `--allow`.
     pub fn file(name: &'a str, src: &'a str) -> Self {
@@ -140,34 +161,67 @@ fn front_input(
     input: &Input,
     require_main: bool,
 ) -> (SourceMap, Result<ast::Program, Vec<Diagnostic>>) {
+    features::with_edition(input.modern(), || front_in_edition(input, require_main))
+}
+
+// `front_input`, with diagnostics naming types as the entry's edition does.
+fn front_in_edition(
+    input: &Input,
+    require_main: bool,
+) -> (SourceMap, Result<ast::Program, Vec<Diagnostic>>) {
     let src = strip_bom(input.src);
     let (map, linked) = link::link(input.name, src, input.project, input.read, &input.perms);
     set_warnings(&map, &[]);
-    let checked = linked.and_then(|mut program| {
-        let (errors, inferred) = check::check_infer(&program, require_main);
-        set_warnings(&map, &inferred.warnings);
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-        // Deprecated aliases become their canonical names before any engine sees the program.
-        names::rename(&mut program, &inferred.renames);
-        let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
-        // An instance such as `Wrap<Shape>` may reach itself through an interface.
-        let cycles = check::type_cycles(&program);
-        if !cycles.is_empty() {
-            return Err(cycles);
-        }
-        // Instances are ordinary declarations: the concrete program checks cleanly again. With
-        // value semantics the instances decide what the generic check left open, and
-        // `values_lowered` reports what they find.
-        #[cfg(debug_assertions)]
-        if !features::value_semantics() {
-            let again = check::check_with(&program, require_main);
-            debug_assert!(again.is_empty(), "monomorphized program: {again:?}");
-        }
-        values_lowered(program, require_main)
+    let checked = linked.and_then(|program| {
+        features::with_classes(program.has_classes(), || {
+            checked_program(program, &map, require_main)
+        })
     });
     (map, checked)
+}
+
+// The linked program checked and lowered to what the engines run.
+fn checked_program(
+    mut program: ast::Program,
+    map: &SourceMap,
+    require_main: bool,
+) -> Result<ast::Program, Vec<Diagnostic>> {
+    if features::value_semantics() {
+        if let Some(f) = program.fns.iter().find(|f| f.modern) {
+            let at = f.name.span;
+            let text = msg::edition_with_values();
+            return Err(vec![Diagnostic::new(Code::RemovedSyntax, at, text)]);
+        }
+    }
+    let (errors, mut inferred) = check::check_infer(&program, require_main);
+    set_warnings(map, &inferred.warnings);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    // Deprecated aliases become their canonical names before any engine sees the program.
+    names::rename(&mut program, &inferred.renames);
+    let _modern = numbers::lower(&mut program, &mut inferred.numbers);
+    constants::inline(&mut program, &inferred.consts).map_err(|d| vec![d])?;
+    nulls::lower(&mut program, &inferred);
+    copies::mark(&mut program, &inferred.copies);
+    lambdas::lift(&mut program, &inferred.lambdas);
+    let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
+    // An instance such as `Wrap<Shape>` may reach itself through an interface.
+    let cycles = check::type_cycles(&program);
+    if !cycles.is_empty() {
+        return Err(cycles);
+    }
+    // Instances are ordinary declarations: the concrete program checks cleanly again. With
+    // value semantics the instances decide what the generic check left open, and
+    // `values_lowered` reports what they find.
+    #[cfg(debug_assertions)]
+    if !features::value_semantics() && !_modern {
+        let again = check::check_with(&program, require_main);
+        debug_assert!(again.is_empty(), "monomorphized program: {again:?}");
+    }
+    let mut program = values_lowered(program, require_main)?;
+    compound::lower(&mut program);
+    Ok(program)
 }
 
 // `--experimental value-semantics`: the errors the instances of generic code report once
@@ -496,7 +550,8 @@ pub fn format(name: &str, src: &str) -> Result<String, Failure> {
     Ok(out)
 }
 
-/// What `qxide fix` did to one file.
+/// What `fix` did to one file.
+#[cfg(test)]
 pub struct Fixed {
     /// The source with every applied fix.
     pub src: String,
@@ -510,11 +565,12 @@ pub struct Fixed {
     pub copies: Vec<usize>,
 }
 
-/// `qxide fix`: applies the first quick fix of the first error that has one, checks again, and
+/// For tests of the quick fixes: applies the first quick fix of the first error that has one, checks again, and
 /// repeats until no error offers a fix (at most `FIX_ROUNDS` times). Only fixes inside the file
 /// itself are applied (the entry file is the first in the source map, at offset 0). Re-checking
 /// after each fix keeps every edit's spans current. If the error a fix was for comes back on the
 /// same line with the same message, the loop stops instead of repeating the fix.
+#[cfg(test)]
 pub fn fix(input: &Input) -> Fixed {
     const FIX_ROUNDS: usize = 200;
     let src = input.src;
@@ -586,6 +642,15 @@ pub fn fix(input: &Input) -> Fixed {
         remaining,
         copies,
     }
+}
+
+/// `qxide fix --classes`: the source with its shared structs as classes, and the lines of arrays
+/// it could not convert.
+pub fn to_classes(name: &str, src: &str) -> Result<(String, Vec<usize>), Failure> {
+    let text = strip_bom(src);
+    let (out, left) = classify::convert(text)
+        .map_err(|e| render(&SourceMap::new(name, text), &e, &Limits::CLI))?;
+    Ok((format!("{}{out}", &src[..src.len() - text.len()]), left))
 }
 
 /// `std.X is not available in HOST` (Q0702), for hosts outside this module.

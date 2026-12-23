@@ -139,6 +139,8 @@ struct EnumLayout {
 pub struct Layouts {
     map: HashMap<TyId, Layout>,
     enums: HashMap<TyId, EnumLayout>,
+    // The classes above each type and the interfaces it implements.
+    above: HashMap<Ty, Vec<Ty>>,
 }
 
 impl Layouts {
@@ -166,7 +168,66 @@ impl Layouts {
                 });
             }
         }
-        Rc::new(Layouts { map, enums })
+        let mut above = p.ancestors();
+        let owners = p
+            .structs
+            .iter()
+            .map(|s| (Ty::struct_named(&s.name.name), &s.implements));
+        let enums_of = p
+            .enums
+            .iter()
+            .map(|e| (Ty::enum_named(&e.name.name), &e.implements));
+        for (t, ifaces) in owners.chain(enums_of) {
+            above
+                .entry(t)
+                .or_default()
+                .extend(ifaces.iter().map(|i| i.0));
+        }
+        Rc::new(Layouts { map, enums, above })
+    }
+
+    /// Every struct with the types of its fields, and every enum with those of each variant, by
+    /// name.
+    pub fn objects(&self) -> Vec<(Ty, Vec<Vec<Ty>>)> {
+        let types = |l: &Layout| l.fields.iter().map(|(_, t)| *t).collect();
+        let structs = self
+            .map
+            .iter()
+            .map(|(id, l)| (Ty::Struct(*id), vec![types(l)]));
+        let enums = self.enums.iter().map(|(id, l)| {
+            let variants = l.variants.iter().map(|(_, l)| types(l));
+            (Ty::Enum(*id), variants.collect())
+        });
+        let mut all: Vec<_> = structs.chain(enums).collect();
+        all.sort_by_key(|(t, _)| t.key_name());
+        all
+    }
+
+    /// `v instanceof want`; `null` is nothing.
+    pub fn is(&self, v: &Value, want: Ty) -> bool {
+        super::interp::dyn_type(v).is_some_and(|t| self.is_type(t, want))
+    }
+
+    /// Whether every `t` is a `want`.
+    pub fn is_type(&self, t: Ty, want: Ty) -> bool {
+        t == want
+            || self
+                .above
+                .get(&t)
+                .is_some_and(|above| above.contains(&want))
+    }
+
+    /// The struct types whose values are a `want`: itself and the classes below it.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn below(&self, want: Ty) -> Vec<TyId> {
+        let id = |t: &Ty| match t {
+            Ty::Struct(id) => Some(*id),
+            _ => None,
+        };
+        let above = self.above.iter().filter(|(_, up)| up.contains(&want));
+        let mut out: Vec<TyId> = above.filter_map(|(t, _)| id(t)).collect();
+        out.extend(id(&want).filter(|w| !out.contains(w)));
+        out
     }
 
     /// Tag and payload types of variant `name` of enum type `ty`.
@@ -206,7 +267,7 @@ impl Layouts {
     }
 }
 
-fn new_value(ty: TyId, fields: Vec<Value>) -> Value {
+pub(super) fn new_value(ty: TyId, fields: Vec<Value>) -> Value {
     Value::Struct(Rc::new(StructVal {
         ty,
         fields: RefCell::new(fields),
@@ -215,7 +276,7 @@ fn new_value(ty: TyId, fields: Vec<Value>) -> Value {
 
 impl Machine<'_> {
     // One value slot per field, charged per byte before the struct is built.
-    fn charge_struct(&mut self, n: usize, span: Span) -> R<()> {
+    pub fn charge_struct(&mut self, n: usize, span: Span) -> R<()> {
         let bytes = (n as u64).saturating_mul(std::mem::size_of::<Value>() as u64);
         self.charge_work(bytes.saturating_mul(STR_BYTE_STEPS), span)
     }

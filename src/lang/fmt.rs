@@ -71,7 +71,7 @@ fn angle_brackets(toks: &[Token]) -> Vec<bool> {
     let mut generics = std::collections::HashSet::new();
     let mut declared = std::collections::HashSet::new();
     for w in toks.windows(3) {
-        let decl = matches!(&w[0].tok, Tok::Struct | Tok::Enum)
+        let decl = matches!(&w[0].tok, Tok::Struct | Tok::Class | Tok::Enum)
             || matches!(&w[0].tok, Tok::Ident(k) if k == "interface");
         if decl {
             if let Tok::Ident(n) = &w[1].tok {
@@ -406,10 +406,15 @@ impl<'a> Printer<'a> {
             | Tok::Int(_)
             | Tok::IntMinAbs
             | Tok::Double(_)
+            | Tok::Long(_)
+            | Tok::Float(_)
             | Tok::Str(_)
             | Tok::True
+            | Tok::Null
             | Tok::False => false,
             Tok::RBracket => false,
+            // `x! - 1`: after a `!` that follows a value.
+            Tok::Bang => self.is_unary(p),
             Tok::RParen => self.cast_close[p],
             _ => true,
         }
@@ -449,7 +454,13 @@ impl<'a> Printer<'a> {
         if *tok == Tok::Lt && self.angle[i] {
             return !matches!(prev, Tok::Ident(_));
         }
-        let closes_type = *prev == Tok::Gt && self.angle[p];
+        // `x!`
+        if *tok == Tok::Bang && !self.is_unary(i) {
+            return false;
+        }
+        // `Body?[]`, `x![0]`: the space before a sign was decided above.
+        let closes_type =
+            (*prev == Tok::Gt && self.angle[p]) || matches!(prev, Tok::Question | Tok::Bang);
         match tok {
             Tok::RParen
             | Tok::RBracket

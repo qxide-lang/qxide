@@ -34,6 +34,8 @@ pub struct Bundle {
     pub allow_ffi: bool,
     /// `--no-budget`: run without the step budget (`Limits::without_budget`).
     pub no_budget: bool,
+    /// A file outside a package written in the 2026 edition.
+    pub modern: bool,
     pub project: Option<Project>,
     /// Every module file the linker read while checking, by the path it asked for.
     pub files: Vec<(String, String)>,
@@ -45,11 +47,12 @@ impl PartialEq for Project {
         self.entry_package == o.entry_package
             && self.entry_module == o.entry_module
             && self.packages.len() == o.packages.len()
-            && self
-                .packages
-                .iter()
-                .zip(&o.packages)
-                .all(|(a, b)| a.name == b.name && a.src_dir == b.src_dir && a.deps == b.deps)
+            && self.packages.iter().zip(&o.packages).all(|(a, b)| {
+                a.name == b.name
+                    && a.src_dir == b.src_dir
+                    && a.deps == b.deps
+                    && a.modern == b.modern
+            })
     }
 }
 
@@ -156,10 +159,17 @@ impl Bundle {
             }
             None => w.u8(0),
         }
-        // Permission bits: 1 = `--allow fs`, 2 = `--allow ffi`.
+        // Permission bits: 1 = `--allow fs`, 2 = `--allow ffi`; then 4 = no step budget, 8 = the
+        // file is in the 2026 edition, 16 = each package says whether it is.
+        let editions = self
+            .project
+            .as_ref()
+            .is_some_and(|p| p.packages.iter().any(|k| k.modern));
         w.u8(u8::from(self.allow_fs)
             | (u8::from(self.allow_ffi) << 1)
-            | (u8::from(self.no_budget) << 2));
+            | (u8::from(self.no_budget) << 2)
+            | (u8::from(self.modern) << 3)
+            | (u8::from(editions) << 4));
         match &self.project {
             None => w.u8(0),
             Some(p) => {
@@ -171,6 +181,9 @@ impl Bundle {
                     w.len(pkg.deps.len())?;
                     for &d in &pkg.deps {
                         w.len(d)?;
+                    }
+                    if editions {
+                        w.u8(u8::from(pkg.modern));
                     }
                 }
                 w.len(p.entry_package)?;
@@ -222,11 +235,12 @@ impl Bundle {
         let shots = r.u64()?;
         let seed = if r.flag()? { Some(r.u64()?) } else { None };
         let perms = r.u8()?;
-        if perms > 7 {
+        if perms > 31 {
             return Err(DAMAGED.into());
         }
         let (allow_fs, allow_ffi) = (perms & 1 != 0, perms & 2 != 0);
         let no_budget = perms & 4 != 0;
+        let (modern, editions) = (perms & 8 != 0, perms & 16 != 0);
         let project = if r.flag()? {
             let n = r.count(12)?;
             let mut packages = Vec::with_capacity(n);
@@ -246,6 +260,7 @@ impl Bundle {
                     name,
                     src_dir,
                     deps,
+                    modern: editions && r.flag()?,
                 });
             }
             let entry_package = r.u32()? as usize;
@@ -288,6 +303,7 @@ impl Bundle {
             allow_fs,
             allow_ffi,
             no_budget,
+            modern,
             project,
             files,
         })
@@ -362,17 +378,20 @@ mod tests {
             allow_fs: true,
             allow_ffi: true,
             no_budget: true,
+            modern: true,
             project: Some(Project {
                 packages: vec![
                     PackageRoot {
                         name: "app".into(),
                         src_dir: PathBuf::from("app/src"),
                         deps: vec![1],
+                        modern: true,
                     },
                     PackageRoot {
                         name: "util".into(),
                         src_dir: PathBuf::from("util/src"),
                         deps: vec![],
+                        modern: false,
                     },
                 ],
                 entry_package: 0,
