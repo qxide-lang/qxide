@@ -177,6 +177,7 @@ pub fn function(ty: Ty, structs: &HashMap<Ty, StructDecl>, more: &mut Vec<Ty>) -
                 index: var("i"),
                 op: None,
                 value: copied(at(var("v")), t),
+                index_first: false,
                 span,
             };
             let len = e(ExprKind::Call {
@@ -350,6 +351,7 @@ pub fn store(s: &mut Stmt, ty: Ty) {
             op: None,
             value,
             span,
+            ..
         } => {
             let base = Box::new(keep("#base", base));
             let index = Box::new(keep("#index", index));

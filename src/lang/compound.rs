@@ -1,7 +1,8 @@
 // `a[i] op= v` and `p.x op= v` where `v` calls something that may store to the same place. Java
 // reads the old value before it evaluates `v` (JLS 15.26.2), so the engines get
 // `{ var b = a; var i = i; var o = b[i]; b[i] = o op v; }`. Other values cannot change the
-// element: the engines read it in the store, one instruction.
+// element: the engines read it in the store, one instruction. If such a value may report an error,
+// they check the index before it.
 //
 // In `checked`, `b[i] <<= v` on a `byte` is split too: into the shift of an `int` and the check that
 // the result fits.
@@ -19,6 +20,15 @@ pub fn lower(p: &mut Program) {
 
 fn block(b: &mut Block) {
     for s in &mut b.stmts {
+        if let Stmt::SetIndex {
+            op: Some(_),
+            value,
+            index_first,
+            ..
+        } = s
+        {
+            *index_first = may_fail(value);
+        }
         match s {
             Stmt::If(i) => if_stmt(i),
             Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Checked(body) => block(body),
@@ -48,6 +58,36 @@ fn if_stmt(i: &mut IfStmt) {
         Some(Else::Block(b)) => block(b),
         Some(Else::If(i)) => if_stmt(i),
         None => {}
+    }
+}
+
+// Whether evaluating `e` may report an error, other than running out of steps.
+fn may_fail(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Var(_) => false,
+        ExprKind::Field { recv, .. } => may_fail(recv),
+        ExprKind::Cast {
+            ty: Ty::Double | Ty::F32,
+            expr,
+        } => may_fail(expr),
+        ExprKind::Binary {
+            op: BinOp::In(num, a),
+            lhs,
+            rhs,
+        } => {
+            let wraps = match num {
+                Num::F32 => true,
+                Num::I64 | Num::I32 => !matches!(a, Arith::Div | Arith::Rem),
+                Num::C32 | Num::C16 | Num::C8 => false,
+            };
+            !wraps || may_fail(lhs) || may_fail(rhs)
+        }
+        ExprKind::Binary {
+            op: BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor,
+            lhs,
+            rhs,
+        } => may_fail(lhs) || may_fail(rhs),
+        _ => true,
     }
 }
 
@@ -110,6 +150,7 @@ fn split(s: &mut Stmt) {
             op,
             value,
             span,
+            ..
         } => {
             stmts.push(decl(base, take(b)));
             stmts.push(decl(index, take(i)));

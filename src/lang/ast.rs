@@ -778,6 +778,9 @@ pub enum Stmt {
         index: Expr,
         op: Option<BinOp>,
         value: Expr,
+        // With `op`: `value` may report an error, and that of a wrong index comes before it
+        // (`compound::lower`).
+        index_first: bool,
         span: Span,
     },
     // `match e { pattern => { ... } ... }`; `span` is the `match` keyword.

@@ -320,8 +320,12 @@ impl<'p> Interp<'p, '_> {
                 index,
                 op,
                 value,
+                index_first,
                 span,
-            } => self.set_index(c, f, base, index, *op, value, *span),
+            } => {
+                let first = *index_first;
+                self.set_index(c, f, (base, index, first), *op, value, *span)
+            }
             Stmt::SetField {
                 base,
                 name,
@@ -720,8 +724,7 @@ impl<'p> Interp<'p, '_> {
         &mut self,
         c: &mut Circuit,
         f: &mut Frame<'p>,
-        base: &'p Expr,
-        index: &'p Expr,
+        (base, index, index_first): (&'p Expr, &'p Expr, bool),
         op: Option<BinOp>,
         value: &'p Expr,
         span: Span,
@@ -730,7 +733,7 @@ impl<'p> Interp<'p, '_> {
         let i = self.int(c, f, index)?;
         // `a[i] op= v` reads `a[i]` before it evaluates `v` (JLS 15.26.2). `v` calls nothing that
         // could change the element (`compound::lower`), so only the error of the read shows.
-        if let (Some(_), Value::Array(a)) = (op, &a) {
+        if let (true, Value::Array(a)) = (index_first, &a) {
             machine::checked_index(i, a.borrow().len(), span)?;
         }
         let v = self.expr(c, f, value)?;

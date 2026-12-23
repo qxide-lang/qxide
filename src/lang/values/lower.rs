@@ -272,6 +272,7 @@ impl Lower<'_, '_> {
                         index: i(),
                         op: None,
                         value,
+                        index_first: false,
                         span,
                     };
                     (init, x(), put)
@@ -563,6 +564,7 @@ impl Lower<'_, '_> {
                 index: *index,
                 op: None,
                 value: back,
+                index_first: false,
                 span,
             },
             // `values::check` admits only places as `inout` arguments.

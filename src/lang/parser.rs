@@ -1270,6 +1270,7 @@ impl Parser {
                                 index: *index,
                                 op,
                                 value,
+                                index_first: false,
                                 span: e.span.to(end),
                             });
                         }

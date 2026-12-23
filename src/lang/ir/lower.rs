@@ -439,26 +439,14 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 index,
                 op,
                 value,
+                index_first,
                 span,
             } => {
-                let array = base;
                 let base = self.expr(base);
                 let index = self.expr(index);
-                if op.is_some() {
-                    // Reads the element first, for the error alone (`interp::set_index`). A
-                    // variable is loaded again: native code borrows a register that is used once.
-                    let slot = match &array.kind {
-                        ExprKind::Var(name) => self.lookup(name).0,
-                        _ => None,
-                    };
-                    let base = match slot {
-                        Some(slot) => {
-                            let dst = self.reg(self.ty(base));
-                            self.emit(Inst::Load { dst, slot });
-                            dst
-                        }
-                        None => base,
-                    };
+                if *index_first {
+                    // Reads the element, for the error alone (`interp::set_index`).
+                    let base = self.again(base);
                     if let Some(t) = self.ty(base).elem() {
                         let dst = self.reg(t);
                         self.emit(Inst::Index {
@@ -1264,6 +1252,45 @@ impl<'p, 'a> FnLower<'p, 'a> {
             span: at,
         });
         dst
+    }
+
+    // The array or struct in `r`, just evaluated, read once more without charging for it: native
+    // code only borrows a register that is used once. `r` itself if that could read another value.
+    fn again(&mut self, r: Reg) -> Reg {
+        let insts = &self.blocks[self.cur].0;
+        // Only reads and arithmetic since then: they change nothing.
+        let from = insts.iter().rposition(|i| {
+            !matches!(
+                i,
+                Inst::Charge { .. }
+                    | Inst::Const { .. }
+                    | Inst::Load { .. }
+                    | Inst::IntOp { .. }
+                    | Inst::GetField { .. }
+                    | Inst::Index { .. }
+            )
+        });
+        let read = insts[from.map_or(0, |k| k + 1)..].iter().find(|i| {
+            matches!(i, Inst::Load { dst, .. } | Inst::GetField { dst, .. } | Inst::Index { dst, .. } if *dst == r)
+        });
+        let Some(mut read) = read.cloned() else {
+            return r;
+        };
+        let new = self.reg(self.ty(r));
+        match &mut read {
+            Inst::Load { dst, .. } => *dst = new,
+            Inst::GetField { dst, recv, .. } => {
+                *recv = self.again(*recv);
+                *dst = new;
+            }
+            Inst::Index { dst, base, .. } => {
+                *base = self.again(*base);
+                *dst = new;
+            }
+            _ => return r,
+        }
+        self.emit(read);
+        new
     }
 
     fn var(&mut self, name: &str, at: Span) -> Reg {

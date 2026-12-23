@@ -2112,6 +2112,7 @@ impl Checker {
                 op,
                 value,
                 span,
+                ..
             } => {
                 self.set_index(base, index, *op, value, *span);
                 false

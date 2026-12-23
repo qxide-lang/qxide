@@ -131,7 +131,8 @@ void main() {{ println(\"{{}}\", sum()); }}"
 fn a_compound_store_checks_its_index_first() {
     let program = |store: &str| {
         format!(
-            "int g(int z) {{ return 1 / z; }}
+            "struct H {{ int[] d; int[][] r; int swap() {{ this.d = new int[0]; return 0; }} }}
+int g(int z) {{ return 1 / z; }}
 int f(int[] a, String[] s, int i, int z) {{ {store} return a[0]; }}
 void main() {{ int[] a = {{1}}; String[] s = {{\"a\"}}; println(\"{{}}\", f(a, s, 5, 0)); }}"
         )
@@ -145,6 +146,23 @@ void main() {{ int[] a = {{1}}; String[] s = {{\"a\"}}; println(\"{{}}\", f(a, s
         ("a[0] += 1 / z;", "Q0402"),
         ("a[0] /= z;", "Q0402"),
         ("a[i] = 1 / z;", "Q0402"),
+        // Paths that are read again for the check, and one that a call may change.
+        (
+            "H h = new H(a, new int[][]{{1}, {2}}); h.d[i] += 1 / z;",
+            "Q0403",
+        ),
+        (
+            "H h = new H(a, new int[][]{{1}, {2}}); h.r[1][i] += 1 / z;",
+            "Q0403",
+        ),
+        (
+            "H h = new H(a, new int[][]{{1}, {2}}); h.r[i - 4][i - 5] += 1 / z;",
+            "Q0402",
+        ),
+        (
+            "H h = new H(a, new int[][]{{1}, {2}}); h.d[h.swap()] += 1 / z;",
+            "Q0402",
+        ),
     ] {
         let src = program(store);
         let out = run(&src);
