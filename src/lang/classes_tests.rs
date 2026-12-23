@@ -748,3 +748,19 @@ fn lambdas_deep_inside_each_other_are_checked_quickly() {
     ));
     assert!(out.starts_with("[Text(\"1\\n\")]"), "{out}");
 }
+
+#[test]
+fn a_loop_in_a_lambda_goes_through_a_captured_collection() {
+    let out = edition_tests::run(
+        "interface F<A, B> { B at(A a); }
+<T> F<T, T> chain(List<F<T, T>> all) { return v -> { T r = v; for f in all { r = f.at(r); } return r; }; }
+void main() {
+    List<int> c = new List<int>(); c.add(5); c.add(6); int[] a = {1, 2};
+    F<int, int> sum = v -> { int k = v; for x in c { for y in a { k += x * y; } } return k; };
+    F<int, F<int, int>> deep = v -> w -> { int k = v * w; for x in c { k += x; } return k; };
+    List<F<long, long>> l = new List<F<long, long>>(); l.add(n -> n + 1L); l.add(n -> n * 10L);
+    println(\"{} {} {}\", sum.at(4), deep.at(2).at(3), chain(l).at(4L));
+}",
+    );
+    assert!(out.starts_with("[Text(\"37 17 50\\n\")]"), "{out}");
+}

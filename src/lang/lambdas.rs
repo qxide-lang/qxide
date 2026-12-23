@@ -114,7 +114,9 @@ fn lambda(e: &mut Expr, lambdas: &Lambdas, home: &Home, out: &mut Vec<StructDecl
         let ExprKind::Var(n) = &x.kind else {
             return;
         };
-        if l.uses.contains(&at(x.span)) {
+        // `for x in xs` keeps `xs` in a hidden variable with the same span.
+        let captured = l.captures.iter().any(|(name, ..)| name == n);
+        if captured && l.uses.contains(&at(x.span)) {
             let name = Ident {
                 name: field(n),
                 span: x.span,
