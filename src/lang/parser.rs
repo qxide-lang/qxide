@@ -1116,6 +1116,13 @@ impl Parser {
         })
     }
 
+    // `new Point(1, 2).show();`. Only `new Point =` declares a variable, of a type named `new`.
+    fn at_new(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "new")
+            && matches!(self.peek_at(1), Tok::Ident(t) if self.is_type_name(t))
+            && self.peek_at(2) != &Tok::Eq
+    }
+
     // `Body? x =` or `Body?[] xs =`: `e?` as a statement never goes on like that.
     fn at_nullable_decl(&self) -> bool {
         features::modern()
@@ -1154,7 +1161,7 @@ impl Parser {
                 // `Type name = ...`: two identifiers in a row start a declaration, as does
                 // `Type[]`.
                 Tok::Ident(n)
-                    if matches!(self.peek_at(1), Tok::Ident(_))
+                    if (matches!(self.peek_at(1), Tok::Ident(_)) && !self.at_new())
                         || self.at_nullable_decl()
                         || (self.peek_at(1) == &Tok::LBracket
                             && self.peek_at(2) == &Tok::RBracket)

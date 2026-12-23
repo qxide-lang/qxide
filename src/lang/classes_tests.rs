@@ -566,3 +566,42 @@ void main() { println(\"{}\", f()); C a = new C(2); var b = a; b.n = 5; println(
         &["111", "2 5"],
     );
 }
+
+// `new P(1).f();` as a statement, in both editions. `new` stays a name elsewhere.
+#[test]
+fn statements_may_begin_with_new() {
+    let src =
+        "struct P { int x; int[] to; P add(int n) { this.to[0] += this.x * n; return this; } }
+struct Box<T> { T v; void put(T[] to) { to[1] = this.v; } }
+int calls() {
+    int[] to = {0, 0, 0};
+    new P(2, to).add(10);
+    new P(1, to).add(1).add(2);
+    new Box<int>(7).put(to);
+    new Box(to[1] + 1).put(to);
+    new P(5, to);
+    new List<int>().add(3);
+    if to[0] > 0 { new P(100, to).add(1); }
+    int new = 3;
+    new += 1;
+    return to[0] * 100 + to[1] * 10 + new;
+}
+void main() { println(\"<{}>\", calls()); }";
+    prints(src, &["<12384>"]);
+    let first = features::with_edition(false, || edition_tests::on(Engine::Dual, src));
+    assert!(first.contains("<12384>"), "{first}");
+    prints(
+        "class C { int n; int[] to; void f() { this.to[0] = this.n; } } class D extends C { void f() { super.f(); this.to[0] *= 2; } }
+int go() { int[] to = {0}; new D(4, to).f(); int a = to[0]; new C(3, to).n = 1; return a * 10 + to[0]; }
+void main() { println(\"<{}>\", go()); }",
+        &["<88>"],
+    );
+    reports(
+        "struct V { int x; }",
+        &[
+            ("new V(1).x = 2;", "Q0238"),
+            ("new V(1)", "Q0"),
+            ("new V(1).y();", "Q0"),
+        ],
+    );
+}

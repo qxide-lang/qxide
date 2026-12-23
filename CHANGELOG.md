@@ -7,6 +7,7 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 ### Added
 
 - **2026 edition**: `edition = "2026"` in `qxide.toml`, or `--edition 2026` for one file, gives 32-bit `int`, 64-bit `long`, smaller integers, `float` and lambdas. In this edition a `class` is a shared object that can extend another, a `struct` is a value that is copied, and only `T?` can hold `null`. Files of the first edition behave as before.
+- **Statements that begin with `new`**: `new Point(1, 2).show();` is now a statement in both editions. It used to report `Q0108`.
 
 ### Changed
 
