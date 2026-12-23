@@ -5,9 +5,11 @@
 // refer to one: what is stored as a reference or becomes an interface is copied to an object first.
 
 use super::super::ast::TyId;
-use super::super::heap::shapes::Kind;
+use super::super::heap::shapes::{Kind, Shapes};
 use super::super::heap::HEADER;
+use super::super::ir::SlotId;
 use super::*;
+use std::collections::HashMap;
 
 // The most bytes that are copied without a loop.
 const UNROLLED: usize = 128;
@@ -25,6 +27,75 @@ pub struct Places {
     pub local: Vec<bool>,
     // The registers whose `NewStruct` makes the struct in the frame.
     pub kept: Vec<bool>,
+    // Whether there is one.
+    pub any: bool,
+}
+
+/// What is known, at this point of the current block, of the structs in the frame. A struct is
+/// named by the register of its `NewStruct`, a place in it by how far its header would be from it.
+#[derive(Default)]
+pub struct Held {
+    regs: HashMap<Reg, (Reg, u32)>,
+    slots: HashMap<SlotId, (Reg, u32)>,
+    // The value of the field at this many bytes, as a register holds it.
+    fields: HashMap<(Reg, u32), cl::Value>,
+}
+
+impl Held {
+    pub fn clear(&mut self) {
+        self.regs.clear();
+        self.slots.clear();
+        self.fields.clear();
+    }
+
+    /// The value of the field at `at` of the struct in register `r`.
+    pub fn field(&self, r: Reg, at: u32) -> Option<cl::Value> {
+        let (s, off) = self.regs.get(&r)?;
+        self.fields.get(&(*s, off + at)).copied()
+    }
+
+    /// The field at `at` of the struct made for register `s` is `v`.
+    pub fn hold(&mut self, s: Reg, at: u32, v: cl::Value) {
+        self.fields.insert((s, at), v);
+    }
+}
+
+/// The values of the registers and slots at this point of the current block. The code of one
+/// instruction may have blocks of its own, and in each a variable would be a new value: what is
+/// known of the old one, such as that it is not 0, would be lost.
+#[derive(Default)]
+pub struct Now {
+    pub regs: HashMap<Reg, cl::Value>,
+    pub slots: HashMap<SlotId, cl::Value>,
+    /// The address of the element of an array, by both of them, which has been checked to exist.
+    pub elems: HashMap<(cl::Value, cl::Value), cl::Value>,
+}
+
+impl Now {
+    pub fn clear(&mut self) {
+        self.regs.clear();
+        self.slots.clear();
+        self.elems.clear();
+    }
+}
+
+// The fields of `o` that are not structs, with those of the structs inside: how far each is from
+// where the header would be, and its type.
+fn leaves(ir: &Module, shapes: &Shapes, id: TyId, off: u32, out: &mut Vec<(u32, Kind, Ty)>) {
+    let fields = ir.layouts.fields(Ty::Struct(id));
+    for (s, (_, t)) in shapes
+        .object(id)
+        .iter()
+        .flat_map(|o| &o.slots)
+        .zip(fields.into_iter().flatten())
+    {
+        match (s.kind, t) {
+            (Kind::Inline, Ty::Struct(id)) => {
+                leaves(ir, shapes, *id, off + s.at - HEADER as u32, out)
+            }
+            (kind, t) => out.push((off + s.at, kind, *t)),
+        }
+    }
 }
 
 impl Places {
@@ -73,7 +144,13 @@ impl Places {
                 local[d as usize] |= here;
             }
         }
-        Places { regs, local, kept }
+        let any = kept.contains(&true);
+        Places {
+            regs,
+            local,
+            kept,
+            any,
+        }
     }
 }
 
@@ -189,7 +266,7 @@ impl Gen<'_, '_> {
         let (shape, body) = (o.shape, o.body);
         self.there(w);
         let made = self.allocate(shape, body)?;
-        self.copy_fields(w, made, id, true)?;
+        self.copy_from(r, w, made, id, true)?;
         self.known.insert(made);
         Ok(Some(made))
     }
@@ -224,12 +301,99 @@ impl Gen<'_, '_> {
         let id = self.flat_struct(r).ok_or("struct operand")?;
         let from = self.get(r)?;
         self.there(from);
-        self.copy_fields(from, to, id, new)
+        self.copy_from(r, from, to, id, new)
     }
 
-    // The two may be the same, but never overlap otherwise.
-    fn copy_fields(
+    /// Notes that the struct at `at` in the one just made for `s` is a copy of that in `r`.
+    pub fn hold_copy(&mut self, s: Reg, at: u32, r: Reg) -> Result<(), String> {
+        let id = self.flat_struct(r).ok_or("struct operand")?;
+        let mut fields = Vec::new();
+        let shapes = self.traces.ok_or("no shapes")?.shapes();
+        leaves(self.ir, shapes, id, 0, &mut fields);
+        for (off, ..) in fields {
+            if let Some(v) = self.held.field(r, off) {
+                self.held.hold(s, at + off, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// Brings `now` and `held` up to date after `i`.
+    pub fn after(&mut self, i: &Inst) {
+        if !self.traced {
+            return;
+        }
+        if let Inst::Store { slot, .. } | Inst::Load { slot, .. } = i {
+            let v = self.b.use_var(self.slots[*slot as usize]);
+            self.now.slots.insert(*slot, v);
+        }
+        if let Some((d, var)) = defined(i).and_then(|d| Some((d, self.regs[d as usize]?))) {
+            let v = self.b.use_var(var);
+            self.now.regs.insert(d, v);
+        }
+        if !self.places.any {
+            return;
+        }
+        let local = |r: &Reg| self.places.local[*r as usize];
+        let written = match i {
+            // These only read.
+            Inst::Load { .. }
+            | Inst::Store { .. }
+            | Inst::GetField { .. }
+            | Inst::NewStruct { .. }
+            | Inst::SetIndex { .. } => None,
+            Inst::SetField { base, .. } => Some(*base).filter(|b| local(b)),
+            i => read_regs(i).into_iter().find(|r| local(r)),
+        };
+        if let Some(r) = written {
+            match (i, self.held.regs.get(&r)) {
+                (Inst::SetField { .. }, Some((s, _))) => {
+                    let s = *s;
+                    self.held.fields.retain(|(of, _), _| *of != s);
+                }
+                _ => self.held.fields.clear(),
+            }
+        }
+        if let Inst::Leave { clear, .. } = i {
+            for s in clear.iter() {
+                self.held.slots.remove(s);
+            }
+        }
+        let place = match i {
+            Inst::Store { slot, src } => {
+                match self.held.regs.get(src).copied() {
+                    Some(p) => self.held.slots.insert(*slot, p),
+                    None => self.held.slots.remove(slot),
+                };
+                return;
+            }
+            Inst::Load { slot, .. } => self.held.slots.get(slot).copied(),
+            Inst::Leave {
+                result: Some((_, slot)),
+                ..
+            } => self.held.slots.get(slot).copied(),
+            Inst::NewStruct { dst, .. } if self.places.kept[*dst as usize] => Some((*dst, 0)),
+            Inst::GetField { recv, index, .. } => {
+                let at = self.field(*recv, *index).ok().flatten();
+                let at = at.filter(|(_, s)| inline(s.kind));
+                let of = self.held.regs.get(recv);
+                of.zip(at)
+                    .map(|((s, off), (_, slot))| (*s, off + slot.at - HEADER as u32))
+            }
+            _ => None,
+        };
+        if let Some(d) = defined(i) {
+            match place {
+                Some(p) => self.held.regs.insert(d, p),
+                None => self.held.regs.remove(&d),
+            };
+        }
+    }
+
+    // The two may be the same, but never overlap otherwise. `from` is in register `r`.
+    fn copy_from(
         &mut self,
+        r: Reg,
         from: cl::Value,
         to: cl::Value,
         id: TyId,
@@ -251,6 +415,31 @@ impl Gen<'_, '_> {
             }
             self.b.ins().jump(store, &[]);
             self.b.switch_to_block(store);
+        }
+        // What the frame is known to hold need not be loaded.
+        let mut fields = Vec::new();
+        if body <= UNROLLED {
+            leaves(self.ir, shapes, id, 0, &mut fields);
+        }
+        if fields
+            .iter()
+            .any(|(off, ..)| self.held.field(r, *off).is_some())
+        {
+            for (off, kind, t) in fields {
+                let ptr = self.b.ins().iadd_imm_s(to, i64::from(off));
+                match (self.held.field(r, off), traced::number(kind)) {
+                    (Some(v), Some(kind)) => self.save_kind(ptr, v, kind, t),
+                    (Some(v), None) => {
+                        self.b.ins().store(flags, v, ptr, 0);
+                    }
+                    (None, _) => {
+                        let t = int_of_bytes(kind.size());
+                        let v = self.b.ins().load(t, flags, from, off as i32);
+                        self.b.ins().store(flags, v, ptr, 0);
+                    }
+                }
+            }
+            return Ok(());
         }
         let step = align.min(8);
         let mut at = 0;

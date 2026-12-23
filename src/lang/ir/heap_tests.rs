@@ -913,3 +913,53 @@ void main() {
         "939",
     );
 }
+
+#[test]
+fn fields_known_in_a_frame_follow_every_write() {
+    flat_modes(
+        "struct In { byte b; float f; String s; boolean ok; void up() { this.b += (byte) 1; this.s += \"^\"; this.f *= 1.1f; } In same() { return this; } }
+struct Out { int n; In a; short k; In b; void swap() { In t = this.a; this.a = this.b; this.b = t; } int sum() { return this.n + this.a.b + this.b.b + this.k; } }
+class Keep { Out o; In i; String s; }
+In mk(int i, float f) { return new In((byte) i, f, \"i\" + i, i % 2 == 0); }
+void change(Out o) { o.a.b = (byte) -5; o.n += 7; o.b = new In((byte) 9, 0.1f, \"nine\", true); }
+void show(In i) { println(\"{} {} {} {}\", i.b, i.f, i.s, i.ok); }
+void main() {
+    float third = 1.0f / 3.0f; Keep keep = new Keep(new Out(0, mk(0, third), (short) 0, mk(1, third)), mk(2, third), \"\");
+    for r in 0..6 {
+        In a = new In((byte) (100 + r * 9), third * r, \"a\" + r, r > 2); In b = a; b.up(); show(a); show(b);
+        Out o = new Out(r * 1000000007, a, (short) (r * 9999), b); int before = o.sum(); o.swap(); show(o.a); show(o.b);
+        a.f = 2.5f; o.a.s = \"set\"; show(o.a); show(a); println(\"{} {} {}\", before, o.sum(), o.k);
+        change(o); show(o.a); show(o.b); println(\"{} {}\", o.n, o.sum());
+        In inner = o.b; o.b.ok = false; inner.s = inner.s + o.b.s; show(inner); show(o.b); show(o.b.same());
+        keep.o = o; keep.i = o.a; o.a = keep.i; o.n = -1; keep.i.up(); println(\"{} {}\", keep.o.n, keep.o.a.s + keep.i.s + o.a.s);
+        keep.o.a = new In((byte) 1, keep.i.f, keep.i.s, a.ok); keep.o = new Out(keep.o.n, keep.o.b, o.k, keep.o.a); show(keep.o.a); show(keep.o.b);
+        In c = b; if r % 2 == 0 { c = a; } c.b = (byte) 77; if r > 3 { a.s = c.s + \"!\"; } show(a); show(b); show(c);
+        double wide = a.f; wide += new In((byte) 300, (float) 0.1, \"\", true).f; println(\"{} {}\", wide, new In((byte) 300, 0.7f, \"t\", false).b);
+    }
+}",
+        "setset^set",
+    );
+}
+
+#[test]
+fn elements_checked_once_are_those_of_the_array_and_index_of_now() {
+    flat_modes(
+        "struct V { double x; int k; }
+class Row { int[] xs; V[] vs; Row? next; }
+int[] fresh(int k) { int[] r = new int[4]; for i in 0..4 { r[i] = k + i; } return r; }
+long mix(int[] a, int[] b, Row row, int i, int j) {
+    long s = a[i] * 3L + b[j]; int[] t = a; a = b; s += a[i] * 5L + t[i]; b = t; int k = i; i = j; j = k; s += a[i] * 7L + b[j] + a[j];
+    a[i] += 1; s += a[i]; a[i] = a[j]; s += a[i] - t[k];
+    row.xs[i] = 9; int[] old = row.xs; row.xs = fresh(i); s += row.xs[i] * 11L + old[i]; old = fresh(j); s += old[i];
+    row.vs[i].k = 4; V v = row.vs[i]; V[] was = row.vs; row.vs = new V[4]; row.vs[i].x = 0.5; s += row.vs[i].k + was[i].k * 13L + v.k; v.k = 8; row.vs[i] = v; was = row.vs; s += was[i].k;
+    int[] w = fresh(1); w[2] = 6; int x = w[2]; w = fresh(x); for q in 0..3 { w[q] += w[q + 1]; w = fresh(w[q]); } return s + w[3] + x;
+}
+int find(int[] a, int i) { int n = a[i]; i = n; if n > 2 { a = new int[n]; } return a[i - 1] + a[i]; }
+void main() {
+    long all = 0L; Row row = new Row(fresh(0), new V[4], null);
+    for r in 0..60 { all = all * 3L + mix(fresh(r), fresh(r * 2), row, r % 4, (r + 1) % 4); Row? up = row; if r % 9 == 0 { up = null; } row = new Row(row.xs, row.vs, up); }
+    println(\"{} {}\", all, find(new int[]{1, 2, 3}, 1)); println(\"{}\", find(new int[]{5, 6}, 0));
+}",
+        "Q0403",
+    );
+}

@@ -1784,17 +1784,23 @@ void main() {
         all.filter(|i| matches!(i, Inst::Call { .. })).count()
     };
     for f in ["norm", "half", "at", "one"] {
-        let copied = inline::expand(&m, id(f)).expect("small calls");
+        let copied = inline::expand(&m, id(f), true).expect("small calls");
         assert_eq!(calls(&copied), 0, "{f}: {:?}", copied.blocks);
     }
     // Copying stops before the references of `work` no longer fit in registers.
-    let copied = inline::expand(&m, id("work")).expect("small calls");
+    let copied = inline::expand(&m, id("work"), true).expect("small calls");
     assert!(calls(&copied) < 4, "{:?}", copied.blocks);
     assert!(owned_refs(&copied, &borrowed_loads(&copied)) <= MAX_SSA_REFS);
     // A recursive call stays a call, and so does one back into a function being copied.
-    assert_eq!(calls(&inline::expand(&m, id("down")).expect("`one`")), 1);
-    assert_eq!(calls(&inline::expand(&m, id("even")).expect("`odd`")), 1);
-    assert!(inline::expand(&m, id("three")).is_none());
+    assert_eq!(
+        calls(&inline::expand(&m, id("down"), true).expect("`one`")),
+        1
+    );
+    assert_eq!(
+        calls(&inline::expand(&m, id("even"), true).expect("`odd`")),
+        1
+    );
+    assert!(inline::expand(&m, id("three"), true).is_none());
 
     let mut jit = Jit::new(&m).expect("Cranelift supports this machine");
     assert!(jit.has(id("work")));

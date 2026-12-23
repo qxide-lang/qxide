@@ -1896,7 +1896,7 @@ impl<'m> Jit<'m> {
                 continue;
             }
             // A function with every call of it copied (`inline`) needs no code of its own here.
-            let func = inline::expand(self.ir, f)
+            let func = inline::expand(self.ir, f, self.traced.is_none())
                 .map_or(Cow::Borrowed(&self.ir.funcs[f as usize]), Cow::Owned);
             for i in func.blocks.iter().flat_map(|b| &b.insts) {
                 stack.extend(callees_of(self.ir, i));
@@ -2078,6 +2078,8 @@ impl<'m> Jit<'m> {
             traces: self.traced.as_ref(),
             known: std::collections::HashSet::new(),
             places: flat::Places::default(),
+            held: flat::Held::default(),
+            now: flat::Now::default(),
             lens: std::collections::HashMap::new(),
             budget: self.budget,
             steps: Variable::from_u32(0),
@@ -2240,6 +2242,8 @@ struct Gen<'a, 'b> {
     // References known not to be 0 at this point of the current block, on the traced heap.
     known: std::collections::HashSet<cl::Value>,
     places: flat::Places,
+    held: flat::Held,
+    now: flat::Now,
     // The length of the array in a slot of the traced heap, kept while the slot holds it.
     lens: std::collections::HashMap<u32, Variable>,
     budget: bool,
@@ -2330,6 +2334,8 @@ impl Gen<'_, '_> {
             };
             self.pending_sets.clear();
             self.known.clear();
+            self.held.clear();
+            self.now.clear();
             self.live.clear();
             let mut at = 0;
             while at < blk.insts.len() {
@@ -2359,11 +2365,14 @@ impl Gen<'_, '_> {
                 }
                 if let Some(pair) = blk.insts.get(at..at + 2) {
                     if self.elem_field(pair)? {
+                        self.held.clear();
+                        self.now.clear();
                         at += 2;
                         continue;
                     }
                 }
                 self.inst(&blk.insts[at])?;
+                self.after(&blk.insts[at]);
                 at += 1;
             }
             self.term(&blk.term, &blocks)?;
@@ -2412,6 +2421,9 @@ impl Gen<'_, '_> {
     }
 
     fn get(&mut self, r: u32) -> Result<cl::Value, String> {
+        if let Some(v) = self.now.regs.get(&r) {
+            return Ok(*v);
+        }
         let v = self.regs[r as usize].ok_or("unit register used")?;
         Ok(self.read_var(v))
     }
@@ -2420,13 +2432,14 @@ impl Gen<'_, '_> {
     // the register only borrows (`borrowed_loads`).
     fn set(&mut self, r: u32, v: cl::Value) -> Result<(), String> {
         let var = self.regs[r as usize].ok_or("unit register defined")?;
+        self.now.regs.remove(&r);
         if self.borrowed[r as usize] {
             self.write_var(var, v);
             return Ok(());
         }
         match ref_kind(self.src.regs[r as usize]) {
             // A moved register was emptied by its use.
-            Some(kind) if !self.moved[r as usize] => {
+            Some(kind) if !self.moved[r as usize] && !self.traced => {
                 let old = self.read_var(var);
                 self.write_var(var, v);
                 self.count(old, kind, false);
@@ -2452,6 +2465,7 @@ impl Gen<'_, '_> {
     fn take(&mut self, slot: u32) -> cl::Value {
         let var = self.slots[slot as usize];
         let v = self.read_var(var);
+        self.now.slots.remove(&slot);
         if ref_kind(self.src.slots[slot as usize].ty).is_some() {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.write_var(var, zero);
@@ -2463,6 +2477,7 @@ impl Gen<'_, '_> {
     // Empties a moved register, whose count now belongs to another value.
     fn forget(&mut self, r: u32) -> Result<(), String> {
         let var = self.regs[r as usize].ok_or("unit register moved")?;
+        self.now.regs.remove(&r);
         let zero = self.b.ins().iconst(types::I64, 0);
         self.write_var(var, zero);
         Ok(())
@@ -2509,6 +2524,11 @@ impl Gen<'_, '_> {
     // Gives up the counts of every reference variable when the function returns or, with `failed`,
     // fails: only then can a moved register still hold a count.
     fn release_all(&mut self, failed: bool) {
+        // On the traced heap there are none, and to read the variables here would keep all of them
+        // in registers up to every place that can fail.
+        if self.traced {
+            return;
+        }
         for k in 0..self.owned.len() {
             let (var, kind, moved) = self.owned[k];
             if moved && !failed {
@@ -2624,7 +2644,10 @@ impl Gen<'_, '_> {
                 self.set(*dst, v)?;
             }
             Inst::Load { dst, slot } => {
-                let v = self.read_var(self.slots[*slot as usize]);
+                let v = match self.now.slots.get(slot) {
+                    Some(v) => *v,
+                    None => self.read_var(self.slots[*slot as usize]),
+                };
                 if let Some(kind) = ref_kind(src.slots[*slot as usize].ty) {
                     if !self.borrowed[*dst as usize] {
                         self.count(v, kind, true);
@@ -2636,9 +2659,13 @@ impl Gen<'_, '_> {
                 let v = self.give(*r)?;
                 let var = self.slots[*slot as usize];
                 if let Some(kind) = ref_kind(src.slots[*slot as usize].ty) {
-                    let old = self.read_var(var);
-                    self.write_var(var, v);
-                    self.count(old, kind, false);
+                    if self.traced {
+                        self.write_var(var, v);
+                    } else {
+                        let old = self.read_var(var);
+                        self.write_var(var, v);
+                        self.count(old, kind, false);
+                    }
                     self.refresh(*slot);
                 } else {
                     self.write_var(var, v);

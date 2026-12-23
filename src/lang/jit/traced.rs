@@ -233,7 +233,7 @@ impl Traces {
 }
 
 // The `load_kind` kind of a number or `boolean`; `None` for a reference.
-fn number(k: Kind) -> Option<u32> {
+pub fn number(k: Kind) -> Option<u32> {
     Some(match k {
         Kind::I64 => 0,
         Kind::F64 => 1,
@@ -381,6 +381,10 @@ impl Gen<'_, '_> {
                     self.set_place(*dst, w, place_at(slot.at))?;
                     return Ok(true);
                 }
+                if let Some(v) = self.held.field(*recv, slot.at) {
+                    self.set(*dst, v)?;
+                    return Ok(true);
+                }
                 let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
                 self.read(*dst, at, t)?;
             }
@@ -525,7 +529,7 @@ impl Gen<'_, '_> {
     }
 
     // The declared type and the place of field `f` of the struct in `base`.
-    fn field(&self, base: Reg, f: u32) -> Result<Option<(Ty, Slot)>, String> {
+    pub fn field(&self, base: Reg, f: u32) -> Result<Option<(Ty, Slot)>, String> {
         let IrTy::Struct(id) = self.src.regs[base as usize] else {
             return Ok(None);
         };
@@ -543,16 +547,24 @@ impl Gen<'_, '_> {
         let size = Kind::of(t).ok_or("element kind")?.size();
         let (w, n) = self.array_in(base, i)?;
         let k = self.get(index)?;
+        // The length of an array never changes, so one check is enough.
+        if let Some(at) = self.now.elems.get(&(w, k)) {
+            return Ok(*at);
+        }
         let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
         self.leave_unless(inside, i)?;
         if let Some(size) = flat {
             let off = self.b.ins().imul_imm_s(k, size as i64);
-            return Ok(self.b.ins().iadd(w, off));
+            let at = self.b.ins().iadd(w, off);
+            self.now.elems.insert((w, k), at);
+            return Ok(at);
         }
         let shift = i64::from(size.trailing_zeros());
         let off = self.b.ins().ishl_imm_u(k, shift);
         let at = self.b.ins().iadd(w, off);
-        Ok(self.b.ins().iadd_imm_s(at, HEADER as i64))
+        let at = self.b.ins().iadd_imm_s(at, HEADER as i64);
+        self.now.elems.insert((w, k), at);
+        Ok(at)
     }
 
     // The type of the elements if `r` is a `List`.
@@ -786,7 +798,9 @@ impl Gen<'_, '_> {
                 _ => None,
             });
         }
-        let w = match self.room(dst, body) {
+        let room = self.room(dst, body);
+        let kept = room.is_some();
+        let w = match room {
             Some(w) => w,
             None => self.allocate(shape, body)?,
         };
@@ -795,6 +809,9 @@ impl Gen<'_, '_> {
             if inline(slot.kind) {
                 let to = self.b.ins().iadd_imm_s(w, place_at(slot.at));
                 self.copy_to(*r, to, true)?;
+                if kept {
+                    self.hold_copy(dst, slot.at - HEADER as u32, *r)?;
+                }
                 continue;
             }
             let v = match v {
@@ -803,9 +820,18 @@ impl Gen<'_, '_> {
             };
             let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
             match number(slot.kind) {
-                Some(kind) => self.save_kind(at, v, kind, *t),
+                Some(kind) => {
+                    self.save_kind(at, v, kind, *t);
+                    if kept {
+                        let v = self.fit(v, *t);
+                        self.held.hold(dst, slot.at, v);
+                    }
+                }
                 None => {
                     self.b.ins().store(flags, v, at, 0);
+                    if kept {
+                        self.held.hold(dst, slot.at, v);
+                    }
                 }
             }
         }

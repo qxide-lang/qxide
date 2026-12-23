@@ -554,7 +554,9 @@ impl Heap {
         unsafe { std::ptr::write_bytes(state(base, i), to, (end - cur) / step) };
     }
 
-    // Marks an object and leaves its references for `mark`.
+    // Marks an object and leaves its references for `mark`. The marking loop is as fast as this is:
+    // left to the compiler, a change elsewhere made `binarytrees` a quarter slower.
+    #[inline(always)]
     fn shade(&mut self, r: Ref) {
         let p = r.0 as usize;
         let bytes = if let Some(l) = self.large_mut(p) {
@@ -586,6 +588,7 @@ impl Heap {
 
     // The entry of `p` if it is a large object. Those begin at any multiple of `GRAIN`, but never
     // in a block of this heap.
+    #[inline(always)]
     fn large_mut(&mut self, p: usize) -> Option<&mut Large> {
         if self.large.is_empty() || self.known.contains(&(p & !(BLOCK - 1))) {
             return None;
@@ -595,8 +598,8 @@ impl Heap {
 
     // Follows references until about `budget` bytes are looked at, or all are.
     fn mark(&mut self, mut budget: usize) {
+        let shapes = self.shapes.clone();
         while let Some((r, from)) = self.gray.pop() {
-            let shapes = self.shapes.clone();
             // SAFETY: gray objects are live, and their shape says where references are.
             let seen = unsafe {
                 let (shape, len) = Heap::header(r);
@@ -783,11 +786,13 @@ impl Drop for Heap {
     }
 }
 
+#[inline(always)]
 fn block_of(p: usize) -> *mut Block {
     (p & !(BLOCK - 1)) as *mut Block
 }
 
 // SAFETY: `base` is a block and `i` below its number of cells.
+#[inline(always)]
 unsafe fn state(base: usize, i: usize) -> *mut u8 {
     (base + STATES + i) as *mut u8
 }

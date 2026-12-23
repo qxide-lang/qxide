@@ -54,6 +54,8 @@ struct Copy<'m> {
     out: Func,
     // The instructions of the block being built.
     cur: Vec<Inst>,
+    // Whether references are counted, so that too many of them do not fit in registers.
+    counted: bool,
     refs: usize,
     left: usize,
     // The functions being copied, outermost first.
@@ -61,7 +63,7 @@ struct Copy<'m> {
 }
 
 /// `f` with the small functions it calls copied into it, or `None` when it calls none.
-pub fn expand(ir: &Module, id: FuncId) -> Option<Func> {
+pub fn expand(ir: &Module, id: FuncId, counted: bool) -> Option<Func> {
     let f = &ir.funcs[id as usize];
     let mut copy = Copy {
         ir,
@@ -70,7 +72,8 @@ pub fn expand(ir: &Module, id: FuncId) -> Option<Func> {
             ..f.clone()
         },
         cur: Vec::new(),
-        refs: refs(f),
+        counted,
+        refs: if counted { refs(f) } else { 0 },
         left: TOTAL,
         stack: vec![id],
     };
@@ -98,7 +101,7 @@ impl Copy<'_> {
         }
         let n = cost(f, g)?;
         let values = self.out.slots.len() + self.out.regs.len() + f.slots.len() + f.regs.len();
-        let refs = refs(f);
+        let refs = if self.counted { refs(f) } else { 0 };
         let room =
             n <= self.left && values < MAX_VALUES && (refs == 0 || self.refs + refs < MAX_SSA_REFS);
         room.then_some(n)
