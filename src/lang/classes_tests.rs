@@ -605,3 +605,20 @@ void main() { println(\"<{}>\", go()); }",
         ],
     );
 }
+
+#[test]
+fn type_arguments_are_found_through_nullable_parameters() {
+    prints(
+        "class N<V> { V v; N<V>? next; }
+<V> int size(N<V>? n) { int k = 0; N<V>? at = n; while at != null { k += 1; at = at.next; } return k; }
+<T> int count(List<T>? l) { if l == null { return 0; } return l.size(); }
+<T> T or(T[]? xs, T x) { if xs == null { return x; } return xs[0]; }
+void main() {
+    N<int> a = new N<int>(1, null); N<int>? b = new N<int>(2, a);
+    List<String>? none = null; int[]? xs = null;
+    println(\"{} {} {} {}\", size(a), size(b), count(none), count(new List<String>()));
+    println(\"{} {} {}\", or(xs, 5), or(new int[]{7}, 5), or(null, 6));
+}",
+        &["1 2 0 0", "5 7 6"],
+    );
+}

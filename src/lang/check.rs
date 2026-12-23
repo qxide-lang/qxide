@@ -181,6 +181,12 @@ fn unify(pat: Ty, act: Ty, map: &mut HashMap<Ty, Ty>) {
                 unify(p, a, map);
             }
         }
+        // A `T?` parameter takes a `T` as well as a `T?`.
+        Ty::Opt(_) => {
+            if let Some(p) = pat.opt() {
+                unify(p, act.opt().unwrap_or(act), map);
+            }
+        }
         _ => {
             if let (Some((pb, pa)), Some((ab, aa))) = (pat.generic_args(), act.generic_args()) {
                 if pb == ab {
