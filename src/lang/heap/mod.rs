@@ -67,6 +67,10 @@ const SIZES: [u32; 28] = [
     1280, 1536, 2048, 2560, 3072, 4096, 6144, 8192,
 ];
 
+// The first run of a size takes this many bytes, and each one after it twice as many as the one
+// before: handing out a run writes to all of it, and most programs make few objects of most sizes.
+const FIRST_RUN: usize = 16 << 10;
+
 // The states of a cell. A cell given to a run is `OLD` or `MARKED` before its object exists; its
 // header is 0 until then.
 const FREE: u8 = 0;
@@ -88,7 +92,6 @@ struct Block {
 
 const _: () = assert!(std::mem::size_of::<Block>() <= STATES);
 
-#[derive(Default)]
 #[repr(C)]
 struct Size {
     // The free cells being handed out, `cur..end`. Native code reads and moves `cur` (`View`).
@@ -98,6 +101,8 @@ struct Size {
     blocks: Vec<usize>,
     next: usize,
     cell: usize,
+    // The most bytes the next run takes.
+    run: usize,
 }
 
 struct Large {
@@ -189,7 +194,17 @@ impl Heap {
         Heap {
             shapes: shapes.into(),
             class,
-            sizes: SIZES.iter().map(|_| Size::default()).collect(),
+            sizes: SIZES
+                .iter()
+                .map(|_| Size {
+                    cur: 0,
+                    end: 0,
+                    blocks: Vec::new(),
+                    next: 0,
+                    cell: 0,
+                    run: FIRST_RUN,
+                })
+                .collect(),
             known: HashSet::new(),
             lowest: usize::MAX,
             highest: 0,
@@ -431,12 +446,14 @@ impl Heap {
             }
             let cells = unsafe { (*(base as *const Block)).cells } as usize;
             let mut i = self.sizes[k].cell;
+            let most = (self.sizes[k].run / step).max(1);
             // SAFETY: `i` stays below `cells`.
             unsafe {
                 while i < cells && *state(base, i) != FREE {
                     i += 1;
                 }
                 let from = i;
+                let cells = cells.min(from + most);
                 while i < cells && *state(base, i) == FREE {
                     i += 1;
                 }
@@ -444,6 +461,7 @@ impl Heap {
                     let (cur, end) = (base + CELLS + from * step, base + CELLS + i * step);
                     let s = &mut self.sizes[k];
                     (s.cur, s.end, s.cell) = (cur, end, i);
+                    s.run = (s.run * 2).min(BLOCK);
                     let marking = self.phase == Phase::Marking;
                     self.set_states(cur, end, step, if marking { MARKED } else { OLD });
                     let mut p = cur;

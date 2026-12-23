@@ -416,3 +416,32 @@ void main() { }",
         assert_eq!(h.object_at(r.0), None);
     }
 }
+
+// A program that makes few objects of a size must not pay for a whole block of them, and one that
+// makes many must get whole blocks at a time.
+#[test]
+fn runs_begin_small_and_double() {
+    let mut h = heap(1 << 30, false);
+    let mut runs = Vec::new();
+    for _ in 0..40_000 {
+        pair(&mut h, 0, 0, 0);
+        let left = h.sizes.iter().map(|s| s.end - s.cur).max().unwrap();
+        if runs.last().is_none_or(|(_, at)| left > *at) {
+            runs.push((left, left));
+        }
+        runs.last_mut().unwrap().1 = left;
+    }
+    let runs: Vec<usize> = runs
+        .iter()
+        .map(|r| r.0.next_multiple_of(FIRST_RUN))
+        .collect();
+    assert_eq!(runs[0], FIRST_RUN);
+    assert_eq!(runs[1..4], [2 * FIRST_RUN, 4 * FIRST_RUN, 8 * FIRST_RUN]);
+    assert!(runs.last().unwrap() * 2 >= BLOCK, "{runs:?}");
+    // One object of each size: a run may be cut short by its block, never longer than `FIRST_RUN`.
+    let mut h = heap(1 << 30, false);
+    for size in SIZES {
+        h.alloc(LEAF, 0, size as usize - HEADER);
+    }
+    assert!(h.sizes.iter().all(|s| s.end - s.cur <= FIRST_RUN));
+}

@@ -34,8 +34,8 @@ mod json;
 pub mod list;
 mod map;
 
-// Bytes allocated before the first collection; less in tests, so that they have some.
-const LEAST: usize = if cfg!(test) { 4 << 20 } else { 8 << 20 };
+// Bytes allocated before the first collection, and the fewest between two.
+const LEAST: usize = 4 << 20;
 const EMPTY: usize = 128;
 const WORDS: usize = EMPTY + 1;
 
