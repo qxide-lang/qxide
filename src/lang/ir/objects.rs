@@ -1,4 +1,4 @@
-// The traced heap under the IR interpreter (docs/design/heap.md, `--experimental heap`). Registers
+// The traced heap under the IR interpreter (docs/design/heap.md). Registers
 // and variables hold every reference as `Value::Obj`: structs, enums, arrays and texts are objects
 // of the heap, as are `List`s, `Map`s and `Json` values (objects/), and a `Random` is an object
 // that owns the value the other engines use. Texts and `Json` values go through the same `Machine`

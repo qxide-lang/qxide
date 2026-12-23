@@ -98,6 +98,7 @@ Options:
   --no-budget                        {}
   --edition 2026                     Read a file outside a package in the 2026 edition
   --experimental value-semantics     {}
+  --experimental old-heap            {}
   -V, --version                      Print version
   -h, --help                         Print help
 ",
@@ -113,12 +114,16 @@ Options:
         ENGINE_HELP,
         TRUSTED_HELP,
         NO_BUDGET_HELP,
-        EXPERIMENTAL_HELP
+        EXPERIMENTAL_HELP,
+        OLD_HEAP_HELP
     )
 }
 
 const EXPERIMENTAL_HELP: &str =
     "Turn on value semantics (unstable, docs/design/memory-model.md; also QXIDE_EXPERIMENTAL)";
+
+const OLD_HEAP_HELP: &str =
+    "Make --engine ir and jit count references instead of collecting garbage (also QXIDE_EXPERIMENTAL)";
 
 const BACKEND_HELP: &str =
     "Run a .qx program on an IBM quantum computer (prompts before submitting; uses QPU time)";
@@ -1383,13 +1388,15 @@ fn main() -> ExitCode {
         }
     };
     lang::features::take_env();
-    // A bundle or an app runs later without the feature, so it would run another program.
+    // A bundle or an app runs later without the feature.
     if let Some(cmd @ ("build" | "app")) = args.first().map(String::as_str) {
-        if lang::features::value_semantics() {
-            eprintln!(
-                "qxide: `{cmd}` does not support `--experimental {}` yet",
-                lang::features::VALUE_SEMANTICS
-            );
+        let feature = if lang::features::value_semantics() {
+            Some(lang::features::VALUE_SEMANTICS)
+        } else {
+            lang::features::cli_old_heap().then_some(lang::features::OLD_HEAP)
+        };
+        if let Some(name) = feature {
+            eprintln!("qxide: `{cmd}` does not support `--experimental {name}` yet");
             return ExitCode::from(2);
         }
     }

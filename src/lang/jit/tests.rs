@@ -1016,7 +1016,7 @@ void main() {
 #[test]
 fn values_are_read_in_place_with_the_interpreters_results() {
     // Counts of the values of the reference counted heap.
-    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
+    let _heap = features::hold_heap(HeapMode::Off);
     assert!(layout::Layout::probe().is_some());
     let m = module(IN_PLACE);
     let id = m.index["all"];
@@ -1102,7 +1102,7 @@ fn values_are_read_in_place_with_the_interpreters_results() {
 #[test]
 fn reference_counts_balance_in_native_code() {
     // Counts of the values of the reference counted heap.
-    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
+    let _heap = features::hold_heap(HeapMode::Off);
     use super::super::array::ArrayData;
     use std::cell::RefCell;
     let src = "struct Box2 { int[] xs; String s; }
@@ -1209,7 +1209,7 @@ void main() {
 #[test]
 fn moved_references_balance_in_native_code() {
     // Counts of the values of the reference counted heap.
-    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
+    let _heap = features::hold_heap(HeapMode::Off);
     use super::super::array::ArrayData;
     use std::cell::RefCell;
     let src = "enum T { Leaf, Node(T l, T r), Val(int[] xs, String s, int n, double d, boolean b) }
@@ -1438,7 +1438,7 @@ void main() {
 #[test]
 fn interface_reference_counts_balance() {
     // Counts of the values of the reference counted heap.
-    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
+    let _heap = features::hold_heap(HeapMode::Off);
     let src = "interface Named {
     int id();
 }
@@ -1579,7 +1579,7 @@ void main() {
 #[test]
 fn arrays_in_fields_are_read_in_place() {
     // Counts of the values of the reference counted heap.
-    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
+    let _heap = features::hold_heap(HeapMode::Off);
     use super::super::array::ArrayData;
     use std::cell::RefCell;
     let src = "struct H { int[] data; double[][] rows; boolean[] on; String[] names; int n; void h2(int k) { this.n += k; } }
@@ -1730,7 +1730,7 @@ void main() {
 #[test]
 fn small_calls_are_copied_into_their_callers() {
     // Counts of the values of the reference counted heap.
-    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
+    let _heap = features::hold_heap(HeapMode::Off);
     use super::super::array::ArrayData;
     use std::cell::RefCell;
     let src = "struct V { double x; double y; int[] tag; }

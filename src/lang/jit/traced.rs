@@ -1,4 +1,4 @@
-// Native code on the traced heap (docs/design/heap.md, `--experimental heap`). A reference is the
+// Native code on the traced heap (docs/design/heap.md). A reference is the
 // address of an object, 0 for `null`, and nothing counts it: a collection finds the references of
 // native code by looking at every word of its stack. That happens only where a helper that may
 // allocate begins, when the helper itself holds none.

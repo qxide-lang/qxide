@@ -1462,14 +1462,38 @@ fn experimental_flags_are_named_and_kept_from_bundles() {
     let err = String::from_utf8(unknown.stderr).unwrap();
     assert!(err.contains("unknown experimental feature `nope`"), "{err}");
     let file = format!("{}/bench/compare/qx/matmul.qx", env!("CARGO_MANIFEST_DIR"));
-    let build = qxide_io(
-        &["build", &file, "--experimental", "value-semantics"],
-        &[],
-        "",
-    );
-    assert_eq!(build.status.code(), Some(2));
-    let err = String::from_utf8(build.stderr).unwrap();
-    assert!(err.contains("does not support"), "{err}");
+    for name in ["value-semantics", "old-heap"] {
+        let build = qxide_io(&["build", &file, "--experimental", name], &[], "");
+        assert_eq!(build.status.code(), Some(2));
+        let err = String::from_utf8(build.stderr).unwrap();
+        assert!(err.contains("does not support"), "{err}");
+    }
+}
+
+// The engines other than `ast` collect objects that refer to each other; `old-heap` turns that
+// off. The program prints the same.
+#[test]
+fn the_old_heap_can_be_turned_back_on() {
+    let src = "class N {\n    N? other;\n    int[] data;\n}\n\nvoid main() {\n    int s = 0;\n    for i in 0..300 {\n        N a = new N(null, new int[1000]);\n        N b = new N(a, new int[4]);\n        a.other = b;\n        s += len(b.other!.data);\n    }\n    println(\"{}\", s);\n}\n";
+    let path = scratch_file("old_heap.qx", src);
+    let p = path.to_str().unwrap();
+    let engines: &[&str] = if cfg!(feature = "jit") {
+        &["ast", "ir", "jit"]
+    } else {
+        &["ast", "ir"]
+    };
+    for engine in engines {
+        let run = ["run", p, "--edition", "2026", "--engine", engine];
+        for heap in [
+            &[][..],
+            &["--experimental", "old-heap"],
+            &["--experimental", "heap"],
+        ] {
+            let out = qxide_io(&[&run[..], heap].concat(), &[], "");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(text, "300000\n", "{engine} {heap:?}");
+        }
+    }
 }
 
 // `qxide fix` converts shared structs only: value semantics has no automatic conversion, because

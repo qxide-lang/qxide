@@ -1,6 +1,6 @@
 // Programs on the traced heap: what they print, the steps they take and their errors are those of
 // the reference counted values of the `ast` engine, however often the heap collects. The other
-// unit tests run this way too with `QXIDE_TEST_HEAP=on`, `always` or `busy`.
+// unit tests run this way too with `QXIDE_TEST_HEAP=off`, `always` or `busy`.
 
 use super::super::edition_tests::run;
 use super::super::engine::{self, Engine};
@@ -14,9 +14,8 @@ use super::objects;
 // Runs `src` in every mode; `text` is what it prints or reports.
 fn all_modes(src: &str, text: &str) {
     for mode in [HeapMode::On, HeapMode::Always, HeapMode::Busy] {
-        features::set_heap(mode);
+        let _heap = features::hold_heap(mode);
         let out = run(src);
-        features::set_heap(HeapMode::Off);
         assert!(out.contains(text), "{mode:?}: want {text}\n{out}");
     }
 }
@@ -403,11 +402,10 @@ fn arguments_from_the_host_are_roots() {
     let src = "String twice(String s, int n) { int k = 0; for i in 0..n { String t = \"a\" + i; k += len(t); } return s + s; } void main() {}";
     let p = front(src).unwrap_or_else(|e| panic!("{e:?}"));
     for mode in [HeapMode::On, HeapMode::Always, HeapMode::Busy] {
-        features::set_heap(mode);
+        let _heap = features::hold_heap(mode);
         let args = vec![Value::Str("host".into()), Value::Int(300)];
         let mut host = LogOnly::default();
         let r = engine::elaborate_call(&p, "twice", args, &mut host, &Limits::CLI);
-        features::set_heap(HeapMode::Off);
         let v = r.unwrap_or_else(|e| panic!("{e:?}")).1;
         assert_eq!(format!("{v:?}"), "Str(\"hosthost\")", "{mode:?}");
     }
@@ -460,7 +458,7 @@ A? no() { return null; } void main() { BODY }";
 // What the heap did when it ran `src`, which prints `text`: the fewest cycles and the most memory
 // of the engines that use it.
 fn stats_of(src: &str, text: &str) -> Stats {
-    features::set_heap(HeapMode::On);
+    let _heap = features::hold_heap(HeapMode::On);
     let run = |engine| {
         objects::STATS.with(|s| s.set(Default::default()));
         let out = features::with_edition(true, || super::super::edition_tests::on(engine, src));
@@ -468,7 +466,6 @@ fn stats_of(src: &str, text: &str) -> Stats {
         objects::STATS.with(|s| s.get())
     };
     let (a, b) = (run(Engine::Ir), run(Engine::Jit));
-    features::set_heap(HeapMode::Off);
     Stats {
         cycles: a.cycles.min(b.cycles),
         live: a.live.max(b.live),
