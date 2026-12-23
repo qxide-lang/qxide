@@ -206,7 +206,7 @@ pub struct Traces {
 
 impl Traces {
     pub fn of(m: &Module, mode: HeapMode) -> Option<Traces> {
-        let (shapes, _) = Shapes::of(&m.layouts)?;
+        let (shapes, _) = Shapes::of(&m.layouts, false)?;
         Some(Traces {
             shapes,
             inline: mode == HeapMode::On,
@@ -224,7 +224,7 @@ fn number(k: Kind) -> Option<u32> {
         Kind::I16 => I16S,
         Kind::I8 => I8S,
         Kind::F32 => F32S,
-        Kind::Ref => return None,
+        Kind::Ref | Kind::Inline => return None,
     })
 }
 

@@ -698,3 +698,87 @@ fn errors_at_structs_in_arrays_are_the_same() {
         );
     }
 }
+
+#[test]
+fn structs_in_fields_are_places_with_values() {
+    flat_modes(
+        "struct In { byte b; double d; String s; void up() { this.b += 100; this.s += \"^\"; } }
+struct Pair { In a; In b; int[] xs; Pair swapped() { return new Pair(this.b, this.a, this.xs); } }
+struct Big { Pair p; Pair q; Pair r; }
+struct Zero { }
+class C {
+    int n; In i; Zero z; Pair p; Big big; C? next;
+    In take() { In old = this.i; this.i = new In((byte) 7, 7.5, \"taken\"); return old; }
+    void both(In x) { this.i = x; this.i.s += \"+\"; x.s += \"-\"; println(\"{} {}\", this.i.s, x.s); }
+}
+class D extends C { In more; String all() { return this.more.s + this.i.s + this.p.b.s; } }
+enum E { None, One(byte b, In i), Two(Pair p) }
+In make(int k) { return new In((byte) k, k * 0.5, \"s\" + k); }
+String text(In i) { return i.s + \":\" + i.b + \":\" + i.d; }
+void main() {
+    Big[] blank = new Big[1];
+    C c = new C(1, make(1), new Zero(), new Pair(make(2), make(3), new int[]{4}), blank[0], null);
+    println(\"{} {} {}\", text(c.i), text(c.p.a), text(c.p.b));
+    println(\"[{}] {}\", c.big.q.b.s, len(c.big.r.xs));
+    In kept = c.i; c.i.up(); c.i.d = 9.0; println(\"{} {}\", text(kept), text(c.i));
+    In was = c.take(); println(\"{} {}\", text(was), text(c.i));
+    c.both(c.i); c.both(kept); println(\"{}\", text(kept));
+    Pair p = c.p; c.p = c.p.swapped(); c.p.xs[0] += 1; println(\"{} {} {} {}\", text(p.a), text(c.p.a), text(c.p.b), p.xs[0]);
+    c.p.a = c.p.b; c.p.b.up(); c.p = c.p; println(\"{} {}\", text(c.p.a), text(c.p.b));
+    c.big.q = c.p; c.big.q.a.up(); println(\"{} {}\", text(c.big.q.a), text(c.p.a));
+    C[] cs = {c, new C(2, c.i, new Zero(), c.p, c.big, c)}; cs[1].i.up(); cs[1].next!.i.b = (byte) 1;
+    println(\"{} {}\", text(cs[0].i), text(cs[1].i));
+    D d = new D(3, make(5), new Zero(), p, blank[0], c, make(6)); C up = d; up.i.s = \"up\"; println(\"{}\", d.all());
+    E e = E.One((byte) 3, d.more); d.more.up();
+    match e { None => { } One(b, i) => { println(\"{} {} {}\", b, text(i), text(d.more)); } Two(q) => { } }
+    match E.Two(c.p) { Two(q) => { c.p.a.s = \"later\"; println(\"{}\", text(q.a)); } _ => { } }
+    Pair[] ps = new Pair[3]; ps[1] = p; ps[2].b = p.a; ps[1].a.up(); println(\"{} {} {}\", text(ps[1].a), text(p.a), text(ps[2].b));
+    ps[0].xs = new int[]{1}; println(\"{} {}\", len(ps[0].xs), len(ps[2].xs));
+    List<Pair> l = new List<Pair>(); l.add(ps[1]); ps[1].b.s = \"gone\"; Pair first = l[0]; println(\"{}\", text(first.b));
+}",
+        "[] 0",
+    );
+}
+
+#[test]
+fn struct_keys_with_structs_inside_are_found() {
+    flat_modes(
+        "struct In { int a; String s; }
+struct Key { In i; int k; }
+Key key(int n) { return new Key(new In(n % 7, \"k\" + n), n / 3); }
+void main() {
+    Map<Key, int> m = new Map<Key, int>();
+    for n in 0..60 { m.put(key(n), n); }
+    Key k = key(41); k.i.s += \"\"; int found = 0;
+    for n in 0..60 { if m.containsKey(key(n)) { found += 1; } }
+    Key[] ks = {k}; println(\"{} {} {}\", found, m.containsKey(ks[0]), m.size());
+    k.i.a = 100; println(\"{} {}\", m.containsKey(k), m.containsKey(ks[0]));
+}",
+        "60 true 60",
+    );
+}
+
+#[test]
+fn what_leaves_a_struct_in_a_field_while_marking_stays() {
+    flat_modes(
+        "class N { int v; N? next; }
+struct S { int id; N? a; String s; N? b; }
+class H { S s; S[] more; H? next; }
+N? lose(H h) { N? a = h.s.a; h.s = new S(-1, null, \"\", null); return a; }
+void main() {
+    H? all = null;
+    for i in 0..4000 { all = new H(new S(i, new N(i, null), \"s\" + i, new N(-i, null)), new S[1], all); }
+    long sum = 0L; H? h = all;
+    while h != null {
+        S mine = h.s; h.more[0] = h.s; N? a = lose(h); int k = 0;
+        for i in 0..5 { k += len(new int[60]); }
+        if a != null { sum += a.v + k; }
+        sum += mine.b!.v * 2L + h.more[0].b!.v + mine.s.length() + h.more[0].s.length();
+        h.s = mine; h = h.next;
+    }
+    S last = all!.s; all = null; for i in 0..50 { last.id += len(new int[100]); }
+    println(\"{} {} {}\", sum, last.s, last.a!.v);
+}",
+        "s3999 3999",
+    );
+}

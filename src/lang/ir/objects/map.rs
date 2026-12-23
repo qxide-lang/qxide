@@ -26,7 +26,23 @@ enum Probe<'a> {
     Word(i64),
     Text(&'a str),
     // A struct, by its fields.
-    Struct(Ref),
+    Struct(Place),
+}
+
+// Where a struct is: an object, or a part of one.
+#[derive(Clone, Copy)]
+enum Place {
+    Whole(Ref),
+    Inside(Part),
+}
+
+impl Place {
+    fn value(self) -> Value {
+        match self {
+            Place::Whole(r) => Value::Obj(r),
+            Place::Inside(p) => Value::Part(p),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -100,9 +116,12 @@ impl Objects {
             Value::Bool(b) => Probe::Word(i64::from(*b)),
             Value::Obj(r) => match as_text(k) {
                 Some(s) => Probe::Text(s),
-                None if matches!(self.type_of(k), Some((Ty::Struct(_), _))) => Probe::Struct(*r),
+                None if matches!(self.type_of(k), Some((Ty::Struct(_), _))) => {
+                    Probe::Struct(Place::Whole(*r))
+                }
                 None => return Err(internal(span)),
             },
+            Value::Part(p) => Probe::Struct(Place::Inside(*p)),
             _ => return Err(internal(span)),
         })
     }
@@ -147,7 +166,7 @@ impl Objects {
             }
             Probe::Struct(r) => {
                 let mut h = a;
-                for f in self.fields(&Value::Obj(r)) {
+                for f in self.fields(&r.value()) {
                     let f = self.probe(&f, Span::default()).map_or(0, |p| self.hash(p));
                     h = mix(h ^ u64::from(f), b);
                 }
@@ -171,10 +190,10 @@ impl Objects {
             (Value::Int(x), Probe::Word(n)) => *x == n,
             (Value::Bool(x), Probe::Word(n)) => i64::from(*x) == n,
             (_, Probe::Text(s)) => as_text(v) == Some(s),
-            (Value::Obj(x), Probe::Struct(r)) => {
-                let (a, b) = (self.fields(v), self.fields(&Value::Obj(r)));
-                // SAFETY: both are live.
-                let same = unsafe { Heap::header(*x).0 == Heap::header(r).0 };
+            (Value::Obj(_) | Value::Part(_), Probe::Struct(r)) => {
+                let r = r.value();
+                let (a, b) = (self.fields(v), self.fields(&r));
+                let same = self.type_of(v).is_some() && self.type_of(v) == self.type_of(&r);
                 let part = |(x, y): (&Value, &Value)| {
                     self.probe(y, Span::default())
                         .is_ok_and(|p| self.equal(x, p))

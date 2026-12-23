@@ -76,10 +76,7 @@ pub struct Objects {
 impl Objects {
     /// `None` if a type of the program cannot be an object.
     pub fn new(layouts: &Layouts, mode: HeapMode, flat: bool) -> Option<Objects> {
-        let (mut shapes, mut refs) = Shapes::of(layouts)?;
-        if flat {
-            shapes.flatten(layouts, &mut refs);
-        }
+        let (shapes, refs) = Shapes::of(layouts, flat)?;
         let mut heap = Heap::new(refs, LEAST, mode == HeapMode::Always);
         if mode == HeapMode::Busy {
             heap.poison();
@@ -273,7 +270,11 @@ impl Objects {
                 span,
                 ..
             } => {
-                let (base, slot) = self.slot(&get(*recv), *index as usize, *span)?;
+                let v = get(*recv);
+                let (base, slot) = self.slot(&v, *index as usize, *span)?;
+                if slot.kind == Kind::Inline {
+                    return self.part(&v, *index as usize, *span);
+                }
                 // SAFETY: the slot lies in a live object.
                 Ok(unsafe { load(slot.kind, base + slot.at as usize) })
             }
@@ -284,8 +285,20 @@ impl Objects {
                 value,
                 span,
             } => {
-                let (base, slot) = self.slot(&get(*base), *index as usize, *span)?;
+                let v = get(*base);
+                let (base, slot) = self.slot(&v, *index as usize, *span)?;
                 let at = base + slot.at as usize;
+                if slot.kind == Kind::Inline {
+                    let Value::Part(p) = self.part(&v, *index as usize, *span)? else {
+                        return Err(internal(*span));
+                    };
+                    if op.is_some() {
+                        return Err(internal(*span));
+                    }
+                    m.charge(1, *span)?;
+                    // SAFETY: a struct of type `p.ty` lies there.
+                    return unsafe { self.assign(p.ty, at - HEADER, &get(*value), *span) };
+                }
                 // SAFETY: as in `GetField`.
                 unsafe { self.store(m, slot.kind, at, *op, get(*value), *span) }
             }
@@ -638,31 +651,37 @@ impl Objects {
         Ok(self.heap.alloc(shape, len, bytes))
     }
 
-    // Where an object with the fields of the struct `v` begins, or would begin.
-    fn base(&self, v: &Value) -> Option<usize> {
-        match v {
-            Value::Obj(r) => Some(r.0 as usize),
-            Value::Part(p) => Some(p.owner.0 as usize + p.at as usize),
+    // The struct that the field `index` of `v` holds itself.
+    #[inline(never)]
+    fn part(&self, v: &Value, index: usize, span: Span) -> R<Value> {
+        let found = match v {
+            Value::Obj(r) => {
+                // SAFETY: registers hold live objects.
+                let shape = unsafe { Heap::header(*r) }.0;
+                let o = self.shapes.of_shape(shape).map(|(_, _, o)| o);
+                o.and_then(|o| inner(*r, 0, o, index))
+            }
+            Value::Part(p) => {
+                let o = self.shapes.object(p.ty);
+                o.and_then(|o| inner(p.owner, p.at, o, index))
+            }
             _ => None,
-        }
+        };
+        found.map(Value::Part).ok_or_else(|| internal(span))
     }
 
     // Copies the fields of the struct `v` over those of the one at `to`.
     //
     // SAFETY: `to` is the base of a struct of type `ty` in a live object.
     unsafe fn assign(&mut self, ty: TyId, to: usize, v: &Value, span: Span) -> R<Value> {
-        let is = self.type_of(v).is_some_and(|(t, _)| t == Ty::Struct(ty));
-        let from = self.base(v).filter(|_| is).ok_or_else(|| internal(span))?;
         let o = self.shapes.object(ty).ok_or_else(|| internal(span))?;
         unsafe {
             if self.heap.marking() {
-                for s in o.slots.iter().filter(|s| s.kind == Kind::Ref) {
-                    self.heap.barrier(*((to + s.at as usize) as *const u64));
+                for at in &o.refs {
+                    self.heap.barrier(*((to + *at as usize) as *const u64));
                 }
             }
-            // The same struct may be stored where it is.
-            let (from, to) = (from + HEADER, to + HEADER);
-            std::ptr::copy(from as *const u8, to as *mut u8, o.body);
+            copy_struct(&self.shapes, ty, to, v, span)?;
         }
         Ok(Value::Unit)
     }
@@ -679,10 +698,7 @@ impl Objects {
             let r = self.new_flat(shape, size, n, span)?;
             // Structs of numbers and texts begin as copies of the first one. Other fields refer
             // to objects of their own.
-            let layouts = m.layouts();
-            let plain = |t: Ty| t == Ty::String || Kind::of(t).is_some_and(|k| k != Kind::Ref);
-            let fields = layouts.fields(elem).ok_or_else(|| internal(span))?;
-            let plain = fields.iter().all(|(_, t)| plain(*t));
+            let plain = self.plain(&m.layouts(), elem);
             for i in 0..n {
                 // It charges for one.
                 let v = m.default_value(elem, span)?;
@@ -716,6 +732,21 @@ impl Objects {
             unsafe { put(kind, r.0 as usize + HEADER + i * kind.size(), v, span)? };
         }
         Ok(Value::Obj(r))
+    }
+
+    // Whether the struct type `t` holds only numbers, texts and such structs, in itself.
+    fn plain(&self, layouts: &Layouts, t: Ty) -> bool {
+        let (Ty::Struct(id), Some(fields)) = (t, layouts.fields(t)) else {
+            return false;
+        };
+        let Some(o) = self.shapes.object(id) else {
+            return false;
+        };
+        o.slots.iter().zip(fields).all(|(s, (_, t))| match s.kind {
+            Kind::Ref => *t == Ty::String,
+            Kind::Inline => self.plain(layouts, *t),
+            _ => true,
+        })
     }
 
     // An array of `n` zeros.
@@ -774,8 +805,15 @@ impl Objects {
             .filter(|o| o.slots.len() == vals.len())
             .ok_or_else(|| internal(span))?;
         let r = self.heap.alloc(o.shape, 0, o.body);
-        for (s, v) in o.slots.iter().zip(vals) {
+        for (i, (s, v)) in o.slots.iter().zip(vals).enumerate() {
             let mut v = v;
+            if s.kind == Kind::Inline {
+                let ty = o.within(i).ok_or_else(|| internal(span))?;
+                let to = r.0 as usize + s.at as usize - HEADER;
+                // SAFETY: the object just made has a struct of type `ty` there.
+                unsafe { copy_struct(&self.shapes, ty, to, &v, span)? };
+                continue;
+            }
             if let Value::Part(p) = v {
                 v = enclosed(&mut self.heap, &self.shapes, p, span)?;
             }
@@ -866,9 +904,10 @@ impl Objects {
     /// `v` made of the values of the other engines: a copy, with the same sharing.
     pub fn export(&self, v: Value) -> Value {
         let id = |v: &Value| match v {
-            Value::Obj(r) => Some(r.0),
-            // An address inside the array: no object has it.
-            Value::Part(p) => Some(p.owner.0 + u64::from(p.at) + HEADER as u64),
+            Value::Obj(r) => Some((r.0, None)),
+            // An address inside an object, which no object has. The first field of a struct has
+            // that of the struct, but not its type.
+            Value::Part(p) => Some((p.owner.0 + u64::from(p.at) + HEADER as u64, Some(p.ty))),
             _ => None,
         };
         let Some(root) = id(&v) else { return v };
@@ -879,7 +918,7 @@ impl Objects {
         }
         // Everything that can be changed is made first and filled last, so it may be in a cycle.
         // Enum values cannot be in one of their own.
-        let mut done: HashMap<u64, (Value, Value)> = HashMap::new();
+        let mut done: HashMap<(u64, Option<TyId>), (Value, Value)> = HashMap::new();
         let mut order = vec![v];
         let mut enums = Vec::new();
         let mut i = 0;
@@ -979,9 +1018,8 @@ impl Objects {
         // SAFETY: `v` and what it refers to are live, and slots lie in their object.
         unsafe {
             if let Value::Part(p) = v {
-                let base = p.owner.0 as usize + p.at as usize;
-                for s in self.shapes.object(p.ty).iter().flat_map(|o| &o.slots) {
-                    see(load(s.kind, base + s.at as usize));
+                if let Some(o) = self.shapes.object(p.ty) {
+                    fields(p.owner, p.at, o, see);
                 }
                 return;
             }
@@ -989,9 +1027,7 @@ impl Objects {
             let (shape, len) = Heap::header(r);
             let base = r.0 as usize;
             if let Some((_, _, o)) = self.shapes.of_shape(shape) {
-                for s in &o.slots {
-                    see(load(s.kind, base + s.at as usize));
-                }
+                fields(r, 0, o, see);
             } else if Shapes::elem(shape) == Some(Kind::Ref) {
                 for i in 0..len as usize {
                     see(load(Kind::Ref, base + HEADER + 8 * i));
@@ -1030,7 +1066,7 @@ impl Objects {
                 Kind::F64 => ArrayData::Double(copy(at, len)),
                 Kind::F32 => ArrayData::F32(copy(at, len)),
                 Kind::Bool => ArrayData::Bool(copy(at, len)),
-                Kind::Ref => ArrayData::Other(Vec::new()),
+                Kind::Ref | Kind::Inline => ArrayData::Other(Vec::new()),
             }
         }
     }
@@ -1191,7 +1227,7 @@ pub fn foreign(v: &Value) -> bool {
     )
 }
 
-// A copy of `p` as an object of its own: other objects hold no address inside an array.
+// A copy of `p` as an object of its own: objects hold no address inside another.
 #[cold]
 #[inline(never)]
 fn enclosed(heap: &mut Heap, shapes: &Shapes, p: Part, span: Span) -> R<Value> {
@@ -1204,6 +1240,47 @@ fn enclosed(heap: &mut Heap, shapes: &Shapes, p: Part, span: Span) -> R<Value> {
         std::ptr::copy_nonoverlapping(from as *const u8, to, o.body);
     }
     Ok(Value::Obj(r))
+}
+
+// The struct that the field `i` of the `o` at `at` bytes in `owner` holds itself.
+fn inner(owner: Ref, at: u32, o: &Object, i: usize) -> Option<Part> {
+    Some(Part {
+        owner,
+        at: at + (o.slots.get(i)?.at - HEADER as u32),
+        ty: o.within(i)?,
+    })
+}
+
+// SAFETY: `owner` is live and an `o` lies `at` bytes after it.
+unsafe fn fields(owner: Ref, at: u32, o: &Object, see: &mut dyn FnMut(Value)) {
+    for (i, s) in o.slots.iter().enumerate() {
+        see(match s.kind {
+            Kind::Inline => inner(owner, at, o, i).map_or(Value::Unit, Value::Part),
+            kind => unsafe { load(kind, (owner.0 + u64::from(at) + u64::from(s.at)) as usize) },
+        });
+    }
+}
+
+// Copies the fields of the struct `v` to where one of type `ty` lies or will lie, at `to`.
+//
+// SAFETY: there is room for its fields in a live object, and `Heap::barrier` knows of the
+// references there.
+unsafe fn copy_struct(shapes: &Shapes, ty: TyId, to: usize, v: &Value, span: Span) -> R<()> {
+    let from = match v {
+        // SAFETY: registers hold live objects.
+        Value::Obj(r)
+            if shapes.type_of(unsafe { Heap::header(*r) }.0) == Some((Ty::Struct(ty), 0)) =>
+        {
+            r.0 as usize
+        }
+        Value::Part(p) if p.ty == ty => p.owner.0 as usize + p.at as usize,
+        _ => return Err(internal(span)),
+    };
+    let o = shapes.object(ty).ok_or_else(|| internal(span))?;
+    // The same struct may be stored where it is.
+    let (from, to) = (from + HEADER, to + HEADER);
+    unsafe { std::ptr::copy(from as *const u8, to as *mut u8, o.body) };
+    Ok(())
 }
 
 // SAFETY: `at` is a slot of `kind` in a live object, aligned to its size.
@@ -1221,6 +1298,8 @@ unsafe fn load(kind: Kind, at: usize) -> Value {
                 0 => Value::Unit,
                 r => Value::Obj(Ref(r)),
             },
+            // `Objects::part` answers for it.
+            Kind::Inline => Value::Unit,
         }
     }
 }

@@ -2,6 +2,8 @@
 // its fields are. Fields keep their declaration order, each aligned to its own size, and a class
 // begins with the fields of its parent, so a field has one place in a class and all below it.
 
+use std::collections::HashMap;
+
 use super::super::ast::{Ty, TyId};
 use super::super::record::Layouts;
 use super::{Refs, ShapeId, HEADER};
@@ -18,6 +20,8 @@ pub enum Kind {
     Bool,
     // The address of an object, or 0 for `null`.
     Ref,
+    // The fields of a value struct (`Object::within`), only with flat structs.
+    Inline,
 }
 
 impl Kind {
@@ -59,6 +63,8 @@ impl Kind {
             Kind::I32 | Kind::F32 => 4,
             Kind::I16 => 2,
             Kind::I8 | Kind::Bool => 1,
+            // Its struct says.
+            Kind::Inline => 0,
         }
     }
 }
@@ -77,7 +83,25 @@ pub struct Object {
     // Bytes after the header.
     pub body: usize,
     pub slots: Vec<Slot>,
+    // The offsets of all references, those of the structs inside too.
+    pub refs: Vec<u32>,
+    // What its address is a multiple of.
+    pub align: usize,
+    // The `Kind::Inline` fields, by index, and their types.
+    inner: Vec<(u32, TyId)>,
 }
+
+impl Object {
+    /// The type of the struct that the field `i` holds itself.
+    pub fn within(&self, i: usize) -> Option<TyId> {
+        let found = self.inner.iter().find(|(k, _)| *k as usize == i);
+        found.map(|(_, t)| *t)
+    }
+}
+
+// The most bytes of a struct that is stored in the object around it: structs of structs do not
+// grow without bound, and a copy stays cheap.
+const INLINE: usize = 128;
 
 /// A `String`: UTF-8, as many bytes as the header says.
 pub const TEXT: ShapeId = 1;
@@ -115,8 +139,15 @@ pub struct Shapes {
 
 impl Shapes {
     /// The shapes of the types of `layouts`, and what `Heap::new` needs to know of them. `None` if
-    /// a type holds what the heap cannot.
-    pub fn of(layouts: &Layouts) -> Option<(Shapes, Vec<Refs>)> {
+    /// a type holds what the heap cannot. With `flat`, value structs lie in the arrays and
+    /// objects that hold them.
+    pub fn of(layouts: &Layouts, flat: bool) -> Option<(Shapes, Vec<Refs>)> {
+        let mut plan = Plan {
+            layouts,
+            flat,
+            inner: HashMap::new(),
+            placing: Vec::new(),
+        };
         let mut refs = vec![
             Refs::None,
             Refs::None,
@@ -142,23 +173,13 @@ impl Shapes {
         for (id, variants) in layouts.objects() {
             let first = all.objects.len();
             for (tag, fields) in variants.iter().enumerate() {
-                let (slots, body) = place(fields)?;
-                let at: Vec<u32> = slots
-                    .iter()
-                    .filter(|s| s.kind == Kind::Ref)
-                    .map(|s| s.at)
-                    .collect();
-                let o = Object {
-                    shape: refs.len() as ShapeId,
-                    body,
-                    slots,
-                };
-                all.objects.push((id, tag as u32, o));
-                refs.push(if at.is_empty() {
-                    Refs::None
-                } else {
-                    Refs::At(at.into())
+                let mut o = plan.place(fields)?;
+                o.shape = refs.len() as ShapeId;
+                refs.push(match o.refs.is_empty() {
+                    true => Refs::None,
+                    false => Refs::At(o.refs.clone().into()),
                 });
+                all.objects.push((id, tag as u32, o));
             }
             let (Ty::Struct(t) | Ty::Enum(t)) = id else {
                 return None;
@@ -169,25 +190,22 @@ impl Shapes {
             }
             all.places[t] = (first as u32, (all.objects.len() - first) as u32);
         }
+        if flat {
+            all.flatten(layouts, &mut refs);
+        }
         Some((all, refs))
     }
 
-    /// Adds the shapes of arrays that hold the value structs of `layouts` themselves.
-    pub fn flatten(&mut self, layouts: &Layouts, refs: &mut Vec<Refs>) {
+    // Adds the shapes of arrays that hold the value structs of `layouts` themselves.
+    fn flatten(&mut self, layouts: &Layouts, refs: &mut Vec<Refs>) {
         for (ty, _, o) in &self.objects {
             let Ty::Struct(id) = *ty else { continue };
             if !layouts.is_value(id) {
                 continue;
             }
-            let align = o.slots.iter().map(|s| s.kind.size()).max().unwrap_or(1);
             // Every element has an address of its own.
-            let size = o.body.next_multiple_of(align).max(1);
-            let at: Vec<u32> = o
-                .slots
-                .iter()
-                .filter(|s| s.kind == Kind::Ref)
-                .map(|s| s.at - HEADER as u32)
-                .collect();
+            let size = o.body.next_multiple_of(o.align).max(1);
+            let at: Vec<u32> = o.refs.iter().map(|at| at - HEADER as u32).collect();
             self.flat.push((id, size));
             refs.push(match at.is_empty() {
                 true => Refs::None,
@@ -245,18 +263,87 @@ impl Shapes {
     }
 }
 
-// The place of each field and the bytes they take together.
-fn place(fields: &[Ty]) -> Option<(Vec<Slot>, usize)> {
-    let mut end = HEADER;
-    let mut slots = Vec::with_capacity(fields.len());
-    for t in fields {
-        let kind = Kind::of(*t)?;
-        let at = end.next_multiple_of(kind.size());
-        slots.push(Slot {
-            at: u32::try_from(at).ok()?,
-            kind,
+// Where the fields of each type go.
+struct Plan<'a> {
+    layouts: &'a Layouts,
+    flat: bool,
+    // What the value structs met so far look like, `None` for those kept as objects.
+    inner: HashMap<TyId, Option<Struct>>,
+    // Those being placed.
+    placing: Vec<TyId>,
+}
+
+// A struct inside another object: its size, its alignment and its references, from its start.
+#[derive(Clone)]
+struct Struct {
+    body: usize,
+    align: usize,
+    refs: Vec<u32>,
+}
+
+impl Plan<'_> {
+    // `None` in the outer `Option` if the type contains itself, which the checker rejects.
+    fn inner(&mut self, t: Ty) -> Option<Option<(TyId, Struct)>> {
+        let Ty::Struct(id) = t else { return Some(None) };
+        if !self.flat || !self.layouts.is_value(id) {
+            return Some(None);
+        }
+        if let Some(known) = self.inner.get(&id) {
+            return Some(known.clone().map(|s| (id, s)));
+        }
+        let fields: Vec<Ty> = self.layouts.fields(t)?.iter().map(|(_, t)| *t).collect();
+        if self.placing.contains(&id) {
+            return None;
+        }
+        self.placing.push(id);
+        let o = self.place(&fields)?;
+        self.placing.pop();
+        let made = (o.body <= INLINE).then(|| Struct {
+            body: o.body,
+            align: o.align,
+            refs: o.refs.iter().map(|at| at - HEADER as u32).collect(),
         });
-        end = at + kind.size();
+        self.inner.insert(id, made.clone());
+        Some(made.map(|s| (id, s)))
     }
-    Some((slots, end - HEADER))
+
+    // The place of each field. The shape is left for the caller.
+    fn place(&mut self, fields: &[Ty]) -> Option<Object> {
+        let mut end = HEADER;
+        let mut o = Object {
+            shape: 0,
+            body: 0,
+            slots: Vec::with_capacity(fields.len()),
+            refs: Vec::new(),
+            align: 1,
+            inner: Vec::new(),
+        };
+        for (i, t) in fields.iter().enumerate() {
+            let inner = self.inner(*t)?;
+            let kind = match &inner {
+                Some(_) => Kind::Inline,
+                None => Kind::of(*t)?,
+            };
+            let (size, align) = match &inner {
+                Some((_, s)) => (s.body, s.align),
+                None => (kind.size(), kind.size()),
+            };
+            let at = end.next_multiple_of(align);
+            end = at + size;
+            let at = u32::try_from(at).ok()?;
+            match inner {
+                Some((id, s)) => {
+                    o.refs.extend(s.refs.iter().map(|r| r + at));
+                    o.inner.push((i as u32, id));
+                }
+                None if kind == Kind::Ref => o.refs.push(at),
+                None => {}
+            }
+            o.slots.push(Slot { at, kind });
+            o.align = o.align.max(align);
+        }
+        o.body = end - HEADER;
+        u32::try_from(end).ok()?;
+        Some(o)
+    }
 }

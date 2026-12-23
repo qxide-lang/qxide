@@ -16,7 +16,7 @@ pub const VALUE_SEMANTICS: &str = "value-semantics";
 /// (docs/design/heap.md). It changes no result, so it goes with every edition and feature.
 pub const OLD_HEAP: &str = "old-heap";
 
-/// Arrays of value structs hold the structs themselves, not their addresses, in the `ir` engine
+/// Arrays and objects hold value structs themselves, not their addresses, in the `ir` engine
 /// with the traced heap. It changes no result.
 pub const FLAT: &str = "flat";
 
@@ -112,7 +112,7 @@ thread_local! {
     static HELD_FLAT: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Whether arrays hold value structs in place (`FLAT`).
+/// Whether arrays and objects hold value structs in place (`FLAT`).
 pub fn flat() -> bool {
     let cli = || CLI_FLAT.load(Ordering::Relaxed);
     #[cfg(test)]

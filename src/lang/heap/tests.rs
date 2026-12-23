@@ -360,9 +360,13 @@ fn pauses_with_a_million_objects() {
 }
 
 fn shapes_of(src: &str) -> (Shapes, Vec<Refs>) {
+    placed(src, false)
+}
+
+fn placed(src: &str, flat: bool) -> (Shapes, Vec<Refs>) {
     use super::super::{features, front, record::Layouts};
     let p = features::with_edition(true, || front(src));
-    Shapes::of(&Layouts::of(&p.unwrap())).unwrap()
+    Shapes::of(&Layouts::of(&p.unwrap()), flat).unwrap()
 }
 
 fn id(t: Ty) -> TyId {
@@ -490,4 +494,64 @@ fn runs_begin_small_and_double() {
         h.alloc(LEAF, 0, size as usize - HEADER);
     }
     assert!(h.sizes.iter().all(|s| s.end - s.cur <= FIRST_RUN));
+}
+
+#[test]
+fn small_value_structs_lie_in_what_holds_them() {
+    let (all, refs) = placed(
+        "struct In { byte b; double d; String s; }
+struct Pair { byte t; In a; In b; }
+struct Big { Pair p; Pair q; }
+class C { int n; In i; short z; Big big; C? next; }
+class D extends C { In more; }
+enum E { None, One(byte b, In i) }
+void main() { Pair[] ps = new Pair[1]; Big[] bs = new Big[1]; }",
+        true,
+    );
+    let object = |n: &str| all.object(id(Ty::struct_named(n))).unwrap();
+    let inside =
+        |o: &Object| -> Vec<bool> { o.slots.iter().map(|s| s.kind == Kind::Inline).collect() };
+    let (pair, big, c, d) = (object("Pair"), object("Big"), object("C"), object("D"));
+    // `In` is 24 bytes: 0, 8 and 16.
+    assert_eq!((places(pair), pair.body), (vec![8, 16, 40], 56));
+    assert_eq!(at(&refs, pair), [32, 56]);
+    assert_eq!(inside(pair), [false, true, true]);
+    assert_eq!(pair.within(1), Some(id(Ty::struct_named("In"))));
+    assert_eq!(pair.within(0), None);
+    assert_eq!((places(big), big.body), (vec![8, 64], 112));
+    // A class begins with the fields of its parent.
+    assert_eq!(places(c), [8, 16, 40, 48, 160]);
+    assert_eq!(places(d)[..5], places(c));
+    assert_eq!(
+        at(&refs, d),
+        [32, 64 + 8, 64 + 32, 120 + 8, 120 + 32, 160, 184]
+    );
+    let e = all.variant(id(Ty::enum_named("E")), 1).unwrap();
+    assert_eq!((places(e), at(&refs, e)), (vec![8, 16], vec![32]));
+    // An array of them: the offsets are those in an element.
+    let (shape, size) = all.flat_array(Ty::struct_named("Pair")).unwrap();
+    assert_eq!(size, 56);
+    let Refs::Strided { size, at } = &refs[shape as usize] else {
+        panic!("{:?}", refs[shape as usize]);
+    };
+    assert_eq!((*size, &at[..]), (56, &[24, 48][..]));
+}
+
+#[test]
+fn large_value_structs_stay_objects_of_their_own() {
+    let (all, _) = placed(
+        "struct A { long a; long b; long c; long d; }
+struct B { A a; A b; A c; A d; }
+struct C { B a; B b; }
+struct D { C a; }
+void main() { }",
+        true,
+    );
+    let object = |n: &str| all.object(id(Ty::struct_named(n))).unwrap();
+    assert_eq!(object("B").body, 128);
+    assert_eq!(object("C").body, 256);
+    assert_eq!(
+        (object("D").body, object("D").slots[0].kind),
+        (8, Kind::Ref)
+    );
 }
