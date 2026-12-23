@@ -7,7 +7,9 @@ use super::super::ast::TyId;
 use super::super::heap::shapes::{Kind, Shapes, Slot};
 use super::super::heap::{Heap, HEADER};
 use super::super::ir::exec::Traced;
+use super::super::ir::objects::list::{DATA, LEN};
 use super::super::ir::objects::{from_word, to_word};
+use super::super::native::{self, ELEM_BYTES};
 use super::*;
 
 // The registers a called function has to preserve: native code may keep references in them across
@@ -406,6 +408,26 @@ impl Gen<'_, '_> {
                 let tag = self.b.ins().iadd_imm_s(shape, -i64::from(first));
                 self.set(*dst, tag)?;
             }
+            Inst::Index {
+                dst, base, index, ..
+            } if self.list_elem(*base).is_some() => {
+                let at = self.list_at(i, *base, *index)?;
+                return self.list_read(*dst, *base, at);
+            }
+            Inst::NativeMethod {
+                name,
+                dst,
+                recv,
+                args,
+                span,
+            } if self.list_elem(*recv).is_some() => {
+                return self.list_method(i, name, *dst, *recv, args, *span);
+            }
+            Inst::Len { dst, src, .. } if self.list_elem(*src).is_some() => {
+                let w = self.object_in(*src, i)?;
+                let n = self.word(w, LEN);
+                self.set(*dst, n)?;
+            }
             Inst::Len { dst, src, .. } if kind_of(*src) == Some(ARRAY) => {
                 let (_, n) = self.array_in(*src, i)?;
                 self.set(*dst, n)?;
@@ -484,6 +506,133 @@ impl Gen<'_, '_> {
         let off = self.b.ins().ishl_imm_u(k, shift);
         let at = self.b.ins().iadd(w, off);
         Ok(self.b.ins().iadd_imm_s(at, HEADER as i64))
+    }
+
+    // The type of the elements if `r` is a `List`.
+    fn list_elem(&self, r: Reg) -> Option<Ty> {
+        let IrTy::Native(id) = self.src.regs[r as usize] else {
+            return None;
+        };
+        let ("List", args) = native::kind(Ty::Native(id))? else {
+            return None;
+        };
+        args.first().copied().filter(|t| Kind::of(*t).is_some())
+    }
+
+    // The word at `at` of the object `w`, which may change.
+    fn word(&mut self, w: cl::Value, at: usize) -> cl::Value {
+        let flags = MemFlagsData::trusted();
+        self.b.ins().load(types::I64, flags, w, at as i32)
+    }
+
+    // The address of an element of the list in `base`.
+    fn list_at(&mut self, i: &Inst, base: Reg, index: Reg) -> Result<cl::Value, String> {
+        let t = self.list_elem(base).ok_or("list type")?;
+        let w = self.object_in(base, i)?;
+        let n = self.word(w, LEN);
+        let k = self.get(index)?;
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
+        self.leave_unless(inside, i)?;
+        self.slot_at(w, k, t)
+    }
+
+    // The address of slot `k` of the array of the list `w`.
+    fn slot_at(&mut self, w: cl::Value, k: cl::Value, t: Ty) -> Result<cl::Value, String> {
+        let size = Kind::of(t).ok_or("element kind")?.size();
+        let data = self.word(w, DATA);
+        let off = self.b.ins().ishl_imm_u(k, i64::from(size.trailing_zeros()));
+        let at = self.b.ins().iadd(data, off);
+        Ok(self.b.ins().iadd_imm_s(at, HEADER as i64))
+    }
+
+    fn list_read(&mut self, dst: Reg, base: Reg, at: cl::Value) -> Result<bool, String> {
+        let t = self.list_elem(base).ok_or("list type")?;
+        self.read(dst, at, t)?;
+        Ok(true)
+    }
+
+    // The methods of a `List` that are a few instructions. An index is checked first: `qx_object`
+    // charges for the call and reports the error.
+    fn list_method(
+        &mut self,
+        i: &Inst,
+        name: &str,
+        dst: Reg,
+        recv: Reg,
+        args: &[Reg],
+        span: Span,
+    ) -> Result<bool, String> {
+        let t = self.list_elem(recv).ok_or("list type")?;
+        match (name, args) {
+            ("size" | "isEmpty", []) => {
+                let w = self.object_in(recv, i)?;
+                self.charge(1, vec![(1, span)]);
+                let n = self.word(w, LEN);
+                let n = if name == "size" {
+                    n
+                } else {
+                    self.b.ins().icmp_imm_s(IntCC::Equal, n, 0)
+                };
+                self.set(dst, n)?;
+            }
+            ("get", [index]) if self.fits(dst, t) => {
+                // The address after the charge: it may call a helper.
+                let w = self.object_in(recv, i)?;
+                let n = self.word(w, LEN);
+                let k = self.get(*index)?;
+                let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
+                self.leave_unless(inside, i)?;
+                self.charge(1, vec![(1, span)]);
+                let at = self.slot_at(w, k, t)?;
+                return self.list_read(dst, recv, at);
+            }
+            // A store charges as much as the call.
+            ("set", [index, value]) if self.storable(*value, t, None) => {
+                let at = self.list_at(i, recv, *index)?;
+                self.write(at, None, *value, t, span)?;
+            }
+            ("add", [value]) if self.storable(*value, t, None) => {
+                let w = self.object_in(recv, i)?;
+                let n = self.word(w, LEN);
+                let data = self.word(w, DATA);
+                let (look, fast, slow, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                self.b.set_cold_block(slow);
+                self.b.ins().brif(data, look, &[], slow, &[]);
+                self.b.switch_to_block(look);
+                let room = self.length(data);
+                let full = self.b.ins().icmp(IntCC::Equal, n, room);
+                self.b.ins().brif(full, slow, &[], fast, &[]);
+                self.b.switch_to_block(slow);
+                let (regs, d, at) = heap_operands(i).ok_or("list operands")?;
+                self.heap(i, regs, d, at)?;
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(fast);
+                let bytes = ELEM_BYTES * STR_BYTE_STEPS;
+                self.charge(1 + bytes, vec![(1, span), (bytes, span)]);
+                let at = self.slot_at(w, n, t)?;
+                let v = self.get(*value)?;
+                // The slot is empty: no reference is lost.
+                match number(Kind::of(t).ok_or("element kind")?) {
+                    Some(kind) => self.save_kind(at, v, kind, t),
+                    None => {
+                        self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
+                    }
+                }
+                let n = self.b.ins().iadd_imm_s(n, 1);
+                self.b
+                    .ins()
+                    .store(MemFlagsData::trusted(), n, w, LEN as i32);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     // `dst = *at`, of a slot declared `t`.

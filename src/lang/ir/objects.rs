@@ -1,6 +1,6 @@
 // The traced heap under the IR interpreter (docs/design/heap.md, `--experimental heap`). Registers
 // and variables hold every reference as `Value::Obj`: structs, enums, arrays and texts are objects
-// of the heap, and a `List`, `Map`, `Random` or `Json` is an object that owns the value the other
+// of the heap, as are `List`s (objects/list.rs), and a `Map`, `Random` or `Json` is an object that owns the value the other
 // engines use. Texts go through the same `Machine` functions as those of the other engines, which
 // take a `&str` and say what they made (`Made`); operations on the rest call the same methods, so
 // steps, limits and errors are the same: `Objects::shallow` and `Objects::export` turn arguments
@@ -14,8 +14,8 @@ use super::super::array::ArrayData;
 use super::super::ast::{BinOp, FmtPiece, Ty};
 use super::super::diag::{Code, Diagnostic, Span};
 use super::super::features::HeapMode;
-use super::super::heap::shapes::{Kind, Object, Shapes, Slot, HOST, TEXT};
-use super::super::heap::{Heap, Host, Ref, Words, HEADER};
+use super::super::heap::shapes::{Kind, Object, Shapes, Slot, HOST, LIST, TEXT};
+use super::super::heap::{Heap, Host, Ref, Words, GRAIN, HEADER};
 use super::super::interp::{OutPiece, Value};
 use super::super::machine::{self, checked_index, internal, Machine, Made, R};
 use super::super::msg;
@@ -26,10 +26,11 @@ use super::super::stdlib::HostValue;
 use super::exec::{int_of, Frame};
 use super::{Inst, IrTy, Reg};
 
+pub mod list;
+
 // Bytes allocated before the first collection; less in tests, so that they have some.
 const LEAST: usize = if cfg!(test) { 4 << 20 } else { 32 << 20 };
-// About what an element of a `List` and an entry of a `Map` take.
-const ELEM: usize = 24;
+// About what an entry of a `Map` takes.
 const ENTRY: usize = 96;
 
 const EMPTY: usize = 128;
@@ -62,6 +63,9 @@ pub struct Objects {
     literals: HashMap<*const u8, Ref>,
     // The texts of one byte or none, 0 until used: `short[c]` for the ASCII character `c`, then "".
     short: Box<[u64; EMPTY + 1]>,
+    // The `List` types met so far.
+    types: Vec<list::Held>,
+    type_ids: HashMap<Ty, u32>,
     // Safe points passed (tests).
     points: u64,
 }
@@ -80,6 +84,8 @@ impl Objects {
             mode,
             literals: HashMap::new(),
             short: Box::new([0; EMPTY + 1]),
+            types: Vec::new(),
+            type_ids: HashMap::new(),
             points: 0,
         })
     }
@@ -208,7 +214,13 @@ impl Objects {
                     // SAFETY: `k` is below the length of a live array of `kind`.
                     return Ok(unsafe { load(kind, at + k * kind.size()) });
                 }
-                machine::index(self.shallow(base), i, *span)
+                if let Some((_, len, data, held)) = self.list(&base) {
+                    let k = checked_index(i, len, *span)?;
+                    // SAFETY: as above.
+                    return Ok(unsafe { load(held.kind, data + k * held.kind.size()) });
+                }
+                // `r[i]` of a register.
+                machine::index(base, i, *span)
             }
             Inst::SetIndex {
                 base,
@@ -298,6 +310,10 @@ impl Objects {
                 self.object_of(m, made, *span)
             }
             Inst::NewNative { ty, args, span, .. } => {
+                if matches!(native::kind(*ty), Some(("List", _))) {
+                    m.charge(1, *span)?;
+                    return Ok(Value::Obj(self.new_list(*ty, *span)?));
+                }
                 let v = m.new_native(*ty, all(args), *span)?;
                 self.import(v, *span)
             }
@@ -310,7 +326,8 @@ impl Objects {
             } => self.native_method(m, name, get(*recv), all(args), *span),
             Inst::Len { src, span, .. } => {
                 let v = get(*src);
-                if let Some((_, len, _)) = self.array(&v) {
+                let list = || self.list(&v).map(|(_, len, _, _)| len);
+                if let Some(len) = self.array(&v).map(|(_, len, _)| len).or_else(list) {
                     return Ok(Value::Int(len as i64));
                 }
                 match as_text(&v) {
@@ -485,10 +502,7 @@ impl Objects {
         if let Some(r) = short.map(|k| self.short[k]).filter(|r| *r != 0) {
             return Ok(Ref(r));
         }
-        let Ok(len) = u32::try_from(n) else {
-            let text = msg::step_limit(machine::NO_BUDGET_WORK);
-            return Err(Diagnostic::new(Code::StepLimit, span, text));
-        };
+        let len = u32::try_from(n).map_err(|_| too_long(span))?;
         let r = self.heap.alloc(TEXT, len, n);
         // SAFETY: the object just made has room for `n` bytes after its header.
         unsafe {
@@ -510,6 +524,9 @@ impl Objects {
         mut args: Vec<Value>,
         span: Span,
     ) -> R<Value> {
+        if let Some(r) = self.list_method(m, name, &recv, &args, span) {
+            return r;
+        }
         let recv = self.shallow(recv);
         let Value::Native(n) = &recv else {
             return Err(internal(span));
@@ -531,10 +548,8 @@ impl Objects {
                 self.heap.barrier(r.0);
             }
         }
-        match name {
-            "add" | "insert" => self.heap.grew(ELEM),
-            "put" => self.heap.grew(ENTRY),
-            _ => {}
+        if name == "put" {
+            self.heap.grew(ENTRY);
         }
         self.import(out?, span)
     }
@@ -720,6 +735,13 @@ impl Objects {
             }
             let shell = match self.owned(r) {
                 Some(Value::Native(n)) => Value::Native(Rc::new(n.shell())),
+                _ if self.list(&Value::Obj(r)).is_some() => {
+                    let held = self.list(&Value::Obj(r)).map(|l| l.3.elem);
+                    Value::Native(Rc::new(native::list_of(
+                        held.unwrap_or(Ty::Error),
+                        Vec::new(),
+                    )))
+                }
                 _ => match self.type_of(&Value::Obj(r)) {
                     Some((Ty::Struct(ty), _)) => Value::Struct(Rc::new(StructVal {
                         ty,
@@ -780,6 +802,8 @@ impl Objects {
                 Value::Native(n) => {
                     if let Some(Value::Native(from)) = self.owned(*r) {
                         n.fill(from, &made);
+                    } else {
+                        self.parts(*r, &mut |v| native::push(n, made(v)));
                     }
                 }
                 _ => {}
@@ -802,6 +826,10 @@ impl Objects {
             } else if Shapes::elem(shape) == Some(Kind::Ref) {
                 for i in 0..len as usize {
                     see(load(Kind::Ref, base + HEADER + 8 * i));
+                }
+            } else if let Some((_, len, data, held)) = self.list(&Value::Obj(r)) {
+                for i in 0..len {
+                    see(load(held.kind, data + i * held.kind.size()));
                 }
             } else if let Some(Value::Native(n)) = self.owned(r) {
                 n.each(&mut |v| see(v.clone()));
@@ -838,7 +866,17 @@ impl Objects {
     pub fn import(&mut self, v: Value, span: Span) -> R<Value> {
         Ok(match v {
             Value::Str(s) => Value::Obj(self.text(&s, "", span)?),
-            Value::Native(_) => Value::Obj(self.own(v)),
+            Value::Native(n) => {
+                let Some(elem) = n.list_elem() else {
+                    return Ok(Value::Obj(self.own(Value::Native(n))));
+                };
+                let r = self.new_list(Ty::instance(Ty::native("List"), &[elem]), span)?;
+                for v in native::list_items(&n).unwrap_or_default() {
+                    let v = self.import(v, span)?;
+                    self.push(r, v, span)?;
+                }
+                Value::Obj(r)
+            }
             Value::Struct(s) => {
                 let vals = s.fields.borrow().clone();
                 let vals = self.import_all(vals, span)?;
@@ -898,7 +936,10 @@ pub fn to_word(o: &Objects, layouts: &Layouts, v: Value, t: IrTy) -> Option<u64>
             let is = |want: Ty| o.dyn_type(&v).is_some_and(|t| layouts.is_type(t, want));
             let ok = match want {
                 IrTy::Str => as_text(&v).is_some(),
-                IrTy::Native(_) => matches!(o.owned(*r), Some(Value::Native(_))),
+                IrTy::Native(id) => match o.list(&v) {
+                    Some((_, _, _, held)) => held.ty == Ty::Native(id),
+                    None => o.owned(*r).is_some(),
+                },
                 IrTy::Array(id) => {
                     let elem = Ty::Array(id).elem().and_then(Kind::of);
                     elem.is_some() && o.array(&v).map(|(k, _, _)| k) == elem
@@ -925,6 +966,12 @@ pub fn from_word(w: u64, t: IrTy) -> Value {
         _ if w == 0 => Value::Unit,
         _ => Value::Obj(Ref(w)),
     }
+}
+
+// What takes more than the 4 GiB or 2^32 elements an object may have.
+fn too_long(span: Span) -> Diagnostic {
+    let text = msg::step_limit(machine::NO_BUDGET_WORK);
+    Diagnostic::new(Code::StepLimit, span, text)
 }
 
 // The text `v` is, if it is one. It stays where it is as long as something refers to it, and what

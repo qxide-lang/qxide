@@ -56,7 +56,8 @@ pub type Roots<'a> = &'a mut dyn FnMut(&mut dyn FnMut(Ref));
 pub type Words<'a> = &'a mut dyn Iterator<Item = u64>;
 
 const BLOCK: usize = 256 << 10;
-const GRAIN: usize = 16;
+/// Every object begins at a multiple of this.
+pub const GRAIN: usize = 16;
 // A block begins with `Block`, then one state byte per cell, up to `CELLS`.
 const CELLS: usize = 16 << 10;
 const STATES: usize = 64;
@@ -303,6 +304,20 @@ impl Heap {
     pub fn barrier(&mut self, old: u64) {
         if self.phase == Phase::Marking && old != 0 {
             self.shade(Ref(old));
+        }
+    }
+
+    /// Frees `r` at once if that is cheap and safe: nothing refers to it, and it was shown to
+    /// `barrier`.
+    pub fn give_up(&mut self, r: Ref) {
+        let p = r.0 as usize;
+        if self.phase == Phase::Marking || self.large_mut(p).is_none() {
+            return;
+        }
+        if let Some(l) = self.large.remove(&p) {
+            self.stats.held -= l.bytes;
+            // SAFETY: allocated with this layout, and no longer referred to.
+            unsafe { dealloc(p as *mut u8, large_layout(l.bytes)) };
         }
     }
 

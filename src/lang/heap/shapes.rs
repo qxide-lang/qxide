@@ -83,8 +83,8 @@ pub struct Object {
 
 /// A `String`: UTF-8, as many bytes as the header says.
 pub const TEXT: ShapeId = 1;
-/// A `List`: its length, then the address of the array of its elements.
-#[allow(dead_code)] // For native code (docs/design/heap.md).
+/// A `List`: its length, then the address of the array of its elements. The header says of which
+/// type (`Objects::held`).
 pub const LIST: ShapeId = 2;
 /// A Rust value (`Map`, `Random`, `Json`).
 pub const HOST: ShapeId = 3;

@@ -158,6 +158,107 @@ void main() {
     );
 }
 
+// An array is marked 2048 elements at a time, and its elements before the next part of it: those
+// moved to the part already seen meanwhile must not be missed.
+#[test]
+fn elements_that_move_within_a_long_list_stay() {
+    all_modes(
+        "class N { int v; int[] w; }
+void main() {
+    List<N> l = new List<N>();
+    for i in 0..5000 { l.add(new N(i, new int[]{i})); }
+    int s = 0;
+    for r in 0..9000 {
+        N x = l.removeAt(r % 3);
+        if x.v != x.w[0] { s += 1; }
+        l.add(new N(r, new int[]{r}));
+    }
+    for x in l { if x.v != x.w[0] { s += 1; } }
+    println(\"{} {} {}\", s, len(l), l[4999].w[0]);
+}",
+        "\"0 5000 8999\\n\"",
+    );
+}
+
+#[test]
+fn what_leaves_a_list_before_marking_comes_to_it_stays() {
+    // One way to leave at a time, at many moments of a cycle: another one would show the barrier
+    // what this one does not.
+    for leave in [
+        "l.set(r % 3, new N(r, new N(1, null)));",
+        "l.pop(); l.add(new N(r, new N(1, null)));",
+        "l.clear(); for i in 0..3 { l.add(new N(r, new N(1, null))); }",
+        "l.removeAt(r % 3); l.add(new N(r, new N(1, null)));",
+    ] {
+        let src = "class N { int v; N? next; }
+int spin(int n) { int s = 0; for i in 0..n { s += i % 2; } return s; }
+void main() {
+    List<N>[] ls = new List<N>[16];
+    for l in ls { for i in 0..3 { l.add(new N(i, new N(1, null))); } }
+    int s = 0;
+    for r in 0..90 {
+        List<N> l = ls[(r * 7) % 16];
+        N x = l[r % 3]; N y = l[2];
+        LEAVE
+        spin(90 + r * 3);
+        s += x.next!.v + y.next!.v;
+    }
+    println(\"{}\", s);
+}";
+        all_modes(&src.replace("LEAVE", leave), "\"180\\n\"");
+    }
+}
+
+#[test]
+fn lists_of_every_kind_of_element() {
+    all_modes(
+        "struct P { int a; int b; }
+void main() {
+    List<byte> b = new List<byte>(); List<short> h = new List<short>(); List<int> n = new List<int>();
+    List<long> l = new List<long>(); List<float> f = new List<float>(); List<double> d = new List<double>();
+    List<boolean> t = new List<boolean>(); List<String> s = new List<String>(); List<String?> o = new List<String?>();
+    List<P> p = new List<P>(); List<int[]> a = new List<int[]>(); List<List<int>> ll = new List<List<int>>();
+    for i in 0..70 {
+        b.add((byte) (i * 5)); h.add((short) (i * 700)); n.add(i * 50000000); l.add(1L << (i % 63)); f.add(0.1f * i);
+        d.add(i); t.add(i % 3 == 0); s.add(\"s\" + i); o.add(null); p.add(new P(i, -i)); a.add(new int[]{i}); ll.add(new List<int>());
+        ll[i].add(i); if i % 2 == 0 { o.set(i, \"o\" + i); d.set(i / 2, 7); b.set(0, (byte) 200); }
+    }
+    P q = p[3]; q.a = 100;
+    println(\"{} {} {} {} {} {} {} {}\", b[60], b[0], h[69], n[69], l[62], f[3], d[69], d[10]);
+    println(\"{} {} {} {} {} {} {}\", t[69], s[69], o[68]!, o[69] == null, p[3].a, a[69][0], ll[69][0]);
+    println(\"{} {} {} {}\", len(b.toArray()), f.toArray()[69], s.toArray()[7], new List<P>().isEmpty());
+    List<int>[] many = new List<int>[3]; many[1].add(4); s.clear(); s.add(\"again\");
+    println(\"{} {} {} {}\", len(many[0]), many[1][0], s[0], s.size());
+}",
+        [
+            "44 -56 -17236 -844967296 4611686018427387904 0.3 69.0 7.0",
+            "true s69 o68 true 3 69 69",
+            "70 6.9 s7 true",
+            "0 4 again 1",
+        ]
+        .join("\\n")
+        .as_str(),
+    );
+}
+
+#[test]
+fn places_outside_a_list_are_errors() {
+    for (call, text) in [
+        ("l.get(3)", "length is 3 but the index is 3"),
+        ("l[-1]", "length is 3 but the index is -1"),
+        ("l.removeAt(3)", "length is 3 but the index is 3"),
+        ("set(l, 3)", "length is 3 but the index is 3"),
+        ("insert(l, 4)", "length is 3 but the index is 4"),
+        ("new List<int>().get(0)", "length is 0 but the index is 0"),
+    ] {
+        let src = "int set(List<int> l, int i) { l.set(i, 1); return 0; }
+int insert(List<int> l, int i) { l.insert(3, 1); l.pop(); l.insert(i, 1); return 0; }
+int f(List<int> l) { return CALL; }
+void main() { List<int> l = new List<int>(); l.add(1); l.add(2); l.add(3); println(\"{}\", f(l)); }";
+        all_modes(&src.replace("CALL", call), text);
+    }
+}
+
 #[test]
 fn what_a_returned_call_used_is_gone() {
     all_modes(

@@ -338,6 +338,11 @@ impl NativeVal {
         }
     }
 
+    /// The type of the elements of a `List`.
+    pub fn list_elem(&self) -> Option<Ty> {
+        matches!(self.obj, Obj::List(_)).then_some(self.elem)
+    }
+
     /// Fills a `shell` of `from` with its contents, each value changed by `f`.
     pub fn fill(&self, from: &NativeVal, f: &dyn Fn(Value) -> Value) {
         match (&self.obj, &from.obj) {
@@ -379,7 +384,24 @@ pub fn json_val(j: JsonNode, opt: Ty) -> Rc<NativeVal> {
     })
 }
 
-/// The elements of a `List`, for `json.ofList`.
+/// A `List` of `elem` that holds `items`.
+pub fn list_of(elem: Ty, items: Vec<Value>) -> NativeVal {
+    NativeVal {
+        obj: Obj::List(RefCell::new(items)),
+        elem,
+        key: Ty::Error,
+        opt: option_of(elem),
+    }
+}
+
+/// Adds to a `List` just made.
+pub fn push(n: &NativeVal, v: Value) {
+    if let Obj::List(items) = &n.obj {
+        items.borrow_mut().push(v);
+    }
+}
+
+/// The elements of a `List`, for `json.ofList` and the traced heap.
 pub fn list_items(n: &NativeVal) -> Option<Vec<Value>> {
     match &n.obj {
         Obj::List(items) => Some(items.borrow().clone()),
@@ -404,7 +426,7 @@ pub fn map_entries(n: &NativeVal) -> Option<Vec<(Value, Value)>> {
 const KEY_BYTES: u64 = std::mem::size_of::<Value>() as u64;
 
 // Memory charged per `List` element and per new `Map` entry (with its index slot).
-const ELEM_BYTES: u64 = std::mem::size_of::<Value>() as u64;
+pub const ELEM_BYTES: u64 = std::mem::size_of::<Value>() as u64;
 const ENTRY_BYTES: u64 = (std::mem::size_of::<(Key, Value)>()
     + std::mem::size_of::<(Key, usize)>()
     + std::mem::size_of::<Option<(Key, Value)>>()) as u64;
@@ -433,7 +455,7 @@ fn native(obj: Obj, elem: Ty, key: Ty, opt: Ty) -> Value {
 }
 
 impl Machine<'_> {
-    fn charge_bytes(&mut self, bytes: u64, span: Span) -> R<()> {
+    pub fn charge_bytes(&mut self, bytes: u64, span: Span) -> R<()> {
         self.charge_work(bytes.saturating_mul(STR_BYTE_STEPS), span)
     }
 
