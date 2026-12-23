@@ -1671,7 +1671,7 @@ void main() {
 #[test]
 fn narrow_arrays_in_fields_are_read_in_place() {
     let out = super::super::edition_tests::run(
-        "struct P { short s; float f; } struct H { byte[] b; short[] s; int[] i; float[] f; long[] l; P p; }
+        "struct P { short s; float f; } class H { byte[] b; short[] s; int[] i; float[] f; long[] l; P p; }
 int go(H h, int n) { int t = 0; for k in 0..n { h.b[k % 3] += 100; h.s[1] += 30000; h.i[0] += 2000000000; h.f[1] += 0.1f; h.l[0] += 5000000000L; h.p.s += 20000; h.p.f += 0.1f; t += h.b[k % 3] + h.s[1] + h.i[0] + len(h.b) + h.p.s; } return t; }
 void main() { H h = new H(new byte[3], new short[2], new int[1], new float[2], new long[1], new P(1, 0.5f)); int t = go(h, 5);
  println(\"{} {} {} {} {} {} {}\", h.b[0], h.s[1], h.i[0], h.f[1], h.l[0], h.p.s, h.p.f == 0.5f + 0.1f + 0.1f + 0.1f + 0.1f + 0.1f); }",
