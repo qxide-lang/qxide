@@ -121,6 +121,7 @@ enum Phase {
 /// Where native code finds the parts of a heap it uses itself. Good while the heap stays where
 /// it is.
 #[derive(Clone, Copy)]
+#[cfg(feature = "jit")]
 pub struct View {
     /// Of the free cells of each size (`Heap::cell`): the next one, then the end of the run.
     pub sizes: *mut u8,
@@ -240,6 +241,7 @@ impl Heap {
         }
     }
 
+    #[cfg(feature = "jit")]
     pub fn view(&mut self) -> View {
         View {
             sizes: self.sizes.as_mut_ptr().cast(),
@@ -249,6 +251,7 @@ impl Heap {
 
     /// For an object of `body` bytes after its header: where `View::sizes` has its free cells, and
     /// the size of one. `None` if it gets no cell.
+    #[cfg(feature = "jit")]
     pub fn cell(body: usize) -> Option<(usize, usize)> {
         let k = SIZES.iter().position(|s| *s as usize >= body + HEADER)?;
         Some((k * std::mem::size_of::<Size>(), SIZES[k] as usize))

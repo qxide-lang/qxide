@@ -42,6 +42,7 @@ pub trait Native {
 }
 
 /// The traced heap of a run and the frames below a native call.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
 pub struct Traced<'a> {
     pub objects: &'a mut Objects,
     pub frames: &'a [Frame],

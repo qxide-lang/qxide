@@ -430,10 +430,12 @@ pub enum Inst {
     // Where the code of a call begins and ends that native code copied into its caller
     // (jit/inline.rs), `level` calls deep after each. No lowered program has them. `Leave` empties
     // the callee's slots `clear` and moves the result from its slot.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     Enter {
         level: u32,
         span: Span,
     },
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     Leave {
         level: u32,
         clear: Box<[SlotId]>,
