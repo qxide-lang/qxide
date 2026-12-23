@@ -189,12 +189,7 @@ P p = new P(100, 30000, 2000000000, 4000000000000000000L); f(p, a, s, i, l, n);
 println(\"{{}} {{}} {{}} {{}} {{}}\", a[0], s[0], i[0], l[0], n[0]); println(\"{{}} {{}} {{}} {{}}\", p.b, p.s, p.i, p.l); }}"
         )
     };
-    let run = |body: &str| {
-        super::features::set_classes(true);
-        let out = run(&program(body));
-        super::features::set_classes(false);
-        out
-    };
+    let run = |body: &str| run(&program(body));
     for store in [
         "a[0] <<= 1;",
         "a[0] ^= 1000;",

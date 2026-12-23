@@ -1,4 +1,4 @@
-// Value structs of `--experimental classes` (docs/design/classes.md). The engines share structs, so
+// Value structs of the 2026 edition (docs/design/classes.md). The engines share structs, so
 // a read of a stored one that goes to a second place (a variable, field, element, argument or
 // result) is copied. This pass marks those reads (`ExprKind::Copy`) where the checker saw a struct
 // or a type parameter; `mono` knows the type and calls a function that makes the copy, or drops

@@ -21,16 +21,9 @@ fn all_modes(src: &str, text: &str) {
     }
 }
 
-fn with_classes(f: impl FnOnce()) {
-    features::set_classes(true);
-    f();
-    features::set_classes(false);
-}
-
 #[test]
 fn references_are_found_wherever_a_program_keeps_them() {
-    with_classes(|| {
-        all_modes(
+    all_modes(
             "interface Named { String name(); }
 class Node implements Named { int v; Node? next; Node?[] all; String name() { return \"n\" + this.v; } }
 struct Pair { Node a; String s; }
@@ -55,14 +48,12 @@ void main() {
 }",
             "\"822 57 n5st true\\n\"",
         );
-    });
 }
 
 #[test]
 fn what_is_taken_out_of_an_object_while_marking_stays() {
-    with_classes(|| {
-        all_modes(
-            "class N { int v; N? next; }
+    all_modes(
+        "class N { int v; N? next; }
 class Hold { N? one; N?[] many; List<N> list; Map<int, N> map; }
 N chain(int k, int v) { N n = new N(v, null); for i in 1..k { n = new N(v + i, n); } return n; }
 N or(Option<N> o, N x) { match o { Some(v) => { return v; } None => { return x; } } }
@@ -86,18 +77,16 @@ void main() {
     s += total(chain(50, 1)) + total(last) + total(kept);
     println(\"{}\", s);
 }",
-            // 45 a chain, 7 of them a round, then 1275 and two more.
-            "\"13965\\n\"",
-        );
-    });
+        // 45 a chain, 7 of them a round, then 1275 and two more.
+        "\"13965\\n\"",
+    );
 }
 
 #[test]
 fn a_field_overwritten_before_marking_comes_to_it_keeps_its_old_value() {
-    with_classes(|| {
-        // A cycle of `Busy` takes about as many safe points as there are objects, so each `x` is
-        // taken at another moment of one and read after its end.
-        all_modes(
+    // A cycle of `Busy` takes about as many safe points as there are objects, so each `x` is
+    // taken at another moment of one and read after its end.
+    all_modes(
             "class N { int v; N? next; }
 class Hold { N? one; N?[] many; }
 int spin(int n) { int s = 0; for i in 0..n { s += i % 2; } return s; }
@@ -120,7 +109,6 @@ void main() {
             .as_str(),
             "\"120\\n\"",
         );
-    });
 }
 
 #[test]
@@ -184,19 +172,16 @@ fn errors_are_those_of_the_other_engines() {
     ] {
         all_modes(&format!("void main() {{ {body} }}"), code);
     }
-    with_classes(|| {
-        let src = "class A { int v; } class B extends A { } A mk(int k) { return new A(k); }
+    let src = "class A { int v; } class B extends A { } A mk(int k) { return new A(k); }
 A? no() { return null; } void main() { BODY }";
-        for (body, code) in [("B b = (B) mk(1);", "Q0424"), ("A a = no()!;", "Q0423")] {
-            all_modes(&src.replace("BODY", body), code);
-        }
-    });
+    for (body, code) in [("B b = (B) mk(1);", "Q0424"), ("A a = no()!;", "Q0423")] {
+        all_modes(&src.replace("BODY", body), code);
+    }
 }
 
 // What the heap did when it ran `src`, which prints `text`: the fewest cycles and the most memory
 // of the engines that use it.
 fn stats_of(src: &str, text: &str) -> Stats {
-    features::set_classes(true);
     features::set_heap(HeapMode::On);
     let run = |engine| {
         objects::STATS.with(|s| s.set(Default::default()));
@@ -206,7 +191,6 @@ fn stats_of(src: &str, text: &str) -> Stats {
     };
     let (a, b) = (run(Engine::Ir), run(Engine::Jit));
     features::set_heap(HeapMode::Off);
-    features::set_classes(false);
     Stats {
         cycles: a.cycles.min(b.cycles),
         live: a.live.max(b.live),
@@ -243,8 +227,7 @@ void main() { int s = 0; for i in 0..700 { N a = new N(null, new int[12000]); N 
 // while its own references are only in registers and stack slots.
 #[test]
 fn native_code_collects_below_a_function_with_qubits() {
-    with_classes(|| {
-        all_modes(
+    all_modes(
             "class Node { int v; Node? next; int[] data; }
 Node chain(int n) { Node head = new Node(0, null, new int[3]); for i in 1..n { Node m = new Node(i, head, new int[2 + i % 5]); m.data[0] = i; head = m; } return head; }
 int total(Node? n) { int sum = 0; while n != null { sum += n!.v + n!.data[0]; n = n!.next; } return sum; }
@@ -261,15 +244,13 @@ void main() {
 }",
             "380 89700 ",
         );
-    });
 }
 
 // Moves references between fields and elements with nothing but a local variable holding them in
 // between, while the heap marks one object at every allocation.
 #[test]
 fn native_stores_show_the_heap_what_they_overwrite() {
-    with_classes(|| {
-        all_modes(
+    all_modes(
             "class Node { int v; Node? next; }
 int churn(Node?[] a, Node?[] b, Node[] c, int rounds) {
     int junk = 0;
@@ -297,7 +278,6 @@ void main() {
 Node[] nodes(int n) { List<Node> l = new List<Node>(); for i in 0..n { l.add(new Node(i, null)); } return l.toArray(); }",
             "56184",
         );
-    });
 }
 
 #[test]

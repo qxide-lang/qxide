@@ -932,8 +932,8 @@ fn the_edition_of_a_package_or_file_reaches_every_command() {
         std::fs::write(app.join("qxide.toml"), text).unwrap();
     };
     manifest("2026");
-    let src = "void main() {\n    checked { long n = 5L; }\n    println(\"{} {}\", 0x7FFFFFFF + 1, 1 / 3f);\n}\n";
-    let want = "-2147483648 0.33333334\n";
+    let src = "class Node {\n    int v;\n    Node? next;\n}\n\nvoid main() {\n    checked { long n = 5L; }\n    Node a = new Node(3, null);\n    a.next = a;\n    println(\"{} {} {}\", 0x7FFFFFFF + 1, 1 / 3f, a.next!.v);\n}\n";
+    let want = "-2147483648 0.33333334 3\n";
     let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::fs::write(app.join("src/main.qx"), src).unwrap();
     assert_eq!(e.ok(&app, &["run"]), want);
@@ -941,7 +941,7 @@ fn the_edition_of_a_package_or_file_reaches_every_command() {
     assert_eq!(e.ok(&app, &["run"]), want);
     e.ok(&app, &["build", "-o", &exe("a")]);
     std::fs::write(e.root.join("one.qx"), src).unwrap();
-    e.fails(&e.root, &["run", "one.qx"], "Q0105");
+    e.fails(&e.root, &["run", "one.qx"], "Q0108");
     assert_eq!(e.ok(&e.root, &["run", "--edition", "2026", "one.qx"]), want);
     e.ok(
         &e.root,

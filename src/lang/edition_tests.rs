@@ -358,7 +358,7 @@ void main() {
     Map<Pos, int> m = new Map(); Pos p = new Pos(1, (short) 2);
     m.put(p, 10); p.x = 5; m.put(p, 20); m.put(new Pos(1, (short) 2), 11);
     println(\"{} {} {}\", m.size(), m.getOrDefault(new Pos(1, (short) 2), 0), m.getOrDefault(new Pos(5, (short) 2), 0));
-    for k in m.keys() { k.x += 100; println(\"k{} {}\", k.x, k.y); }
+    for key in m.keys() { Pos k = key; k.x += 100; println(\"k{} {}\", k.x, k.y); }
     println(\"{} {}\", m.containsKey(new Pos(101, (short) 2)), m.containsKey(new Pos(1, (short) 3)));
     m.remove(new Pos(1, (short) 2)); println(\"size {}\", m.size());
     Map<Key, String> deep = new Map(); deep.put(new Key(p, \"end\", true), \"found\");

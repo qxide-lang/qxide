@@ -1,4 +1,4 @@
-// `T?` of `--experimental classes` (docs/design/classes.md) for the engines: a variable the
+// `T?` of the 2026 edition (docs/design/classes.md) for the engines: a variable the
 // checker knows is not `null` there becomes `x!`, whose type is `T`, and `==` between references
 // compares objects.
 

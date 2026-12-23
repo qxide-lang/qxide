@@ -172,45 +172,56 @@ fn front_in_edition(
     let src = strip_bom(input.src);
     let (map, linked) = link::link(input.name, src, input.project, input.read, &input.perms);
     set_warnings(&map, &[]);
-    let checked = linked.and_then(|mut program| {
-        if features::value_semantics() {
-            if let Some(f) = program.fns.iter().find(|f| f.modern) {
-                let at = f.name.span;
-                let text = msg::edition_with_values();
-                return Err(vec![Diagnostic::new(Code::RemovedSyntax, at, text)]);
-            }
-        }
-        let (errors, mut inferred) = check::check_infer(&program, require_main);
-        set_warnings(&map, &inferred.warnings);
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-        // Deprecated aliases become their canonical names before any engine sees the program.
-        names::rename(&mut program, &inferred.renames);
-        let _modern = numbers::lower(&mut program, &mut inferred.numbers);
-        constants::inline(&mut program, &inferred.consts).map_err(|d| vec![d])?;
-        nulls::lower(&mut program, &inferred);
-        copies::mark(&mut program, &inferred.copies);
-        lambdas::lift(&mut program, &inferred.lambdas);
-        let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
-        // An instance such as `Wrap<Shape>` may reach itself through an interface.
-        let cycles = check::type_cycles(&program);
-        if !cycles.is_empty() {
-            return Err(cycles);
-        }
-        // Instances are ordinary declarations: the concrete program checks cleanly again. With
-        // value semantics the instances decide what the generic check left open, and
-        // `values_lowered` reports what they find.
-        #[cfg(debug_assertions)]
-        if !features::value_semantics() && !_modern {
-            let again = check::check_with(&program, require_main);
-            debug_assert!(again.is_empty(), "monomorphized program: {again:?}");
-        }
-        let mut program = values_lowered(program, require_main)?;
-        compound::lower(&mut program);
-        Ok(program)
+    let checked = linked.and_then(|program| {
+        features::with_classes(program.has_classes(), || {
+            checked_program(program, &map, require_main)
+        })
     });
     (map, checked)
+}
+
+// The linked program checked and lowered to what the engines run.
+fn checked_program(
+    mut program: ast::Program,
+    map: &SourceMap,
+    require_main: bool,
+) -> Result<ast::Program, Vec<Diagnostic>> {
+    if features::value_semantics() {
+        if let Some(f) = program.fns.iter().find(|f| f.modern) {
+            let at = f.name.span;
+            let text = msg::edition_with_values();
+            return Err(vec![Diagnostic::new(Code::RemovedSyntax, at, text)]);
+        }
+    }
+    let (errors, mut inferred) = check::check_infer(&program, require_main);
+    set_warnings(map, &inferred.warnings);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    // Deprecated aliases become their canonical names before any engine sees the program.
+    names::rename(&mut program, &inferred.renames);
+    let _modern = numbers::lower(&mut program, &mut inferred.numbers);
+    constants::inline(&mut program, &inferred.consts).map_err(|d| vec![d])?;
+    nulls::lower(&mut program, &inferred);
+    copies::mark(&mut program, &inferred.copies);
+    lambdas::lift(&mut program, &inferred.lambdas);
+    let program = mono::monomorphize(program, &inferred).map_err(|d| vec![d])?;
+    // An instance such as `Wrap<Shape>` may reach itself through an interface.
+    let cycles = check::type_cycles(&program);
+    if !cycles.is_empty() {
+        return Err(cycles);
+    }
+    // Instances are ordinary declarations: the concrete program checks cleanly again. With
+    // value semantics the instances decide what the generic check left open, and
+    // `values_lowered` reports what they find.
+    #[cfg(debug_assertions)]
+    if !features::value_semantics() && !_modern {
+        let again = check::check_with(&program, require_main);
+        debug_assert!(again.is_empty(), "monomorphized program: {again:?}");
+    }
+    let mut program = values_lowered(program, require_main)?;
+    compound::lower(&mut program);
+    Ok(program)
 }
 
 // `--experimental value-semantics`: the errors the instances of generic code report once

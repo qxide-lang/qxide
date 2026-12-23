@@ -262,7 +262,7 @@ fn add_prelude(map: &mut SourceMap, p: &mut Program) {
                 || (*n == "Option" && (map.mentions("List") || map.mentions("Map")))
         })
         .collect();
-    if features::classes()
+    if p.has_classes()
         && map.mentions("fill")
         && !p.fns.iter().any(|f| f.name.name == "fill")
         && !p.ifaces.iter().any(|i| i.name.name == "FillFunction")

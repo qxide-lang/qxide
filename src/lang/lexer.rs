@@ -20,7 +20,7 @@ pub enum Tok {
     Final,
     Var,
     Struct,
-    // `class` and `null`: keywords only with `--experimental classes`.
+    // `class` and `null`: keywords only in the 2026 edition.
     Class,
     Null,
     Enum,
@@ -330,8 +330,8 @@ pub fn lex_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Span>), Diagnosti
             match word {
                 "final" => Tok::Final,
                 "struct" => Tok::Struct,
-                "class" if modern && features::classes() => Tok::Class,
-                "null" if modern && features::classes() => Tok::Null,
+                "class" if modern => Tok::Class,
+                "null" if modern => Tok::Null,
                 "enum" => Tok::Enum,
                 "match" => Tok::Match,
                 "var" => Tok::Var,

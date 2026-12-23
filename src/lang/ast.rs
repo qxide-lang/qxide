@@ -458,6 +458,14 @@ pub struct Program {
 }
 
 impl Program {
+    /// Whether a file of the program is in the 2026 edition, whose types need more work
+    /// (`features::with_classes`). The entry's edition is the one at hand.
+    pub fn has_classes(&self) -> bool {
+        super::features::modern()
+            || self.structs.iter().any(|s| s.class || s.value)
+            || self.fns.iter().any(|f| f.modern)
+    }
+
     /// Moves the methods of every struct and enum into `fns` as ordinary functions: `len` of
     /// `Vec2` becomes `Vec2.len` with a first parameter `this` of the type (`Box<T>` for a generic
     /// type, whose parameters the method shares). Linking and the IDE call this once the bodies
@@ -647,9 +655,9 @@ pub struct Variant {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub name: Ident,
-    // `class` of `--experimental classes`: a shared object; its fields may lead back to it.
+    // `class` of the 2026 edition: a shared object; its fields may lead back to it.
     pub class: bool,
-    // `struct` of the 2026 edition with `--experimental classes`: a value, copied when it is
+    // `struct` of the 2026 edition: a value, copied when it is
     // stored or passed (src/lang/copies.rs).
     pub value: bool,
     // Type parameters (`<A, B>`), empty for an ordinary struct.

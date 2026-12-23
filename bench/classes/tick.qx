@@ -2,7 +2,7 @@
 // game. Every tick some entities are replaced and each one gets a new position object, so there
 // is garbage in cycles all the time. Prints the longest tick (same algorithm as
 // ../compare/rust/src/bin/tick.rs).
-// Usage: qxide run tick.qx --engine jit --no-budget --edition 2026 --experimental classes -- TICKS
+// Usage: qxide run tick.qx --engine jit --no-budget --edition 2026 -- TICKS
 import std.time;
 
 class Pos {

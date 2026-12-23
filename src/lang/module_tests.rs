@@ -700,3 +700,31 @@ fn parameters_and_types_of_other_modules_do_not_clash() {
     let own = "struct T {\n    int n;\n}\n\n<T> T same(T x) {\n    return x;\n}\n\nvoid main() {\n    println(\"{}\", same(5));\n}\n";
     assert_eq!(errs(own, &files)[0].0, "Q0205");
 }
+
+// Each `struct` is what its own file's edition says: shared in the first, a value in the 2026 one.
+#[test]
+fn structs_follow_the_edition_of_their_file() {
+    let entry = "import bell_utils.cell;
+void main() {
+    var a = cell(); var b = a; b.n = 5;
+    println(\"{}\", a.n);
+}";
+    let old = "struct Cell { int n; } public Cell cell() { return new Cell(1); }";
+    let class = "class Cell { int n; } public Cell cell() { return new Cell(1); }";
+    let run = |lib: &str, modern| {
+        let out = run_editions(entry, &[("bell_utils/src/lib.qx", lib)], 1, modern);
+        out.map(|o| {
+            o.contains(if modern[1] && lib == old {
+                "1\n"
+            } else {
+                "5\n"
+            })
+        })
+    };
+    for app in [false, true] {
+        assert_eq!(run(old, [app, false, false]), Ok(true), "shared, {app}");
+        assert_eq!(run(old, [app, true, false]), Ok(true), "value, {app}");
+        assert_eq!(run(class, [app, true, false]), Ok(true), "class, {app}");
+        assert!(run(class, [app, false, false]).is_err(), "{app}");
+    }
+}

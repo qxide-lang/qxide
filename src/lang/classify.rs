@@ -1,5 +1,5 @@
-// `qxide fix --classes`: a file whose structs are shared (the 2026 edition without
-// `--experimental classes`) as one where they are classes, which behaves the same. Every `struct`
+// `qxide fix --classes`: a file whose structs are shared, as in the first edition, as
+// one of the 2026 edition where they are classes, which behaves the same. Every `struct`
 // becomes a `class`, and `new Body[n]`, whose elements a class does not have, a `fill` that makes
 // each one with the default values.
 

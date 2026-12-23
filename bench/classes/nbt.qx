@@ -1,7 +1,7 @@
 // Garbage collector baseline: trees of NBT-like tags (maps, lists, strings and numbers behind a
 // base class) built, copied, hashed and thrown away (same algorithm as
 // ../compare/rust/src/bin/nbt.rs).
-// Usage: qxide run nbt.qx --engine jit --no-budget --edition 2026 --experimental classes -- ROUNDS
+// Usage: qxide run nbt.qx --engine jit --no-budget --edition 2026 -- ROUNDS
 import std.math;
 import std.time;
 

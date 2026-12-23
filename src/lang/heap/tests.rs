@@ -315,9 +315,7 @@ fn pauses_with_a_million_objects() {
 
 fn shapes_of(src: &str) -> (Shapes, Vec<Refs>) {
     use super::super::{features, front, record::Layouts};
-    features::set_classes(true);
     let p = features::with_edition(true, || front(src));
-    features::set_classes(false);
     Shapes::of(&Layouts::of(&p.unwrap())).unwrap()
 }
 

@@ -4,6 +4,10 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 
 ## [Unreleased]
 
+### Added
+
+- **2026 edition**: `edition = "2026"` in `qxide.toml`, or `--edition 2026` for one file, gives 32-bit `int`, 64-bit `long`, smaller integers, `float` and lambdas. In this edition a `class` is a shared object that can extend another, a `struct` is a value that is copied, and only `T?` can hold `null`. Files of the first edition behave as before.
+
 ### Changed
 
 - **Faster JIT**: `--engine jit` reads struct, enum and array elements without calling into the runtime, moves references at their last use, and runs `std.math.wrapping*` as single instructions. Results, diagnostics and step counts are unchanged. Against 0.9.0, `nbody` takes 209 ms instead of 488 ms and `binarytrees` 311 ms instead of 1271 ms; see `docs/perf/RUST_COMPARISON.md`.

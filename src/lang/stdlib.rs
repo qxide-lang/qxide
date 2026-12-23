@@ -165,7 +165,7 @@ pub const SHARED_PRELUDE: &str = "struct Shared<T> {
 }
 ";
 
-/// `fill(n, i -> new Body(i))` of `--experimental classes`, in the 2026 edition: an array whose
+/// `fill(n, i -> new Body(i))` in the 2026 edition: an array whose
 /// elements a function makes, for types without a default value.
 pub const CLASSES_PRELUDE: &str = "interface FillFunction<T> {
     T at(int index);

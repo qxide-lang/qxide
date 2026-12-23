@@ -558,7 +558,9 @@ fn analyze_in_edition(input: &Input) -> Analysis {
     let (map, linked) = link::link(input.name, src, input.project, input.read, &input.perms);
     let (linked, diags) = match linked {
         Ok(program) => {
-            let (mut errors, inferred) = check::check_infer(&program, !input.is_library());
+            let (mut errors, inferred) = features::with_classes(program.has_classes(), || {
+                check::check_infer(&program, !input.is_library())
+            });
             // Value semantics: what the instances of generic code decide, as `check` reports it.
             if errors.is_empty() {
                 errors = super::instance_errors(&program, &inferred, !input.is_library());

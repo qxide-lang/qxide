@@ -1,13 +1,11 @@
-// `--experimental classes` (docs/design/classes.md) on every engine. The work is in functions
+// `class`, `struct` values and `T?` of the 2026 edition (docs/design/classes.md) on every engine. The work is in functions
 // without `println`, which native code can run.
 
+use super::engine::Engine;
 use super::{edition_tests, features};
 
 fn run(src: &str) -> String {
-    features::set_classes(true);
-    let out = edition_tests::run(src);
-    features::set_classes(false);
-    out
+    edition_tests::run(src)
 }
 
 fn prints(src: &str, lines: &[&str]) {
@@ -110,19 +108,28 @@ void main() {
 }
 
 #[test]
-fn without_the_flag_the_words_are_names() {
-    let out = edition_tests::run("void main() { int fill = 1; println(\"{}\", fill + 1); }");
-    assert!(out.contains('2'), "{out}");
-    let out = edition_tests::run("class A { int x; } void main() { }");
-    assert!(out.contains("error"), "{out}");
+fn in_the_first_edition_the_words_are_names_and_structs_are_shared() {
+    let src = "struct V { int n; } boolean same(V a, V b) { return a.n == b.n; }
+void main() { int fill = 1; int super = 2; V a = new V(1); V b = a; b.n = 5; println(\"{} {} {}\", a.n, fill + super, same(a, b)); }";
+    for e in [Engine::Ast, Engine::Ir, Engine::Jit] {
+        let out = edition_tests::on(e, src);
+        assert!(out.contains("5 3 true"), "{out}");
+    }
+    // Neither the keyword nor what classes add: a chain of itself, `==` between objects.
+    for src in [
+        "class A { int x; } void main() { }",
+        "struct N { N[] next; } void main() { }",
+        "struct V { int n; } void main() { V a = new V(1); println(\"{}\", a == a); }",
+    ] {
+        let out = edition_tests::on(Engine::Ast, src);
+        assert!(out.contains("error"), "{out}");
+    }
 }
 
 #[test]
 fn the_formatter_knows_nullable_types() {
     let src = "class Node {\n    int value;\n}\n\nvoid main() {\n    Node?[] ns = new Node?[2];\n    int a = ns[0]!.value - 5L - x![0] + f(null, -1);\n    boolean b = !(ns[1] == null) && !c;\n}\n";
-    features::set_classes(true);
     let out = features::with_edition(true, || super::fmt::format(src));
-    features::set_classes(false);
     assert_eq!(out.ok().as_deref(), Some(src));
 }
 
@@ -370,16 +377,12 @@ void main() {
     println(\"{} {} {} {} {}\", grid[1][1].n, grid[0][1].n, len(vs), vs[0].n + vs[2].n, len(plain));
     match ks[0] { One(v) => { println(\"k{}\", v.n); } Two => { } }
 }";
-    let before = edition_tests::run(src);
-    features::set_classes(true);
     let done = super::to_classes("t.qx", src);
-    features::set_classes(false);
     let (out, left) = done.unwrap_or_else(|e| panic!("{}", e.0));
     assert!(left.is_empty(), "{left:?}");
     assert!(!out.contains("struct"), "{out}");
-    let strip = |s: String| s.split("] ").next().unwrap_or_default().to_string();
-    assert!(before.contains("5 0 1 0"), "{before}");
-    assert_eq!(strip(before), strip(run(&out)), "{out}");
+    // What the source printed while the structs of the edition were shared.
+    prints(&out, &["5 0 1 0", "7 0 3 4 2", "k6"]);
 }
 
 // Paths go through a struct without copying it.
@@ -549,5 +552,17 @@ void main() { println(\"<{} {} {} {} {}>\", make().set(), make().add(), make().d
             ("V[] a = new V[1]; a[3] = new V(f(0));", "Q0402"),
             ("V[] a = new V[1]; a[3] = new V(f(1));", "Q0403"),
         ],
+    );
+}
+
+// Programs without generics and methods, which need no other work from `mono`.
+#[test]
+fn plain_programs_copy_structs_too() {
+    prints(
+        "struct C { int n; } class H { C c; }
+void set(C c) { c.n = 9; }
+int f() { C a = new C(1); C b = a; b.n = 8; set(a); H h = new H(a); C c = h.c; c.n = 7; C[] cs = {a, a}; cs[0].n = 6; return a.n * 100 + h.c.n * 10 + cs[1].n; }
+void main() { println(\"{}\", f()); C a = new C(2); var b = a; b.n = 5; println(\"{} {}\", a.n, b.n); }",
+        &["111", "2 5"],
     );
 }

@@ -1187,7 +1187,7 @@ void main() {
 
 ## Q0236: a value that may be `null`
 
-With `--experimental classes`, only a type written `T?` can hold `null`, where `T` is a class, an interface, an array, `String`, `List` or `Map`. A field, method or element of a `T?` cannot be used before the program has ruled `null` out.
+In the 2026 edition, only a type written `T?` can hold `null`, where `T` is a class, an interface, an array, `String`, `List` or `Map`. A field, method or element of a `T?` cannot be used before the program has ruled `null` out.
 
 Erroneous code example:
 
@@ -1213,7 +1213,7 @@ int second(Node first) {
 
 ## Q0237: a class that cannot extend another
 
-With `--experimental classes`, `class A extends B` needs `B` to be a class. Neither may have type parameters, and a class cannot be above itself. A method with the name of a method above replaces it, and must have the same parameter types, `consume` markers and return type, because a call on a `B` may run it.
+`class A extends B` needs `B` to be a class. Neither may have type parameters, and a class cannot be above itself. A method with the name of a method above replaces it, and must have the same parameter types, `consume` markers and return type, because a call on a `B` may run it.
 
 Erroneous code example:
 
@@ -1231,7 +1231,7 @@ class Dog extends Animal { int power() { return 2; } }
 
 ## Q0238: a store that changes only a copy
 
-With `--experimental classes` a `struct` is a value: a function returns a copy, and so do `list.get(i)` and `map.getOrDefault(k, v)`. The variable of `for p in ps` is a copy too. Changing a field of such a copy would have no effect.
+In the 2026 edition a `struct` is a value: a function returns a copy, and so do `list.get(i)` and `map.getOrDefault(k, v)`. The variable of `for p in ps` is a copy too. Changing a field of such a copy would have no effect.
 
 Erroneous code example:
 
@@ -2424,7 +2424,7 @@ void main() {
 
 ## Q0423: `null` where a value is needed
 
-`x!` (with `--experimental classes`) turns a `T?` into a `T`, and the value was `null`. 
+`x!` turns a `T?` into a `T`, and the value was `null`. 
 Erroneous code example:
 
 ```java
@@ -2450,7 +2450,7 @@ void main() {
 
 ## Q0424: the object is of another class
 
-`(Dog) x` (with `--experimental classes`) stops the program when `x` is an object of a class that is not `Dog` and does not extend it. `null` stays `null`.
+`(Dog) x` stops the program when `x` is an object of a class that is not `Dog` and does not extend it. `null` stays `null`.
 
 Erroneous code example:
 

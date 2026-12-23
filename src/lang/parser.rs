@@ -375,16 +375,14 @@ impl Parser {
         }
     }
 
-    // A word of `--experimental classes` that is a name elsewhere.
+    // A word of the 2026 edition that is a name elsewhere.
     fn at_word(&self, word: &str) -> bool {
-        features::modern()
-            && features::classes()
-            && matches!(self.peek(), Tok::Ident(n) if n == word)
+        features::modern() && matches!(self.peek(), Tok::Ident(n) if n == word)
     }
 
-    // The `?` of a type, with `--experimental classes`.
+    // The `?` of a type in the 2026 edition.
     fn at_nullable(&self) -> bool {
-        self.peek() == &Tok::Question && features::modern() && features::classes()
+        self.peek() == &Tok::Question && features::modern()
     }
 
     // `<int, String>`: type arguments, through the closing `>`.
@@ -917,7 +915,7 @@ impl Parser {
         Ok(StructDecl {
             name,
             class,
-            value: !class && features::modern() && features::classes(),
+            value: !class && features::modern(),
             params,
             parent,
             implements,
@@ -1120,8 +1118,7 @@ impl Parser {
 
     // `Body? x =` or `Body?[] xs =`: `e?` as a statement never goes on like that.
     fn at_nullable_decl(&self) -> bool {
-        features::classes()
-            && features::modern()
+        features::modern()
             && self.peek_at(1) == &Tok::Question
             && matches!(self.peek_at(2), Tok::Ident(_) | Tok::LBracket)
     }
@@ -1537,7 +1534,7 @@ impl Parser {
     fn is_cast(&self) -> bool {
         // `(Player) x`: two operands in a row are nothing else.
         let object = |n: &String| {
-            features::classes()
+            features::modern()
                 && (self.structs.contains(n) || self.ifaces.contains(n))
                 && matches!(self.peek_at(3), Tok::Ident(_) | Tok::LParen)
         };
@@ -1658,7 +1655,7 @@ impl Parser {
                     },
                     span,
                 };
-            } else if self.peek() == &Tok::Bang && features::modern() && features::classes() {
+            } else if self.peek() == &Tok::Bang && features::modern() {
                 self.enter()?;
                 grown += 1;
                 let span = e.span.to(self.bump().span);

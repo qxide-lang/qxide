@@ -85,7 +85,7 @@ Commands:
   bench [FILE|DIR] [--filter TEXT] [--iterations N]
                                      {}
   fmt <FILE> [--check]               Format a .qx file in place (--check exits non-zero if it would change)
-  fix --classes <FILE> [--dry-run]   Turn the shared structs of a 2026 file into classes (--experimental classes)
+  fix --classes <FILE> [--dry-run]   Turn the structs of a file moved to the 2026 edition into classes
   repl [--seed S]                    Start an interactive .qx session (default: random seed, printed to stderr)
   explain <CODE>                     Explain an error code with an example and fix (e.g. Q0302)
   new <NAME>                         Create a new project folder with main.qx and README.md
@@ -271,18 +271,15 @@ fn fix_command(args: &[String]) -> ExitCode {
     fix_classes(&path, dry)
 }
 
-// `qxide fix --classes FILE`: a file of the 2026 edition whose structs are shared, for
-// `--experimental classes`, where that is what a `class` is.
+// `qxide fix --classes FILE`: a file moved to the 2026 edition whose structs were shared, which is
+// what a `class` is there.
 fn fix_classes(path: &str, dry: bool) -> ExitCode {
     let src = match read_source(path) {
         Ok(s) => s,
         Err(code) => return code,
     };
     let (name, text) = (path.to_string(), src.clone());
-    let Some(done) = on_lang_stack(move || {
-        lang::features::set_classes(true);
-        lang::to_classes(&name, &text)
-    }) else {
+    let Some(done) = on_lang_stack(move || lang::to_classes(&name, &text)) else {
         return ExitCode::from(101);
     };
     let (out, left) = match done {
