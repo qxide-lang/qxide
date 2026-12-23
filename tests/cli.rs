@@ -1635,3 +1635,31 @@ fn arguments_reach_circuits_that_are_exported() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn with_program(name: &str, src: &str, test: impl Fn(&str)) {
+    let dir = std::env::temp_dir().join(format!("qxide-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.qx");
+    std::fs::write(&file, src).unwrap();
+    test(file.to_str().unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn branches_ibm_cannot_run_are_refused_before_submitting() {
+    let start = "void main() { Qubit p = qubit(); Qubit q = qubit(); Qubit r = qubit(); h(p);
+    Bit a = measure(p); Bit b = measure(q); ";
+    for (name, branch, want) in [
+        ("nested", "if a { if b { x(r); } }", "another `if`"),
+        ("reset", "if a { reset(r); }", "`reset`"),
+        ("plain", "if a { x(r); } reset(r); if b { x(r); }", ""),
+    ] {
+        let src = format!("{start}{branch} Bit c = measure(r); }}");
+        with_program(name, &src, |f| {
+            let out = qxide(&["run", f, "--backend", "ibm:ibm_fez", "--dry-run"]);
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert_eq!(out.status.success(), want.is_empty(), "{name}: {err}");
+            assert!(err.contains(want), "{name}: {err}");
+        });
+    }
+}
