@@ -2076,6 +2076,7 @@ impl<'m> Jit<'m> {
             traced,
             traces: self.traced.as_ref(),
             known: std::collections::HashSet::new(),
+            lens: std::collections::HashMap::new(),
             budget: self.budget,
             steps: Variable::from_u32(0),
             limit: Variable::from_u32(0),
@@ -2236,6 +2237,8 @@ struct Gen<'a, 'b> {
     traces: Option<&'a Traces>,
     // References known not to be 0 at this point of the current block, on the traced heap.
     known: std::collections::HashSet<cl::Value>,
+    // The length of the array in a slot of the traced heap, kept while the slot holds it.
+    lens: std::collections::HashMap<u32, Variable>,
     budget: bool,
     // `ctx.steps` and the first step count that needs `qx_charge` (`Gen::load_budget`), kept in
     // registers: written back before every call that reads or charges the budget (`qx_charge`,
@@ -2302,7 +2305,11 @@ impl Gen<'_, '_> {
             }
             self.regs.push(var);
         }
-        self.plan_cache();
+        if self.traced {
+            self.plan_lengths();
+        } else {
+            self.plan_cache();
+        }
         for i in 0..src.params.len() {
             let p = self.b.block_params(entry)[i + 1];
             self.write_var(self.slots[i], p);
@@ -3981,6 +3988,9 @@ impl Gen<'_, '_> {
 
     // Recomputes the `SlotCache` of `slot` from its value.
     fn refresh(&mut self, slot: u32) {
+        if self.traced {
+            return self.keep_length(slot);
+        }
         let Some(c) = self.cache.get(&slot).cloned() else {
             return;
         };

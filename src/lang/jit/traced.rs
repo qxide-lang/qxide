@@ -253,6 +253,62 @@ impl Gen<'_, '_> {
         self.b.ins().uextend(types::I64, n)
     }
 
+    /// The array slots whose length this function keeps: those it reads elements or the length
+    /// through. A length does not change, so it is read once, when the slot is set.
+    pub fn plan_lengths(&mut self) {
+        let src = self.src;
+        self.reg_slot = vec![None; src.regs.len()];
+        // These registers are read before their slot is set again.
+        let near = borrowed_loads(src);
+        for i in src.blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Load { dst, slot } = i {
+                if near[*dst as usize] && matches!(src.slots[*slot as usize].ty, IrTy::Array(_)) {
+                    self.reg_slot[*dst as usize] = Some(*slot);
+                }
+            }
+        }
+        for i in src.blocks.iter().flat_map(|b| &b.insts) {
+            let (Inst::Index { base, .. }
+            | Inst::SetIndex { base, .. }
+            | Inst::Len { src: base, .. }) = i
+            else {
+                continue;
+            };
+            let Some(slot) = self.reg_slot[*base as usize] else {
+                continue;
+            };
+            if !self.lens.contains_key(&slot) {
+                let var = self.b.declare_var(types::I64);
+                // Nothing is inside an array that is not there yet.
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.def_var(var, zero);
+                self.lens.insert(slot, var);
+            }
+        }
+    }
+
+    /// Reads the length of the array `slot` was just set to, if it is one of `plan_lengths`.
+    pub fn keep_length(&mut self, slot: u32) {
+        let Some(&var) = self.lens.get(&slot) else {
+            return;
+        };
+        let w = self.read_var(self.slots[slot as usize]);
+        let null = self.b.ins().icmp_imm_s(IntCC::Equal, w, 0);
+        self.fail_if(null, internal(self.src.span));
+        let n = self.length(w);
+        self.b.def_var(var, n);
+    }
+
+    // The array in register `r` and its length.
+    fn array_in(&mut self, r: Reg, i: &Inst) -> Result<(cl::Value, cl::Value), String> {
+        let slot = self.reg_slot[r as usize];
+        if let Some(&var) = slot.and_then(|s| self.lens.get(&s)) {
+            return Ok((self.get(r)?, self.b.use_var(var)));
+        }
+        let w = self.object_in(r, i)?;
+        Ok((w, self.length(w)))
+    }
+
     /// Runs `i` in native code if it reads, writes or makes an object in a way native code knows.
     pub fn object(&mut self, i: &Inst) -> Result<bool, String> {
         let kind_of = |r: Reg| ref_kind(self.src.regs[r as usize]);
@@ -351,8 +407,7 @@ impl Gen<'_, '_> {
                 self.set(*dst, tag)?;
             }
             Inst::Len { dst, src, .. } if kind_of(*src) == Some(ARRAY) => {
-                let w = self.object_in(*src, i)?;
-                let n = self.length(w);
+                let (_, n) = self.array_in(*src, i)?;
                 self.set(*dst, n)?;
             }
             Inst::As { dst, src, ty } => return self.instance(*dst, *src, *ty),
@@ -421,8 +476,7 @@ impl Gen<'_, '_> {
     // The address of an element, declared `t`, of the array in `base`.
     fn element_at(&mut self, i: &Inst, base: Reg, index: Reg, t: Ty) -> Result<cl::Value, String> {
         let size = Kind::of(t).ok_or("element kind")?.size();
-        let w = self.object_in(base, i)?;
-        let n = self.length(w);
+        let (w, n) = self.array_in(base, i)?;
         let k = self.get(index)?;
         let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
         self.leave_unless(inside, i)?;
