@@ -200,8 +200,6 @@ pub struct Machine<'h> {
     pub host: &'h mut dyn Host,
     // Struct field layouts of the program being elaborated.
     layouts: Rc<Layouts>,
-    /// The memory charged for `Json` values so far, in steps (`charge_node`).
-    pub taken: u64,
     // `steps` at which the host is next asked whether the call was cancelled.
     next_poll: u64,
     pool: Vec<Option<Qubit>>,
@@ -228,7 +226,6 @@ impl<'h> Machine<'h> {
         Machine {
             host,
             layouts,
-            taken: 0,
             // Without a budget no charge polls (`Limits::without_budget`).
             next_poll: if limits.step_budget {
                 CANCEL_POLL

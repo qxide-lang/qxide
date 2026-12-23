@@ -86,12 +86,22 @@ pub const TEXT: ShapeId = 1;
 /// A `List`: its length, then the address of the array of its elements. The header says of which
 /// type (`Objects::held`).
 pub const LIST: ShapeId = 2;
-/// A Rust value (`Random`, `Json`).
+/// A Rust value (`Random`).
 pub const HOST: ShapeId = 3;
 /// A `Map`: the addresses of the arrays of its keys and values and of its index
 /// (src/lang/ir/objects/map.rs). The header is that of a `LIST`.
 pub const MAP: ShapeId = 4;
-const ARRAYS: ShapeId = 5;
+/// `Json` values (src/lang/ir/objects/json.rs). The header says which of `null`, `false` and
+/// `true`, how many bytes, or how deep an array or object is.
+pub const JSON_WORD: ShapeId = 5;
+pub const JSON_INT: ShapeId = 6;
+pub const JSON_DOUBLE: ShapeId = 7;
+pub const JSON_TEXT: ShapeId = 8;
+/// The address of the array of its items.
+pub const JSON_ARRAY: ShapeId = 9;
+/// Like a `MAP`.
+pub const JSON_OBJECT: ShapeId = 10;
+const ARRAYS: ShapeId = 11;
 const OBJECTS: ShapeId = ARRAYS + Kind::ALL.len() as ShapeId;
 
 #[derive(Debug)]
@@ -112,6 +122,12 @@ impl Shapes {
             Refs::None,
             Refs::At([HEADER as u32 + 8].into()),
             Refs::Host,
+            Refs::At([HEADER as u32, HEADER as u32 + 8, HEADER as u32 + 16].into()),
+            Refs::None,
+            Refs::None,
+            Refs::None,
+            Refs::None,
+            Refs::At([HEADER as u32].into()),
             Refs::At([HEADER as u32, HEADER as u32 + 8, HEADER as u32 + 16].into()),
         ];
         refs.extend(Kind::ALL.map(|k| match k {

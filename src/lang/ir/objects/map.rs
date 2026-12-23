@@ -5,8 +5,8 @@
 use super::super::super::native::{ENTRY_BYTES, KEY_BYTES};
 use super::*;
 
-const KEYS: usize = HEADER;
-const VALS: usize = HEADER + 8;
+pub const KEYS: usize = HEADER;
+pub const VALS: usize = HEADER + 8;
 // An `I64` array of 2^k slots, or 0 while the keys are few enough to look at each: the place of
 // an entry plus one, and the hash of its key above. 0 is a free slot.
 const INDEX: usize = HEADER + 16;
@@ -16,7 +16,7 @@ const LIVE: usize = HEADER + 28;
 pub const BODY: usize = 32;
 
 // Keys looked at one by one.
-const FEW: usize = 8;
+pub const FEW: usize = 8;
 // The low half of an index slot whose entry was removed.
 const GONE: u64 = 0xFFFF_FFFF;
 
@@ -30,13 +30,13 @@ enum Probe<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Map {
+pub struct Map {
     r: Ref,
     keys: usize,
     vals: usize,
     index: u64,
     used: usize,
-    live: usize,
+    pub live: usize,
     key: Kind,
     val: Kind,
 }
@@ -59,14 +59,19 @@ impl Objects {
         Ok(self.heap.alloc(MAP, t, BODY))
     }
 
-    fn map(&self, r: Ref) -> Option<Map> {
+    /// The parts of a `Map` or of a `Json` object.
+    pub(super) fn map(&self, r: Ref) -> Option<Map> {
         // SAFETY: the caller has a live object.
         unsafe {
             let (shape, t) = Heap::header(r);
-            if shape != MAP {
-                return None;
-            }
-            let held = &self.types[t as usize];
+            let (key, val) = match shape {
+                MAP => {
+                    let held = &self.types[t as usize];
+                    (held.key_kind, held.kind)
+                }
+                JSON_OBJECT => (Kind::Ref, Kind::Ref),
+                _ => return None,
+            };
             let word = |at| *((r.0 as usize + at) as *const u64);
             let half = |at| *((r.0 as usize + at) as *const u32) as usize;
             Some(Map {
@@ -76,13 +81,13 @@ impl Objects {
                 index: word(INDEX),
                 used: half(USED),
                 live: half(LIVE),
-                key: held.key_kind,
-                val: held.kind,
+                key,
+                val,
             })
         }
     }
 
-    unsafe fn set_counts(&mut self, r: Ref, used: usize, live: usize) {
+    pub(super) unsafe fn set_counts(&mut self, r: Ref, used: usize, live: usize) {
         unsafe {
             *((r.0 as usize + USED) as *mut u32) = used as u32;
             *((r.0 as usize + LIVE) as *mut u32) = live as u32;
@@ -154,6 +159,15 @@ impl Objects {
         (h >> 32) as u32
     }
 
+    pub(super) fn hash_text(&self, s: &str) -> u32 {
+        self.hash(Probe::Text(s))
+    }
+
+    /// The place of the entry with the key `k`.
+    pub(super) unsafe fn find_text(&self, d: &Map, k: &str) -> Option<usize> {
+        unsafe { self.find(d, Probe::Text(k)) }.map(|(i, _)| i)
+    }
+
     fn equal(&self, v: &Value, p: Probe) -> bool {
         match (v, p) {
             (Value::Int(x), Probe::Word(n)) => *x == n,
@@ -198,7 +212,7 @@ impl Objects {
     }
 
     // A new index of `entries`, each a place and a hash.
-    unsafe fn index(&mut self, r: Ref, entries: &[(u32, u32)], span: Span) -> R<()> {
+    pub(super) unsafe fn index(&mut self, r: Ref, entries: &[(u32, u32)], span: Span) -> R<()> {
         let n = (2 * entries.len()).next_power_of_two();
         let (new, _) = self.new_array(Ty::Int, n, span)?;
         unsafe {

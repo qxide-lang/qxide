@@ -1,10 +1,10 @@
 // The traced heap under the IR interpreter (docs/design/heap.md, `--experimental heap`). Registers
 // and variables hold every reference as `Value::Obj`: structs, enums, arrays and texts are objects
-// of the heap, as are `List`s and `Map`s (objects/), and a `Random` or `Json` is an object that owns the value the other
-// engines use. Texts go through the same `Machine` functions as those of the other engines, which
-// take a `&str` and say what they made (`Made`); operations on the rest call the same methods, so
-// steps, limits and errors are the same: `Objects::shallow` and `Objects::export` turn arguments
-// into such values, `Objects::import` turns results into objects.
+// of the heap, as are `List`s, `Map`s and `Json` values (objects/), and a `Random` is an object
+// that owns the value the other engines use. Texts and `Json` values go through the same `Machine`
+// functions as those of the other engines, which say what they made (`Made`, `json::Got`), so
+// steps, limits and errors are the same. `Objects::export` turns objects into values of the other
+// engines, `Objects::import` turns those into objects.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,9 +14,13 @@ use super::super::array::ArrayData;
 use super::super::ast::{BinOp, FmtPiece, Ty};
 use super::super::diag::{Code, Diagnostic, Span};
 use super::super::features::HeapMode;
-use super::super::heap::shapes::{Kind, Object, Shapes, Slot, HOST, LIST, MAP, TEXT};
-use super::super::heap::{Heap, Host, Ref, Words, GRAIN, HEADER};
+use super::super::heap::shapes::{
+    Kind, Object, Shapes, Slot, HOST, JSON_ARRAY, JSON_DOUBLE, JSON_INT, JSON_OBJECT, JSON_TEXT,
+    JSON_WORD, LIST, MAP, TEXT,
+};
+use super::super::heap::{Heap, Host, Ref, ShapeId, Words, GRAIN, HEADER};
 use super::super::interp::{OutPiece, Value};
+use super::super::json::json_ty;
 use super::super::machine::{self, checked_index, internal, Machine, Made, R};
 use super::super::msg;
 use super::super::native;
@@ -26,18 +30,20 @@ use super::super::stdlib::HostValue;
 use super::exec::{int_of, Frame};
 use super::{Inst, IrTy, Reg};
 
+mod json;
 pub mod list;
 mod map;
 
 // Bytes allocated before the first collection; less in tests, so that they have some.
-const LEAST: usize = if cfg!(test) { 4 << 20 } else { 32 << 20 };
+const LEAST: usize = if cfg!(test) { 4 << 20 } else { 8 << 20 };
 const EMPTY: usize = 128;
+const WORDS: usize = EMPTY + 1;
 
 // The Rust value of a `HOST` object: a `Value::Native`.
 struct Owned(Value);
 
 impl Host for Owned {
-    // A `Random` or `Json` holds no objects.
+    // A `Random` holds no objects.
     fn trace(&self, _see: &mut dyn FnMut(Ref)) {}
 
     fn value(&self) -> Option<&Value> {
@@ -52,11 +58,15 @@ pub struct Objects {
     mode: HeapMode,
     // The objects of string literals, by the address of the module's text.
     literals: HashMap<*const u8, Ref>,
-    // The texts of one byte or none, 0 until used: `short[c]` for the ASCII character `c`, then "".
-    short: Box<[u64; EMPTY + 1]>,
+    // The texts of one byte or none, 0 until used: `short[c]` for the ASCII character `c`, then "",
+    // then `null`, `false` and `true` of `Json`.
+    short: Box<[u64; WORDS + 3]>,
     // The `List` and `Map` types met so far.
     types: Vec<list::Held>,
     type_ids: HashMap<Ty, u32>,
+    // The types `Json` and `Option<Json>`.
+    json: Ty,
+    json_opt: Ty,
     // What the hashes of this run begin with.
     seed: [u64; 2],
     // Safe points passed (tests).
@@ -76,9 +86,11 @@ impl Objects {
             shapes,
             mode,
             literals: HashMap::new(),
-            short: Box::new([0; EMPTY + 1]),
+            short: Box::new([0; WORDS + 3]),
             types: Vec::new(),
             type_ids: HashMap::new(),
+            json: json_ty(),
+            json_opt: native::option_of(json_ty()),
             seed: [seed(), seed() | 1],
             points: 0,
         })
@@ -313,6 +325,10 @@ impl Objects {
                         m.charge(1, *span)?;
                         return Ok(Value::Obj(self.new_map(*ty, *span)?));
                     }
+                    Some(("Json", _)) => {
+                        m.charge(1, *span)?;
+                        return Ok(Value::Obj(self.json_word(0)));
+                    }
                     _ => {}
                 }
                 let v = m.new_native(*ty, all(args), *span)?;
@@ -401,11 +417,8 @@ impl Objects {
                     let made = m.std_host(module, function, vals.collect::<R<_>>()?, *span)?;
                     return self.object_of(m, made, *span);
                 }
-                let vals = args.iter().map(|(a, _)| self.export(get(*a))).collect();
-                let before = m.taken;
-                let v = m.json_fn(function, vals, *span)?;
-                self.took(m.taken.wrapping_sub(before));
-                self.import(v, *span)
+                let vals: Vec<Value> = args.iter().map(|(a, _)| get(*a)).collect();
+                self.json_fn(m, function, &vals, *span)
             }
             _ => Err(internal(Span::default())),
         }
@@ -503,16 +516,23 @@ impl Objects {
         if let Some(r) = short.map(|k| self.short[k]).filter(|r| *r != 0) {
             return Ok(Ref(r));
         }
+        let r = self.bytes(TEXT, a, b, span)?;
+        if let Some(k) = short {
+            self.short[k] = r.0;
+        }
+        Ok(r)
+    }
+
+    // An object of the bytes of `a` and `b`.
+    fn bytes(&mut self, shape: ShapeId, a: &str, b: &str, span: Span) -> R<Ref> {
+        let n = a.len() + b.len();
         let len = u32::try_from(n).map_err(|_| too_long(span))?;
-        let r = self.heap.alloc(TEXT, len, n);
+        let r = self.heap.alloc(shape, len, n);
         // SAFETY: the object just made has room for `n` bytes after its header.
         unsafe {
             let to = (r.0 as usize + HEADER) as *mut u8;
             std::ptr::copy_nonoverlapping(a.as_ptr(), to, a.len());
             std::ptr::copy_nonoverlapping(b.as_ptr(), to.add(a.len()), b.len());
-        }
-        if let Some(k) = short {
-            self.short[k] = r.0;
         }
         Ok(r)
     }
@@ -526,7 +546,10 @@ impl Objects {
         span: Span,
     ) -> R<Value> {
         let list = self.list_method(m, name, &recv, &args, span);
-        if let Some(r) = list.or_else(|| self.map_method(m, name, &recv, &args, span)) {
+        let made = list
+            .or_else(|| self.json_method(m, name, &recv, &args, span))
+            .or_else(|| self.map_method(m, name, &recv, &args, span));
+        if let Some(r) = made {
             return r;
         }
         let recv = self.shallow(recv);
@@ -626,11 +649,6 @@ impl Objects {
         Ok(Value::Obj(r))
     }
 
-    // Counts what a `Json` value takes: a whole tree is one object of the heap.
-    fn took(&mut self, steps: u64) {
-        self.heap.grew((steps / machine::STR_BYTE_STEPS) as usize);
-    }
-
     fn own(&mut self, v: Value) -> Ref {
         self.heap.alloc_host(HOST, Box::new(Owned(v)), 96)
     }
@@ -693,6 +711,9 @@ impl Objects {
     fn closed(&self, r: Ref) -> Option<Value> {
         if let Some(s) = as_text(&Value::Obj(r)) {
             return Some(Value::Str(Rc::from(s)));
+        }
+        if self.is_json(r) {
+            return self.json_export(r);
         }
         self.owned(r).cloned()
     }
@@ -848,6 +869,9 @@ impl Objects {
         Ok(match v {
             Value::Str(s) => Value::Obj(self.text(&s, "", span)?),
             Value::Native(n) => match native::type_of(&n) {
+                None if matches!(n.obj, native::Obj::Json(_)) => {
+                    Value::Obj(self.json_import(&n, span)?)
+                }
                 None => Value::Obj(self.own(Value::Native(n))),
                 Some(ty) => {
                     let list = native::list_items(&n);
@@ -927,6 +951,7 @@ pub fn to_word(o: &Objects, layouts: &Layouts, v: Value, t: IrTy) -> Option<u64>
                 IrTy::Str => as_text(&v).is_some(),
                 IrTy::Native(id) => match o.held_of(*r) {
                     Some(held) => held.ty == Ty::Native(id),
+                    None if Ty::Native(id) == o.json => o.is_json(*r),
                     None => o.owned(*r).is_some(),
                 },
                 IrTy::Array(id) => {
@@ -972,12 +997,17 @@ fn too_long(span: Span) -> Diagnostic {
 // an instruction reads stays until the next safe point, whatever the instruction allocates.
 fn as_text<'a>(v: &Value) -> Option<&'a str> {
     let Value::Obj(r) = v else { return None };
-    // SAFETY: a live object; `Objects::text` wrote as many bytes of UTF-8 as its header says.
+    bytes_of(*r, TEXT)
+}
+
+// The text in `r` if that is of `shape`, one of those `Objects::bytes` makes.
+fn bytes_of<'a>(r: Ref, want: ShapeId) -> Option<&'a str> {
+    // SAFETY: a live object; `Objects::bytes` wrote as many bytes of UTF-8 as its header says.
     unsafe {
-        let (shape, len) = Heap::header(*r);
+        let (shape, len) = Heap::header(r);
         let at = (r.0 as usize + HEADER) as *const u8;
         let bytes = || std::slice::from_raw_parts(at, len as usize);
-        (shape == TEXT).then(|| std::str::from_utf8_unchecked(bytes()))
+        (shape == want).then(|| std::str::from_utf8_unchecked(bytes()))
     }
 }
 

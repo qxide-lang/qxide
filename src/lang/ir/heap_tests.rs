@@ -358,6 +358,38 @@ void main() {
 }
 
 #[test]
+fn json_objects_of_any_size_find_their_members() {
+    all_modes(
+        r#"import std.json;
+Json read(String t) { match json.parse(t) { Ok(v) => { return v; } Err(e) => { println("{}", e); return json.ofNull(); } } }
+Json part(Json o, String k) { match o.get(k) { Some(v) => { return v; } None => { return o; } } }
+int at(Json o, String k) { match o.get(k) { Some(v) => { return (int) v.asInt(); } None => { return -1; } } }
+void main() {
+    for n in new int[]{0, 1, 8, 9, 13, 700} {
+        String t = "{{";
+        for i in 0..n { t = t + "\"k" + i + "\":" + i + ","; }
+        // Each third name once more: it keeps its place and takes the last value.
+        for i in 0..n { if i % 3 == 0 { t = t + "\"k" + i + "\":" + (i + 1000) + ","; } }
+        Json o = read(t + "\"end\":[]}}");
+        int wrong = 0;
+        for i in 0..n {
+            int want = i; if i % 3 == 0 { want = i + 1000; }
+            if at(o, "k" + i) != want { wrong += 1; }
+            if o.keys()[i] != "k" + i { wrong += 1; }
+        }
+        println("{} {} {} {}", o.size(), wrong, o.has("k" + n), json.stringify(read(json.stringify(o))) == json.stringify(o));
+    }
+    Json leaf = read("{{\"\\u00e9\\n\": [\"a\\\"b\", \"\", \"é\", 1.0, -5, true, null]}}");
+    Json both = json.ofArray(new Json[]{leaf, leaf});
+    for i in 0..5 { both = json.ofArray(new Json[]{both, both}); }
+    println("{} {}", json.stringify(leaf), json.stringify(both).length());
+    println("{} {}", part(leaf, "é\n").items()[0].asString(), read("[1, {{\"a\": tru}}]").isNull());
+}"#,
+        r##"1 0 false true\n2 0 false true\n9 0 false true\n10 0 false true\n14 0 false true\n701 0 false true\n{\"é\\n\":[\"a\\\"b\",\"\",\"é\",1.0,-5,true,null]} 2749\ninvalid JSON at line 1, column 11: unexpected character 't'\na\"b true"##,
+    );
+}
+
+#[test]
 fn what_a_returned_call_used_is_gone() {
     all_modes(
         "int blank(int k) { String[] a = new String[k + 1]; String t = \"x\" + k; return len(a[k]) + len(t); }
@@ -445,17 +477,17 @@ fn stats_of(src: &str, text: &str) -> Stats {
 }
 
 #[test]
-fn a_tree_of_json_counts_whole() {
+fn trees_of_json_are_freed() {
     let src = "import std.json;
 int size(String t) { match json.parse(t) { Ok(v) => { return v.size(); } Err(e) => { return 0; } } }
 void main() {
     Json[] a = new Json[2000]; for i in 0..2000 { a[i] = json.ofInt(i); }
     String t = json.stringify(json.ofArray(a)); int s = 0;
-    for i in 0..100 { s += size(t); }
+    for i in 0..400 { s += size(t); }
     println(\"{}\", s);
 }";
-    // About 20 MB of nodes in 100 objects.
-    let stats = stats_of(src, "200000");
+    // About 20 MB of nodes.
+    let stats = stats_of(src, "800000");
     assert!(stats.cycles >= 3, "{stats:?}");
 }
 
