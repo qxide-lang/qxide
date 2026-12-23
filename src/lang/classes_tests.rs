@@ -668,3 +668,83 @@ void main() { N? n = null; P q = d -> { if n == null { return d; } return n.v; }
     assert!(out.contains("error"), "{out}");
     assert!(!out.contains("Q0423"), "{out}");
 }
+
+const MAPS: &str = "interface F<A, B> { B on(A a); }
+interface G<A, T> { A on(A a, T t); }
+<A, B> List<B> map(List<A> l, F<A, B> f) { List<B> r = new List<B>(); for v in l { r.add(f.on(v)); } return r; }
+<A, T> A fold(List<T> l, A a, G<A, T> f) { A r = a; for v in l { r = f.on(r, v); } return r; }
+List<int> upTo(int n) { List<int> l = new List<int>(); for i in 0..n { l.add(i); } return l; }
+class Animal { String name() { return \"animal\"; } }
+class Dog extends Animal { String name() { return \"dog\"; } }
+";
+
+#[test]
+fn what_a_lambda_returns_decides_a_type_argument() {
+    prints(
+        &format!(
+            "{MAPS}
+void main() {{
+    var l = upTo(4);
+    var m = map(l, n -> n * 2);
+    println(\"{{}} {{}}\", m.size(), m[3]);
+    println(\"{{}}\", map(map(l, n -> n + 1), n -> \"<\" + n + \">\")[2]);
+    println(\"{{}}\", fold(map(l, n -> {{ if n > 2 {{ return 0.5; }} return n; }}), 0.0, (a, d) -> a + d));
+    var pets = map(l, n -> {{ if n == 1 {{ return new Dog(); }} return new Animal(); }});
+    println(\"{{}} {{}}\", pets[0].name(), pets[1].name());
+    var some = map(l, n -> {{ if n == 0 {{ return null; }} return new Dog(); }});
+    println(\"{{}} {{}}\", some[0] == null, some[1] == null);
+    long big = 3000000000L;
+    println(\"{{}}\", map(l, n -> n + big)[1]);
+}}"
+        ),
+        &[
+            "4 6",
+            "<3>",
+            "3.5",
+            "animal dog",
+            "true false",
+            "3000000001",
+        ],
+    );
+}
+
+#[test]
+fn a_type_parameter_of_the_caller_may_have_the_callees_name() {
+    let out = edition_tests::run(
+        &format!(
+            "{MAPS}
+class Box<T> {{
+    List<T> all;
+    List<T> twice() {{ return fold(this.all, new List<T>(), (acc, v) -> {{ acc.add(v); acc.add(v); return acc; }}); }}
+}}
+void main() {{ println(\"{{}}\", new Box<int>(upTo(3)).twice().size()); }}"
+        ),
+    );
+    assert!(out.starts_with("[Text(\"6\\n\")]"), "{out}");
+}
+
+#[test]
+fn errors_in_a_lambda_without_a_known_result_are_its_own() {
+    let main = |body: &str| edition_tests::run(&format!("{MAPS}\nvoid main() {{ {body} }}"));
+    // One error, for the name, not another for the lambda around it.
+    let out = main("var m = map(upTo(2), n -> n + nope);");
+    assert!(out.contains("nope") && !out.contains("Q0235"), "{out}");
+    assert_eq!(out.matches("error[").count(), 1, "{out}");
+    let out = main("var m = map(upTo(2), n -> { int k = n; });");
+    assert!(out.contains("Q0235"), "{out}");
+    let out = main("int k = 1; var m = map(upTo(2), n -> n + k); k = 2;");
+    assert_eq!(out.matches("Q0235").count(), 1, "{out}");
+}
+
+#[test]
+fn lambdas_deep_inside_each_other_are_checked_quickly() {
+    let mut e = "n".to_string();
+    for _ in 0..24 {
+        e = format!("map(upTo(1), n -> {e}).size()");
+    }
+    let e = e.replace("n ->", "q ->");
+    let out = edition_tests::run(&format!(
+        "{MAPS}\nvoid main() {{ int n = 7; println(\"{{}}\", {e}); }}"
+    ));
+    assert!(out.starts_with("[Text(\"1\\n\")]"), "{out}");
+}

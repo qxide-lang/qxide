@@ -122,6 +122,9 @@ pub struct Inferred {
     pub copies: super::copies::Copies,
 }
 
+type LambdaKey = ((usize, usize), Vec<Ty>);
+type LambdaResult = (Option<Ty>, Vec<Diagnostic>);
+
 fn key(s: Span) -> (usize, usize) {
     (s.start, s.end)
 }
@@ -500,6 +503,15 @@ struct Checker {
     constant_fns: HashSet<String>,
     // Values of the `int` literals of its body, by span: they may initialize a `short` or `byte`.
     ints: HashMap<(usize, usize), i64>,
+    // The next lambda is checked only to learn what it returns (`lambda_result`).
+    asked: bool,
+    // Inside such a lambda: nothing found there is final.
+    trying: bool,
+    // The types returned so far by the innermost lambda, if it was asked for them.
+    returned: Option<Vec<Ty>>,
+    // What asked lambdas return, by span and parameter types, and the errors in them. Without
+    // it, each level of nested lambdas would double the work.
+    results: HashMap<LambdaKey, LambdaResult>,
 }
 
 /// `require_main: false` checks a library module, which has no `main`.
@@ -597,6 +609,10 @@ impl Checker {
             captured: Vec::new(),
             assigned: HashSet::new(),
             ints: HashMap::new(),
+            asked: false,
+            trying: false,
+            returned: None,
+            results: HashMap::new(),
         }
     }
 
@@ -1587,6 +1603,7 @@ impl Checker {
         self.patterns.clear();
         self.each.clear();
         self.ints.clear();
+        self.results.clear();
         features::with_edition(f.modern, || {
             if f.constant {
                 self.constant_decl(f);
@@ -1787,6 +1804,7 @@ impl Checker {
         value: bool,
         hint: Option<Ty>,
     ) -> Ty {
+        let asked = std::mem::take(&mut self.asked);
         let iface = hint.filter(|t| matches!(t, Ty::Iface(_)));
         let methods = iface.and_then(|t| self.iface_methods(t));
         let (Some(iface), Some([m])) = (iface, methods.as_deref()) else {
@@ -1825,7 +1843,10 @@ impl Checker {
         }
         let first = self.vars.len();
         self.in_lambdas.push((first, key));
-        let ret = std::mem::replace(&mut self.ret, m.ret);
+        // Anything may be returned where the question is what.
+        let result = if asked { Ty::Error } else { m.ret };
+        let ret = std::mem::replace(&mut self.ret, result);
+        let returned = std::mem::replace(&mut self.returned, asked.then(Vec::new));
         let loops = std::mem::take(&mut self.loops);
         let bit_ifs = std::mem::take(&mut self.bit_ifs);
         let held = std::mem::take(&mut self.held);
@@ -1840,7 +1861,7 @@ impl Checker {
             }
         }
         let done = match body.stmts.as_slice() {
-            [Stmt::Return { value: Some(e), .. }] if value && m.ret == Ty::Void => {
+            [Stmt::Return { value: Some(e), .. }] if value && result == Ty::Void => {
                 self.expr(e);
                 true
             }
@@ -1852,6 +1873,10 @@ impl Checker {
         self.bit_ifs = bit_ifs;
         self.loops = loops;
         self.ret = ret;
+        // `lambda_result` takes the types, then puts those of the enclosing lambda back.
+        if !asked {
+            self.returned = returned;
+        }
         self.in_lambdas.pop();
         for (id, name) in hidden {
             let unknown = msg::unknown_var(&name);
@@ -1863,11 +1888,57 @@ impl Checker {
             }
             self.vars[id].name = name;
         }
-        if !done && !matches!(m.ret, Ty::Void | Ty::Error) {
+        if !done && !matches!(result, Ty::Void | Ty::Error) {
             let text = msg::missing_return(&m.name, m.ret.name());
             self.err(Code::MissingReturn, body.close, text);
         }
         iface
+    }
+
+    // The type that the lambda `e` returns when its parameters have the types `params`: its body is
+    // checked once for that, and again when the type is known. `None` if it returns nothing or
+    // the types do not agree; the errors are those of the body.
+    fn lambda_result(&mut self, e: &Expr, iface: Ty, params: Vec<Ty>) -> LambdaResult {
+        let at = (key(e.span), params);
+        if let Some(known) = self.results.get(&at) {
+            return known.clone();
+        }
+        let errors = self.errors.len();
+        let captured = self.captured.len();
+        let not_iterable = self.for_each_bad.clone();
+        let outer = self.returned.take();
+        let trying = std::mem::replace(&mut self.trying, true);
+        self.asked = true;
+        self.expr_hint(e, iface);
+        self.asked = false;
+        self.trying = trying;
+        let all = std::mem::replace(&mut self.returned, outer);
+        self.for_each_bad = not_iterable;
+        self.captured.truncate(captured);
+        let errors = self.errors.split_off(errors);
+        let found = self.common_type(&all.unwrap_or_default());
+        let result = (found, errors);
+        self.results.insert(at, result.clone());
+        result
+    }
+
+    // The type that holds every value of the types `all`, one of which it is, or its `T?`.
+    fn common_type(&self, all: &[Ty]) -> Option<Ty> {
+        let mut nullable = false;
+        let mut found: Option<Ty> = None;
+        for &t in all.iter().filter(|t| !matches!(t, Ty::Error | Ty::Void)) {
+            if t == Ty::null() {
+                nullable = true;
+                continue;
+            }
+            nullable |= t.opt().is_some();
+            let t = t.opt().unwrap_or(t);
+            found = match found {
+                Some(f) if !t.widens_from(f) && !self.implements(f, t) => Some(f),
+                _ => Some(t),
+            };
+        }
+        found.map(|t| if nullable { Ty::opt_of(t) } else { t })
     }
 
     fn lookup(&self, name: &str) -> Option<usize> {
@@ -2185,6 +2256,9 @@ impl Checker {
                     None => Ty::Void,
                 };
                 self.expect_ty(value.as_ref().map_or(*span, |e| e.span), want, found);
+                if let Some(all) = &mut self.returned {
+                    all.push(found);
+                }
                 let live: Vec<usize> = self
                     .scopes
                     .iter()
@@ -2430,7 +2504,7 @@ impl Checker {
         let old = !self.modern
             && ((want.is_int() && found.is_int() && found.widens_from(want))
                 || (want == Ty::F32 && found == Ty::Double));
-        if old || (want == Ty::F32 && found.is_int()) {
+        if (old || (want == Ty::F32 && found.is_int())) && !self.trying {
             let convert = &mut self.inferred.numbers.convert;
             convert.insert((at.start, at.end), want);
         }
@@ -4288,19 +4362,44 @@ impl Checker {
                     map.entry(p).or_insert(t);
                 }
             }
+            // Whether `t` waits for a type parameter of the callee. The types that take their
+            // place may mention the caller's own parameters, even one of the same name.
+            let open = |t: Ty, map: &HashMap<Ty, Ty>| {
+                let mut unknown = tparams.iter().filter(|p| !map.contains_key(*p));
+                unknown.any(|p| mentions(t, *p))
+            };
             for (a, want) in later {
-                let mut want = want.subst(&|p| map.get(&p).copied());
-                // `var bs = fill(3, i -> new Body(i))`: what the lambda makes.
-                if let Some(made) = made_by(a).filter(|t| !self.gparams.contains_key(t)) {
-                    let methods = self.iface_methods(want).unwrap_or_default();
-                    if let [m] = &methods[..] {
-                        unify(m.ret, made, &mut map);
-                        want = want.subst(&|p| map.get(&p).copied());
+                let methods = self.iface_methods(want).unwrap_or_default();
+                if let ([m], true) = (&methods[..], open(want, &map)) {
+                    let mut errors = Vec::new();
+                    // `var ds = map(xs, x -> x * 2)`: what its body comes to.
+                    if open(m.ret, &map) && !m.params.iter().any(|(t, _)| open(*t, &map)) {
+                        let known = |t: Ty| t.subst(&|p| map.get(&p).copied());
+                        let params = m.params.iter().map(|(t, _)| known(*t)).collect();
+                        let (made, wrong) = self.lambda_result(a, known(want), params);
+                        errors = wrong;
+                        if let Some(t) = made {
+                            unify(m.ret, self.seen_as(t, m.ret), &mut map);
+                        }
+                    }
+                    // `x -> new Body(1)` says it even where the type of `x` is not known.
+                    if open(m.ret, &map) {
+                        if let Some(made) = made_by(a).filter(|t| !self.gparams.contains_key(t)) {
+                            unify(m.ret, made, &mut map);
+                        }
+                    }
+                    if open(m.ret, &map) && !errors.is_empty() {
+                        self.errors.extend(errors);
+                        continue;
                     }
                 }
-                let own = tparams.iter().any(|p| mentions(want, *p));
-                let t = self.expr_hint(a, if own { Ty::Void } else { want });
-                self.expect_ty(a.span, if own { Ty::Error } else { want }, t);
+                if open(want, &map) {
+                    self.err(Code::BadLambda, a.span, msg::lambda_unknown());
+                    continue;
+                }
+                let want = want.subst(&|p| map.get(&p).copied());
+                let t = self.expr_hint(a, want);
+                self.expect_ty(a.span, want, t);
             }
         }
         self.release(mark);

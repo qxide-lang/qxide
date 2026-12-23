@@ -109,6 +109,10 @@ pub fn lambda_target(found: Option<&str>) -> String {
     }
 }
 
+pub fn lambda_unknown() -> String {
+    "cannot tell the types of this lambda from the call; store it in a variable with a declared type first".into()
+}
+
 pub fn lambda_reassigned(name: &str) -> String {
     format!("a lambda cannot capture `{name}`, which is assigned again; copy it to another variable first")
 }
