@@ -249,9 +249,8 @@ The library also provides registers, mid-circuit measurement with `if_one`/`if_z
 
 ## Status
 
-- `.qx` programs currently run in a tree-walking interpreter.
-- A typed IR and native code generation (Cranelift first, LLVM optional) are planned; no performance claims are made before benchmarks exist.
-- Submitting jobs to physical quantum hardware is not implemented yet.
+- `.qx` programs run in a tree-walking interpreter by default. `--engine ir` runs them on a typed IR, and `--engine jit` compiles the classical part to native code with Cranelift. The prebuilt binaries include the JIT; a build from source needs `--features jit`. An LLVM backend has not been started.
+- `qxide run --backend ibm:<device>` submits a circuit to IBM Quantum. It has only been tested against a local stand-in server, so look at the circuit with `--dry-run` first.
 - See [ROADMAP.md](ROADMAP.md) (Korean) and [docs/design/qx-language.md](docs/design/qx-language.md) for current plans and design details.
 
 ## Links
