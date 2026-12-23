@@ -63,7 +63,12 @@ pub fn run_with(
         .ok_or_else(|| internal(Span::default()))?;
     let objects = match features::heap() {
         HeapMode::Off => None,
-        mode => Some(Objects::new(&module.layouts, mode).ok_or_else(|| internal(Span::default()))?),
+        mode => {
+            // Native code does not know such arrays yet.
+            let flat = features::flat() && native.is_none();
+            let o = Objects::new(&module.layouts, mode, flat);
+            Some(o.ok_or_else(|| internal(Span::default()))?)
+        }
     };
     let mut x = Exec {
         module,

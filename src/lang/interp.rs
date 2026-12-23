@@ -115,6 +115,8 @@ pub enum Value {
     Unit = value_tag::UNIT,
     // An object of the traced heap (src/lang/heap), only in the frames of the `ir` engine.
     Obj(super::heap::Ref) = value_tag::OBJ,
+    // A value struct inside an array of that heap, only there too.
+    Part(super::heap::Part),
 }
 
 /// The tag bytes native code compares with.

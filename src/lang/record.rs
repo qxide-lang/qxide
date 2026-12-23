@@ -8,7 +8,7 @@
 // is iterative, so a long chain cannot overflow the native stack.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -141,6 +141,8 @@ pub struct Layouts {
     enums: HashMap<TyId, EnumLayout>,
     // The classes above each type and the interfaces it implements.
     above: HashMap<Ty, Vec<Ty>>,
+    // The value structs of the 2026 edition.
+    values: HashSet<TyId>,
 }
 
 impl Layouts {
@@ -183,7 +185,22 @@ impl Layouts {
                 .or_default()
                 .extend(ifaces.iter().map(|i| i.0));
         }
-        Rc::new(Layouts { map, enums, above })
+        let values = p.structs.iter().filter(|s| s.value);
+        let values = values.filter_map(|s| match Ty::struct_named(&s.name.name) {
+            Ty::Struct(id) => Some(id),
+            _ => None,
+        });
+        Rc::new(Layouts {
+            values: values.collect(),
+            map,
+            enums,
+            above,
+        })
+    }
+
+    /// Whether `t` is a value struct of the 2026 edition.
+    pub fn is_value(&self, t: TyId) -> bool {
+        self.values.contains(&t)
     }
 
     /// Every struct with the types of its fields, and every enum with those of each variant, by

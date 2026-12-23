@@ -596,3 +596,105 @@ void main() { println(\"{}\", make(1000000)); }";
     assert!(stats.cycles > 2, "{stats:?}");
     assert!(stats.held < 12 << 20, "{stats:?}");
 }
+
+// `all_modes` with structs stored in their arrays (`features::FLAT`).
+fn flat_modes(src: &str, text: &str) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            features::hold_flat(None);
+        }
+    }
+    let _reset = Reset;
+    for on in [false, true] {
+        features::hold_flat(Some(on));
+        all_modes(src, text);
+    }
+}
+
+#[test]
+fn structs_in_arrays_are_places_with_values() {
+    flat_modes(
+        "struct In { byte b; double d; String s; }
+struct P {
+    byte tag; long n; String name; In in1; int[] xs; List<P> none;
+    P moved(int k) { this.n += k; this.in1.b += 100; return this; }
+    void set(P[] ps) { ps[0] = new P((byte) 9, 90L, \"new\", new In((byte) 1, 0.5, \"q\"), new int[]{4}, new List<P>()); this.n += 1; this.name += \"!\"; }
+}
+struct Two { short a; boolean b; }
+struct Key { byte b; String s; }
+struct Zero { }
+interface Sized { int size(); }
+struct Box<T> implements Sized { T it; int size() { return 7; } }
+P make(int i) { return new P((byte) i, i * 1000L, \"p\" + i, new In((byte) i, i * 0.5, \"i\" + i), new int[]{i}, new List<P>()); }
+void show(P p) { println(\"{} {} {} {} {} {}\", p.tag, p.n, p.name, p.in1.b, p.in1.s, p.xs[0]); }
+void main() {
+    P[] ps = new P[3];
+    println(\"[{}] {} {}\", ps[2].name + ps[2].in1.s, len(ps[1].xs), len(ps));
+    for i in 0..3 { ps[i] = make(i); }
+    P kept = ps[1]; ps[1].n = 5L; ps[1].in1.s += \"z\"; ps[1].xs[0] = 77;
+    show(kept); show(ps[1]);
+    P m = ps[2].moved(3); m.n = 1L; show(ps[2]); show(m);
+    ps[0].set(ps); show(ps[0]);
+    ps[2] = ps[0]; ps[0].name = \"other\"; ps[1] = ps[1]; ps[1] = ps[1].moved(1); show(ps[2]); show(ps[1]);
+    P t = ps[0]; ps[0] = ps[1]; ps[1] = t; show(ps[0]); show(ps[1]);
+    P[] lit = {ps[0], kept, make(8)}; lit[0].n = -1L; show(ps[0]); show(lit[0]); show(lit[2]);
+    P[][] grid = new P[2][2]; grid[1][0] = kept; P[] row = grid[1]; row[0].n += 1; show(grid[1][0]);
+    Two[] two = new Two[5]; two[3].a = (short) 40000; two[3].b = true; two[4] = two[3]; two[3].a = (short) 1;
+    println(\"{} {} {} {}\", two[3].a, two[4].a, two[4].b, two[2].b);
+    Zero[] z = new Zero[4]; Zero one = z[3]; println(\"{}\", len(z));
+    List<P> l = new List<P>(); for p in ps { l.add(p); } l.add(ps[1]); l[0].n = 12L;
+    P[] back = l.toArray(); back[0].n = 13L; show(l[0]); show(back[0]); show(ps[0]);
+    Key[] ks = {new Key((byte) 1, \"k\"), new Key((byte) 2, \"l\")}; Map<Key, Two> map = new Map<Key, Two>(); map.put(ks[1], two[4]); map.put(ks[1], two[3]); ks[1].b = (byte) 3;
+    Key[] keys = map.keys(); keys[0].b = (byte) 50; println(\"{} {} {}\", map.size(), map.containsKey(ks[1]), map.values()[0].a);
+    Box<P>[] boxes = new Box<P>[]{new Box<P>(ps[0]), new Box<P>(ps[1])};
+    Sized any = boxes[1]; boxes[1].it.n = 99L; println(\"{} {} {}\", any.size(), boxes[1].it.n, ps[1].n);
+    Sized?[] maybe = new Sized?[2]; maybe[1] = boxes[0]; boxes[0].it.n = 0L; println(\"{}\", maybe[1]!.size());
+    long sum = 0L; for p in ps { sum += p.n; } println(\"{} {}\", sum, ps[0].n);
+}",
+        "[] 0 3",
+    );
+}
+
+#[test]
+fn what_leaves_a_struct_in_an_array_while_marking_stays() {
+    flat_modes(
+        "class N { int v; N? next; }
+struct S { int id; N? a; String s; N? b; }
+N?[] keep(S[] all, int i) { N?[] r = {all[i].a, all[i].b}; all[i] = new S(-1, null, \"\", null); return r; }
+int inside(S s) { s.a = new N(s.id, s.b); int k = 0; for i in 0..20 { k += len(new int[50]); } return s.a!.v + s.b!.v + k; }
+void main() {
+    S[] all = new S[5000];
+    for i in 0..5000 { all[i] = new S(i, new N(i, null), \"s\" + i, new N(-i, null)); }
+    long sum = 0L;
+    for i in 0..5000 {
+        N?[] r = keep(all, i);
+        int j = 4999 - i;
+        if all[j].id >= 0 { all[i] = all[j]; all[j].a = null; }
+        S last = all[i];
+        N? f = r[0]; if f != null { sum += f.v * 3L; } f = r[1]; if f != null { sum += f.v; }
+        if last.b != null { sum += inside(all[i]) + last.b!.v + last.s.length(); }
+        all[i] = last;
+    }
+    S[]? gone = new S[]{all[7], all[4992]}; S at = gone![0]; gone = null;
+    println(\"{} {} {}\", sum, at.s, at.id);
+}",
+        "s4992 4992",
+    );
+}
+
+#[test]
+fn errors_at_structs_in_arrays_are_the_same() {
+    for (body, code) in [
+        ("println(\"{}\", ps[2].n);", "Q0403"),
+        ("ps[-1].n = 1;", "Q0403"),
+        ("ps[2] = new P(1);", "Q0403"),
+        ("ps[k()] = q();", "Q0402"),
+        ("P[] big = new P[1 << 30];", "Q0"),
+    ] {
+        flat_modes(
+            &format!("struct P {{ int n; }} int k() {{ return 5; }} P q() {{ int z = 0; return new P(1 / z); }} void main() {{ P[] ps = new P[2]; {body} }}"),
+            code,
+        );
+    }
+}

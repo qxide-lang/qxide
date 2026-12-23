@@ -16,11 +16,15 @@ pub const VALUE_SEMANTICS: &str = "value-semantics";
 /// (docs/design/heap.md). It changes no result, so it goes with every edition and feature.
 pub const OLD_HEAP: &str = "old-heap";
 
+/// Arrays of value structs hold the structs themselves, not their addresses, in the `ir` engine
+/// with the traced heap. It changes no result.
+pub const FLAT: &str = "flat";
+
 // The traced heap, from when it was not the default. Accepted, and changes nothing.
 const HEAP: &str = "heap";
 
 /// Every experimental feature this build knows.
-pub const ALL: &[&str] = &[VALUE_SEMANTICS, OLD_HEAP];
+pub const ALL: &[&str] = &[VALUE_SEMANTICS, OLD_HEAP, FLAT];
 
 thread_local! {
     static VALUES: Cell<Option<bool>> = const { Cell::new(None) };
@@ -54,6 +58,7 @@ pub fn take_cli_flags(args: Vec<String>) -> Result<Vec<String>, String> {
         match rest.next() {
             Some(name) if name == VALUE_SEMANTICS => CLI_VALUES.store(true, Ordering::Relaxed),
             Some(name) if name == OLD_HEAP => CLI_OLD_HEAP.store(true, Ordering::Relaxed),
+            Some(name) if name == FLAT => CLI_FLAT.store(true, Ordering::Relaxed),
             Some(name) if name == HEAP => {}
             Some(name) => return Err(name),
             None => return Err(String::new()),
@@ -88,6 +93,9 @@ pub fn take_env() {
     if from_env(OLD_HEAP) {
         CLI_OLD_HEAP.store(true, Ordering::Relaxed);
     }
+    if from_env(FLAT) {
+        CLI_FLAT.store(true, Ordering::Relaxed);
+    }
     if from_env(VALUE_SEMANTICS) {
         CLI_VALUES.store(true, Ordering::Relaxed);
     }
@@ -96,6 +104,26 @@ pub fn take_env() {
 // `QXIDE_EXPERIMENTAL=a,b` names the features to turn on.
 fn from_env(name: &str) -> bool {
     std::env::var("QXIDE_EXPERIMENTAL").is_ok_and(|s| s.split(',').any(|f| f.trim() == name))
+}
+
+static CLI_FLAT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static HELD_FLAT: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether arrays hold value structs in place (`FLAT`).
+pub fn flat() -> bool {
+    let cli = || CLI_FLAT.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let cli = || cli() || std::env::var_os("QXIDE_TEST_FLAT").is_some();
+    HELD_FLAT.with(|f| f.get()).unwrap_or_else(cli)
+}
+
+/// Sets `flat` for this thread; `None` leaves it to the command line (tests).
+#[cfg(test)]
+pub fn hold_flat(on: Option<bool>) {
+    HELD_FLAT.with(|f| f.set(on));
 }
 
 /// Whether `--experimental old-heap` was given.

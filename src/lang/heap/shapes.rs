@@ -109,6 +109,8 @@ pub struct Shapes {
     places: Vec<(u32, u32)>,
     // The shapes from `OBJECTS` on, each with its type and the tag of a variant.
     objects: Vec<(Ty, u32, Object)>,
+    // The shapes after those: arrays that hold structs, by the type and the bytes of an element.
+    flat: Vec<(TyId, usize)>,
 }
 
 impl Shapes {
@@ -135,6 +137,7 @@ impl Shapes {
         let mut all = Shapes {
             places: Vec::new(),
             objects: Vec::new(),
+            flat: Vec::new(),
         };
         for (id, variants) in layouts.objects() {
             let first = all.objects.len();
@@ -167,6 +170,46 @@ impl Shapes {
             all.places[t] = (first as u32, (all.objects.len() - first) as u32);
         }
         Some((all, refs))
+    }
+
+    /// Adds the shapes of arrays that hold the value structs of `layouts` themselves.
+    pub fn flatten(&mut self, layouts: &Layouts, refs: &mut Vec<Refs>) {
+        for (ty, _, o) in &self.objects {
+            let Ty::Struct(id) = *ty else { continue };
+            if !layouts.is_value(id) {
+                continue;
+            }
+            let align = o.slots.iter().map(|s| s.kind.size()).max().unwrap_or(1);
+            // Every element has an address of its own.
+            let size = o.body.next_multiple_of(align).max(1);
+            let at: Vec<u32> = o
+                .slots
+                .iter()
+                .filter(|s| s.kind == Kind::Ref)
+                .map(|s| s.at - HEADER as u32)
+                .collect();
+            self.flat.push((id, size));
+            refs.push(match at.is_empty() {
+                true => Refs::None,
+                false => Refs::Strided {
+                    size: size as u32,
+                    at: at.into(),
+                },
+            });
+        }
+    }
+
+    /// The shape of an array that holds structs of type `t` itself, and the bytes of each.
+    pub fn flat_array(&self, t: Ty) -> Option<(ShapeId, usize)> {
+        let i = self.flat.iter().position(|(id, _)| Ty::Struct(*id) == t)?;
+        let first = OBJECTS as usize + self.objects.len();
+        Some(((first + i) as ShapeId, self.flat[i].1))
+    }
+
+    /// The type and the size of the structs in an array of shape `s`.
+    pub fn flat_elem(&self, s: ShapeId) -> Option<(TyId, usize)> {
+        let i = (s as usize).checked_sub(OBJECTS as usize + self.objects.len())?;
+        self.flat.get(i).copied()
     }
 
     pub fn array(elem: Kind) -> ShapeId {

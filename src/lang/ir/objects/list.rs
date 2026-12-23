@@ -167,6 +167,11 @@ impl Objects {
         span: Span,
     ) -> R<Value> {
         m.charge_elems(n, elem, span)?;
+        if self.shapes.flat_array(elem).is_some() {
+            // SAFETY: the caller has the addresses of `n` structs there.
+            let v = |i| unsafe { load(Kind::Ref, data + 8 * i) };
+            return self.array_of(elem, (0..n).map(v).collect(), span);
+        }
         let (r, kind) = self.new_array(elem, n, span)?;
         if n > 0 {
             // SAFETY: the caller has `n` elements of `elem` there, as the new array does.

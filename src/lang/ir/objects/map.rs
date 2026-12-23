@@ -122,9 +122,7 @@ impl Objects {
 
     fn fields(&self, v: &Value) -> Vec<Value> {
         let mut out = Vec::new();
-        if let Value::Obj(r) = v {
-            self.parts(*r, &mut |f| out.push(f));
-        }
+        self.parts(v, &mut |f| out.push(f));
         out
     }
 

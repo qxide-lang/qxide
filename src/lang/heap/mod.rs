@@ -24,6 +24,15 @@ pub type ShapeId = u32;
 /// Bytes before an object's fields or elements: the shape, then the length of an array or text.
 pub const HEADER: usize = 8;
 
+/// A struct stored inside the object `owner`: its fields are where they would be if an object of
+/// type `ty` began `at` bytes after `owner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub owner: Ref,
+    pub at: u32,
+    pub ty: super::ast::TyId,
+}
+
 /// Where an object keeps references.
 #[derive(Debug, Clone)]
 pub enum Refs {
@@ -34,12 +43,8 @@ pub enum Refs {
     // Every element is one.
     Elements,
     // The elements are structs of `size` bytes, each with references at these offsets from its
-    // own start. No engine makes such arrays yet.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Strided {
-        size: u32,
-        at: Box<[u32]>,
-    },
+    // own start.
+    Strided { size: u32, at: Box<[u32]> },
     // In the Rust value that the word after the header points at.
     Host,
 }

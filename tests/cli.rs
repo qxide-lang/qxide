@@ -1462,7 +1462,7 @@ fn experimental_flags_are_named_and_kept_from_bundles() {
     let err = String::from_utf8(unknown.stderr).unwrap();
     assert!(err.contains("unknown experimental feature `nope`"), "{err}");
     let file = format!("{}/bench/compare/qx/matmul.qx", env!("CARGO_MANIFEST_DIR"));
-    for name in ["value-semantics", "old-heap"] {
+    for name in ["value-semantics", "old-heap", "flat"] {
         let build = qxide_io(&["build", &file, "--experimental", name], &[], "");
         assert_eq!(build.status.code(), Some(2));
         let err = String::from_utf8(build.stderr).unwrap();

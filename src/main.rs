@@ -99,6 +99,7 @@ Options:
   --edition 2026                     Read a file outside a package in the 2026 edition
   --experimental value-semantics     {}
   --experimental old-heap            {}
+  --experimental flat                {}
   -V, --version                      Print version
   -h, --help                         Print help
 ",
@@ -115,7 +116,8 @@ Options:
         TRUSTED_HELP,
         NO_BUDGET_HELP,
         EXPERIMENTAL_HELP,
-        OLD_HEAP_HELP
+        OLD_HEAP_HELP,
+        FLAT_HELP
     )
 }
 
@@ -124,6 +126,9 @@ const EXPERIMENTAL_HELP: &str =
 
 const OLD_HEAP_HELP: &str =
     "Make --engine ir and jit count references instead of collecting garbage (also QXIDE_EXPERIMENTAL)";
+
+const FLAT_HELP: &str =
+    "Store value structs inside their arrays with --engine ir (also QXIDE_EXPERIMENTAL)";
 
 const BACKEND_HELP: &str =
     "Run a .qx program on an IBM quantum computer (prompts before submitting; uses QPU time)";
@@ -1392,6 +1397,8 @@ fn main() -> ExitCode {
     if let Some(cmd @ ("build" | "app")) = args.first().map(String::as_str) {
         let feature = if lang::features::value_semantics() {
             Some(lang::features::VALUE_SEMANTICS)
+        } else if lang::features::flat() {
+            Some(lang::features::FLAT)
         } else {
             lang::features::cli_old_heap().then_some(lang::features::OLD_HEAP)
         };
