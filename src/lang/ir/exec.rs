@@ -94,7 +94,7 @@ pub fn run_with(
             .collect::<R<_>>()?,
         None => args,
     };
-    let mut ret = x.call(&mut c, id, args, span)?;
+    let mut ret = x.call(&mut c, id, args, span).map_err(|d| x.m.stopped(d))?;
     if let Some(o) = &x.objects {
         ret = o.export(ret);
     }

@@ -741,6 +741,9 @@ fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
                 }
             };
             eprint!("{}", lang::take_warnings());
+            if result.is_err() && cmd == "run" && backend.is_none() && shots == 1 {
+                print!("{}", lang::take_unfinished());
+            }
             result
         });
     match worker.map(|h| h.join()) {

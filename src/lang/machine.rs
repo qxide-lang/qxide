@@ -275,6 +275,12 @@ impl<'h> Machine<'h> {
         self.layouts.clone()
     }
 
+    /// Keeps what the program printed before the run-time error `d` for `take_unfinished`.
+    pub fn stopped(&mut self, d: Diagnostic) -> Diagnostic {
+        super::keep_unfinished(&self.output);
+        d
+    }
+
     pub fn finish(self, circuit: Circuit) -> Elaborated {
         Elaborated {
             circuit,

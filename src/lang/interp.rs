@@ -230,7 +230,9 @@ pub fn elaborate_call(
     } else {
         args
     };
-    let ret = it.call_fn(&mut c, f, args, f.name.span)?;
+    let ret = it
+        .call_fn(&mut c, f, args, f.name.span)
+        .map_err(|d| it.m.stopped(d))?;
     Ok((it.m.finish(c), ret))
 }
 

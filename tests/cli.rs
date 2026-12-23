@@ -1646,6 +1646,30 @@ fn with_program(name: &str, src: &str, test: impl Fn(&str)) {
 }
 
 #[test]
+fn output_before_a_runtime_error_is_kept() {
+    let src = "void main() {
+    println(\"before\");
+    Qubit q = qubit(); h(q); Bit b = measure(q);
+    if BIT { println(\"bit {}\", b); println(\"after\"); }
+    int[] a = {1}; int i = 3;
+    println(\"{}\", a[i]);
+}";
+    for (bit, want) in [("false", "before\n"), ("true", "before\nbit \n")] {
+        with_program(&format!("kept-{bit}"), &src.replace("BIT", bit), |f| {
+            for engine in ["ast", "ir"] {
+                let out = qxide(&["run", f, "--engine", engine]);
+                assert_eq!(out.status.code(), Some(1));
+                assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{engine}");
+                assert!(String::from_utf8_lossy(&out.stderr).contains("Q0403"));
+            }
+            // Several shots print a table, which a failed run does not have.
+            let out = qxide(&["run", f, "--shots", "5"]);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        });
+    }
+}
+
+#[test]
 fn branches_ibm_cannot_run_are_refused_before_submitting() {
     let start = "void main() { Qubit p = qubit(); Qubit q = qubit(); Qubit r = qubit(); h(p);
     Bit a = measure(p); Bit b = measure(q); ";

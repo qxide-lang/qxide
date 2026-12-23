@@ -298,6 +298,31 @@ pub fn take_warnings() -> String {
     WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
+thread_local! {
+    static UNFINISHED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+// Output that depends on a measurement needs a simulation, which a failed run never gets to, so
+// the text ends before the first such piece.
+fn keep_unfinished(output: &[OutPiece]) {
+    let known = output
+        .iter()
+        .position(|p| !matches!(p, OutPiece::Text(_)))
+        .unwrap_or(output.len());
+    let mut text = render_output(&output[..known], None);
+    if known < output.len() && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    UNFINISHED.with(|u| *u.borrow_mut() = text);
+}
+
+/// What the latest failed run on this thread printed before its error, up to the first measured
+/// bit, for stdout.
+#[allow(dead_code)]
+pub fn take_unfinished() -> String {
+    UNFINISHED.with(|u| std::mem::take(&mut *u.borrow_mut()))
+}
+
 fn build_input(
     input: &Input,
     host: &mut dyn Host,
@@ -1151,10 +1176,12 @@ fn run_diag(
 ) -> (SourceMap, Result<RunOut, Vec<Diagnostic>>) {
     let (map, built) = build_input(input, host, &limits);
     let run = built.and_then(|(program, e)| {
-        run_built(&program, &e, shots, seed, limits, host).map(|r| RunOut {
-            exit_code: e.exit_code,
-            ..r
-        })
+        run_built(&program, &e, shots, seed, limits, host)
+            .map(|r| RunOut {
+                exit_code: e.exit_code,
+                ..r
+            })
+            .inspect_err(|_| keep_unfinished(&e.output))
     });
     (map, run)
 }
