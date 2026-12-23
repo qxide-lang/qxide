@@ -506,7 +506,7 @@ fn dependencies_may_only_import_std_log() {
     assert_eq!(e, vec![("Q0703", path("bell_utils/src/lib.qx"), 1, 8)]);
 }
 
-// `qxide fix` with imports: a fix in the entry file is applied with the entry's own offsets, and
+// Quick fixes with imports: a fix in the entry file is applied with the entry's own offsets, and
 // an error inside an imported module is left alone (its fix would edit another file).
 #[test]
 fn fix_edits_only_the_entry_file() {

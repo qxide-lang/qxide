@@ -539,7 +539,8 @@ pub fn format(name: &str, src: &str) -> Result<String, Failure> {
     Ok(out)
 }
 
-/// What `qxide fix` did to one file.
+/// What `fix` did to one file.
+#[cfg(test)]
 pub struct Fixed {
     /// The source with every applied fix.
     pub src: String,
@@ -553,11 +554,12 @@ pub struct Fixed {
     pub copies: Vec<usize>,
 }
 
-/// `qxide fix`: applies the first quick fix of the first error that has one, checks again, and
+/// For tests of the quick fixes: applies the first quick fix of the first error that has one, checks again, and
 /// repeats until no error offers a fix (at most `FIX_ROUNDS` times). Only fixes inside the file
 /// itself are applied (the entry file is the first in the source map, at offset 0). Re-checking
 /// after each fix keeps every edit's spans current. If the error a fix was for comes back on the
 /// same line with the same message, the loop stops instead of repeating the fix.
+#[cfg(test)]
 pub fn fix(input: &Input) -> Fixed {
     const FIX_ROUNDS: usize = 200;
     let src = input.src;

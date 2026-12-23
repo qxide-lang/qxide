@@ -1472,35 +1472,23 @@ fn experimental_flags_are_named_and_kept_from_bundles() {
     assert!(err.contains("does not support"), "{err}");
 }
 
-// `qxide fix` refuses without `--experimental value-semantics`, and with it rewrites the file in
-// place (`--dry-run` only lists the fixes).
+// `qxide fix` converts shared structs only: value semantics has no automatic conversion, because
+// its fixes can change what a program prints.
 #[test]
-fn fix_applies_value_semantics_fixes_in_place() {
+fn fix_does_not_apply_value_semantics() {
     let src = "void push(int[] a) {\n    a[0] = 1;\n}\n\nvoid main() {\n    int[] a = {0};\n    push(a);\n    println(\"{}\", a[0]);\n}\n";
     let path = scratch_file("fix_push.qx", src);
     let p = path.to_str().unwrap();
-    let off = qxide(&["fix", p]);
-    assert_eq!(off.status.code(), Some(2));
-    let dry = qxide(&["fix", p, "--dry-run", "--experimental", "value-semantics"]);
-    assert_eq!(dry.status.code(), Some(0));
-    assert!(String::from_utf8(dry.stdout)
-        .unwrap()
-        .contains("would apply"));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
-    let out = qxide(&["fix", p, "--experimental", "value-semantics"]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let fixed = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        fixed.contains("void push(inout int[] a)") && fixed.contains("push(inout a)"),
-        "{fixed}"
-    );
-    let run = qxide(&["run", p, "--experimental", "value-semantics"]);
-    assert_eq!(String::from_utf8(run.stdout).unwrap(), "1\n");
+    for args in [
+        &["fix", p][..],
+        &["fix", p, "--experimental", "value-semantics"],
+    ] {
+        let out = qxide(args);
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("needs `--classes`"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
+    }
 }
 
 // `run --no-budget` runs past the step limit that stops the same program without it.
