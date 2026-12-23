@@ -764,3 +764,18 @@ void main() {
     );
     assert!(out.starts_with("[Text(\"37 17 50\\n\")]"), "{out}");
 }
+
+#[test]
+fn a_loop_goes_through_what_a_generic_call_returns() {
+    let out = edition_tests::run(
+        "class Box<T> { T it; List<T> twice() { List<T> l = new List<T>(); l.add(this.it); l.add(this.it); return l; } }
+<T> T[] pair(T a, T b) { return new T[]{a, b}; }
+void main() {
+    double sum = 0.0;
+    for d in new Box<double>(1.5).twice() { sum += d; }
+    for n in pair(3, 4) { sum += n; }
+    println(\"{}\", sum);
+}",
+    );
+    assert!(out.starts_with("[Text(\"10.0\\n\")]"), "{out}");
+}

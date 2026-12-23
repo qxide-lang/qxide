@@ -509,7 +509,9 @@ impl Mono<'_> {
             | ExprKind::Var(_) => Ok(()),
             ExprKind::Call { name, args } => {
                 self.exprs(args, map)?;
-                let Some(targs) = self.inferred.calls.get(&key) else {
+                // The `len` of `for x in xs.all()` has the span of that call.
+                let generic = self.gen_fns.contains_key(&name.name);
+                let Some(targs) = self.inferred.calls.get(&key).filter(|_| generic) else {
                     return Ok(());
                 };
                 let mut tys = Vec::with_capacity(targs.len());
