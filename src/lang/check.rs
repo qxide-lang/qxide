@@ -1829,6 +1829,8 @@ impl Checker {
         let loops = std::mem::take(&mut self.loops);
         let bit_ifs = std::mem::take(&mut self.bit_ifs);
         let held = std::mem::take(&mut self.held);
+        // What the body learns about `null` is not so where the lambda is made.
+        let known = self.narrow.clone();
         let errors = self.errors.len();
         self.scopes.push(Vec::new());
         for (p, (t, _)) in params.iter().zip(&m.params) {
@@ -1845,6 +1847,7 @@ impl Checker {
             _ => self.block(body),
         };
         self.scopes.pop();
+        self.narrow = known;
         self.held = held;
         self.bit_ifs = bit_ifs;
         self.loops = loops;

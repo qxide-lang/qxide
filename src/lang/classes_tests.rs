@@ -647,3 +647,24 @@ void main() {
         &["v3 v4! 2", "v7 no"],
     );
 }
+
+#[test]
+fn a_null_check_in_a_lambda_says_nothing_about_the_code_after_it() {
+    prints(
+        "class N { int v; }
+interface P { int at(int d); }
+N? find(int k) { if k > 0 { return new N(k); } return null; }
+void main() {
+    N? none = find(0); N? seen = find(1);
+    P q = d -> { if none == null { return -d; } return none.v; };
+    println(\"{} {} {}\", q.at(4), seen != none, none == null);
+}",
+        &["-4 true true"],
+    );
+    let out = edition_tests::run(
+        "class N { int v; } interface P { int at(int d); }
+void main() { N? n = null; P q = d -> { if n == null { return d; } return n.v; }; println(\"{}\", n.v); }",
+    );
+    assert!(out.contains("error"), "{out}");
+    assert!(!out.contains("Q0423"), "{out}");
+}
