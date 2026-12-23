@@ -32,7 +32,7 @@ use super::{Inst, IrTy, Reg};
 
 mod json;
 pub mod list;
-mod map;
+pub mod map;
 
 // Bytes allocated before the first collection, and the fewest between two.
 const LEAST: usize = 4 << 20;

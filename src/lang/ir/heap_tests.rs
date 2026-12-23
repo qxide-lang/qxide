@@ -963,3 +963,26 @@ void main() {
         "Q0403",
     );
 }
+
+#[test]
+fn maps_are_searched_the_same_by_native_code() {
+    all_modes(
+        "class Node { int v; }
+struct P { int a; double b; }
+int look(Map<int, int> m, int k) { return m.getOrDefault(k, -1) + m.size(); }
+void main() {
+    Map<int, int> m = new Map<int, int>(); Map<String, float> f = new Map<String, float>(); Map<boolean, byte> b = new Map<boolean, byte>();
+    Map<int, Node> n = new Map<int, Node>(); Map<String, P> p = new Map<String, P>(); Map<byte, double> d = new Map<byte, double>(); Map<int, String> w = new Map<int, String>();
+    println(\"{} {} {}\", m.isEmpty(), look(m, 3), m.containsKey(0));
+    for i in 0..200 {
+        int k = i * 7919 % 41 - 20; m.put(k, m.getOrDefault(k, 0) + i); f.put(\"k\" + i % 13, f.getOrDefault(\"k\" + i % 13, 0.1f) * 1.01f); b.put(i % 3 == 0, (byte) (b.getOrDefault(i % 3 == 0, (byte) 120) + 1));
+        Node now = n.getOrDefault(k, new Node(i)); now.v += 1; n.put(k, now); n.put(k + 1, new Node(k)); d.put((byte) (i * 3), d.getOrDefault((byte) (i * 3), 1) + 0.5); w.put(k, w.getOrDefault(k, \"\") + i % 10);
+        P q = p.getOrDefault(\"p\" + i % 5, new P(i, 0.5)); q.a += 1; p.put(\"p\" + i % 5, q); q.a = -9; if i % 50 == 49 { m.remove(k); w.clear(); }
+    }
+    long all = 0L; for k in m.keys() { all = all * 31L + k * 7L + look(m, k); } println(\"{} {} {}\", all, m.size(), m.containsKey(0));
+    double s = 0.0; for k in f.keys() { s += f.getOrDefault(k, 0.0f); } for k in d.keys() { s += d.getOrDefault(k, 0.0); } println(\"{} {} {}\", s, b.getOrDefault(true, (byte) 0), b.getOrDefault(false, (byte) 0));
+    int t = 0; for k in n.keys() { t += n.getOrDefault(k, new Node(0)).v; } for k in p.keys() { t += p.getOrDefault(k, new P(0, 0.0)).a; } println(\"{} {} {}\", t, w.getOrDefault(5, \"none\"), w.isEmpty());
+}",
+        "true -1 false",
+    );
+}

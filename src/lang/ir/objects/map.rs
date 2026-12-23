@@ -12,7 +12,8 @@ pub const VALS: usize = HEADER + 8;
 const INDEX: usize = HEADER + 16;
 // Two `u32`: how many places are used, holes included, and how many entries there are.
 const USED: usize = HEADER + 24;
-const LIVE: usize = HEADER + 28;
+/// How many entries there are, 32 bits.
+pub const LIVE: usize = HEADER + 28;
 pub const BODY: usize = 32;
 
 // Keys looked at one by one.
@@ -267,6 +268,24 @@ impl Objects {
         }
         out.sort_unstable();
         out
+    }
+
+    /// Where the value is that the map `r` has for the key `w`, as native code holds it, or 0: a
+    /// number, a `boolean` or the address of a text.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn value_at(&self, r: Ref, w: u64) -> usize {
+        let Some(d) = self.map(r) else { return 0 };
+        let text = Value::Obj(Ref(w));
+        let p = match d.key {
+            Kind::Ref => match as_text(&text) {
+                Some(s) => Probe::Text(s),
+                None => return 0,
+            },
+            _ => Probe::Word(w as i64),
+        };
+        // SAFETY: a live map.
+        let found = unsafe { self.find(&d, p) };
+        found.map_or(0, |(i, _)| d.vals + i * d.val.size())
     }
 
     /// Puts an entry, without charging for it. A struct key is copied, so that changing it later

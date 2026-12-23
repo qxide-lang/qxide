@@ -1617,7 +1617,7 @@ pub struct Jit<'m> {
     // Cranelift ids of each compiled function's body and of its entry trampoline.
     ids: Vec<Option<(ClId, ClId)>>,
     entries: Vec<Option<Entry>>,
-    helpers: [ClId; 18],
+    helpers: [ClId; 19],
     charges: Vec<ChargeSite>,
     fails: Vec<Diagnostic>,
     maths: Vec<MathSite>,
@@ -1704,6 +1704,7 @@ impl<'m> Jit<'m> {
         };
         b.symbol("qx_new", new as *const u8);
         b.symbol("qx_barrier", traced::qx_barrier as *const u8);
+        b.symbol("qx_map_find", traced::qx_map_find as *const u8);
         let mut cl = JITModule::new(b);
         let ptr = cl.target_config().pointer_type();
         let mut sig = cl.make_signature();
@@ -1824,6 +1825,16 @@ impl<'m> Jit<'m> {
         let barrier = cl
             .declare_function("qx_barrier", Linkage::Import, &bsig)
             .ok()?;
+        let mut msig = cl.make_signature();
+        msig.params = vec![
+            AbiParam::new(ptr),
+            AbiParam::new(types::I64),
+            AbiParam::new(types::I64),
+        ];
+        msig.returns = vec![AbiParam::new(types::I64)];
+        let map_find = cl
+            .declare_function("qx_map_find", Linkage::Import, &msig)
+            .ok()?;
         Some(Jit {
             ir,
             cl: Some(cl),
@@ -1832,7 +1843,7 @@ impl<'m> Jit<'m> {
             entries: vec![None; ir.funcs.len()],
             helpers: [
                 charge, fail, fmod, math, heap, retain, release, upcast, unbox, dynf, elem, field,
-                span, elem_ref, fields, elem_field, new, barrier,
+                span, elem_ref, fields, elem_field, new, barrier, map_find,
             ],
             charges: Vec::new(),
             fails: Vec::new(),
@@ -2046,6 +2057,7 @@ impl<'m> Jit<'m> {
             elem_field: helpers[15],
             new: helpers[16],
             barrier: helpers[17],
+            map_find: helpers[18],
             charges: &mut self.charges,
             fails: &mut self.fails,
             maths: &mut self.maths,
@@ -2196,6 +2208,8 @@ struct Gen<'a, 'b> {
     elem_field: cl::FuncRef,
     new: cl::FuncRef,
     barrier: cl::FuncRef,
+    // `qx_map_find`.
+    map_find: cl::FuncRef,
     charges: &'a mut Vec<ChargeSite>,
     fails: &'a mut Vec<Diagnostic>,
     maths: &'a mut Vec<MathSite>,

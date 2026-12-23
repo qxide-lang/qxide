@@ -8,6 +8,7 @@ use super::super::heap::shapes::{Kind, Shapes, Slot};
 use super::super::heap::{Heap, HEADER};
 use super::super::ir::exec::Traced;
 use super::super::ir::objects::list::{DATA, LEN};
+use super::super::ir::objects::map::LIVE;
 use super::super::ir::objects::{from_word, to_word};
 use super::super::native::{self, ELEM_BYTES};
 use super::flat::{inline, place_at};
@@ -158,6 +159,12 @@ pub extern "C" fn qx_object_new(ctx: *mut Ctx, shape: u32, body: *const u64) -> 
 pub extern "C" fn qx_barrier(ctx: *mut Ctx, old: u64) {
     // SAFETY: as in `qx_object`; `old` is 0 or a live object.
     unsafe { (*(*(*ctx).rt).objects).heap().barrier(old) }
+}
+
+/// Where the value of `key` is in the map `map`, or 0 (`Objects::value_at`). It never collects.
+pub extern "C" fn qx_map_find(ctx: *mut Ctx, map: u64, key: u64) -> u64 {
+    // SAFETY: as in `qx_object`; `map` is a live map and `key` one of its keys' type.
+    unsafe { (*(*(*ctx).rt).objects).value_at(Ref(map), key) as u64 }
 }
 
 impl Jit<'_> {
@@ -468,6 +475,15 @@ impl Gen<'_, '_> {
             } if self.list_elem(*recv).is_some() => {
                 return self.list_method(i, name, *dst, *recv, args, *span);
             }
+            Inst::NativeMethod {
+                name,
+                dst,
+                recv,
+                args,
+                span,
+            } if self.map_types(*recv).is_some() => {
+                return self.map_method(i, name, *dst, *recv, args, *span);
+            }
             Inst::Len { dst, src, .. } if self.list_elem(*src).is_some() => {
                 let w = self.object_in(*src, i)?;
                 let n = self.word(w, LEN);
@@ -565,6 +581,110 @@ impl Gen<'_, '_> {
         let at = self.b.ins().iadd_imm_s(at, HEADER as i64);
         self.now.elems.insert((w, k), at);
         Ok(at)
+    }
+
+    // The types of the keys and values if `r` is a `Map` whose keys native code can look for.
+    fn map_types(&self, r: Reg) -> Option<(Ty, Ty)> {
+        let IrTy::Native(id) = self.src.regs[r as usize] else {
+            return None;
+        };
+        let ("Map", args) = native::kind(Ty::Native(id))? else {
+            return None;
+        };
+        let (key, val) = (*args.first()?, *args.get(1)?);
+        Kind::of(val)?;
+        matches!(IrTy::of(key), IrTy::I64 | IrTy::Bool | IrTy::Str).then_some((key, val))
+    }
+
+    // The common methods of a `Map`, which charge what `Objects::on_map` does. The others, and a
+    // `put` of a new key, are run by `qx_object`.
+    fn map_method(
+        &mut self,
+        i: &Inst,
+        name: &str,
+        dst: Reg,
+        recv: Reg,
+        args: &[Reg],
+        span: Span,
+    ) -> Result<bool, String> {
+        let (key, val) = self.map_types(recv).ok_or("map type")?;
+        let kind = Kind::of(val).ok_or("value kind")?;
+        if let ("size" | "isEmpty", []) = (name, args) {
+            let w = self.object_in(recv, i)?;
+            self.charge(1, vec![(1, span)]);
+            let flags = MemFlagsData::trusted();
+            let n = self.b.ins().load(types::I32, flags, w, LIVE as i32);
+            let n = match name {
+                "size" => self.b.ins().uextend(types::I64, n),
+                _ => self.b.ins().icmp_imm_s(IntCC::Equal, n, 0),
+            };
+            self.set(dst, n)?;
+            return Ok(true);
+        }
+        let Some(k) = args.first().copied() else {
+            return Ok(false);
+        };
+        // A place would have to be copied first.
+        let whole = |g: &Self, r: Reg| g.flat_struct(r).is_none();
+        let native = match (name, args) {
+            ("containsKey", [_]) => true,
+            ("getOrDefault", [_, v]) => {
+                // An `int` for a `double` is left to `qx_object`.
+                self.fits(dst, val) && self.fits(*v, val) && whole(self, *v)
+            }
+            ("put", [_, v]) => self.storable(*v, val, None) && whole(self, *v),
+            _ => false,
+        };
+        if !native || self.src.regs[k as usize] != IrTy::of(key) {
+            return Ok(false);
+        }
+        let w = self.object_in(recv, i)?;
+        let mut key = self.get(k)?;
+        match self.src.regs[k as usize] {
+            IrTy::Bool => key = self.b.ins().uextend(types::I64, key),
+            // `qx_object` reports a text that is not there: only a bug in lowering makes one.
+            IrTy::Str => key = self.object_in(k, i)?,
+            _ => {}
+        }
+        if name != "put" {
+            self.charge(1, vec![(1, span)]);
+        }
+        let call = self.b.ins().call(self.map_find, &[self.ctx, w, key]);
+        let at = self.b.inst_results(call)[0];
+        if name == "containsKey" {
+            let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, at, 0);
+            self.set(dst, there)?;
+            return Ok(true);
+        }
+        let v = self.get(args[1])?;
+        let (found, not, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.ins().brif(at, found, &[], not, &[]);
+        self.b.switch_to_block(found);
+        if name == "put" {
+            // It charges the 1 of the call.
+            self.write(at, None, args[1], val, span)?;
+        } else {
+            self.read(dst, at, val)?;
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(not);
+        if name == "put" {
+            let (regs, d, at) = heap_operands(i).ok_or("map operands")?;
+            self.heap(i, regs, d, at)?;
+        } else {
+            let v = match number(kind) {
+                Some(_) => self.fit(v, val),
+                None => v,
+            };
+            self.set(dst, v)?;
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok(true)
     }
 
     // The type of the elements if `r` is a `List`.
