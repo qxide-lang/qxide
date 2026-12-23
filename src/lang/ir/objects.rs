@@ -157,6 +157,32 @@ impl Objects {
         i: &Inst,
         get: &impl Fn(Reg) -> Value,
     ) -> Option<R<Option<(Reg, Value)>>> {
+        // The commonest first, without the long way through `value`: a field of a whole object.
+        match i {
+            Inst::GetField {
+                dst, recv, index, ..
+            } => {
+                if let Some((kind, at)) = self.plain_slot(&get(*recv), *index as usize) {
+                    // SAFETY: the slot lies in a live object.
+                    let v = unsafe { load(kind, at) };
+                    return Some(Ok(Some((*dst, v))));
+                }
+            }
+            Inst::SetField {
+                base,
+                index,
+                op,
+                value,
+                span,
+            } => {
+                if let Some((kind, at)) = self.plain_slot(&get(*base), *index as usize) {
+                    // SAFETY: as above.
+                    let done = unsafe { self.store(m, kind, at, *op, get(*value), *span) };
+                    return Some(done.map(|_| None));
+                }
+            }
+            _ => {}
+        }
         let dst = match i {
             Inst::Str { dst, .. }
             | Inst::StrOp { dst, .. }
@@ -873,6 +899,18 @@ impl Objects {
             .of_shape(shape)
             .and_then(|(_, _, o)| o.slots.get(index));
         Ok((r.0 as usize, *slot.ok_or_else(|| internal(span))?))
+    }
+
+    // The kind and the address of field `index` if `v` is a whole object and the field is not a
+    // struct inside it. `slot` finds the others and reports what is wrong.
+    #[inline]
+    fn plain_slot(&self, v: &Value, index: usize) -> Option<(Kind, usize)> {
+        let Value::Obj(r) = v else { return None };
+        // SAFETY: registers hold live objects.
+        let shape = unsafe { Heap::header(*r) }.0;
+        let (_, _, o) = self.shapes.of_shape(shape)?;
+        let s = o.slots.get(index).filter(|s| s.kind != Kind::Inline)?;
+        Some((s.kind, r.0 as usize + s.at as usize))
     }
 
     // The type of a `List` or `Map`.
