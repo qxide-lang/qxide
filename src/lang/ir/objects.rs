@@ -1,23 +1,28 @@
 // The traced heap under the IR interpreter (docs/design/heap.md, `--experimental heap`). Registers
-// and variables hold every reference as `Value::Obj`: structs, enums and arrays are objects of
-// the heap, and a `String`, `List`, `Map`, `Random` or `Json` is an object that owns the value the
-// other engines use. Operations on those call the same `Machine` methods, so their steps, limits
-// and errors are the same: `Objects::shallow` and `Objects::export` turn arguments into such
-// values, `Objects::import` turns results into objects.
+// and variables hold every reference as `Value::Obj`: structs, enums, arrays and texts are objects
+// of the heap, and a `List`, `Map`, `Random` or `Json` is an object that owns the value the other
+// engines use. Texts go through the same `Machine` functions as those of the other engines, which
+// take a `&str` and say what they made (`Made`); operations on the rest call the same methods, so
+// steps, limits and errors are the same: `Objects::shallow` and `Objects::export` turn arguments
+// into such values, `Objects::import` turns results into objects.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::super::array::ArrayData;
 use super::super::ast::{BinOp, FmtPiece, Ty};
-use super::super::diag::Span;
+use super::super::diag::{Code, Diagnostic, Span};
 use super::super::features::HeapMode;
-use super::super::heap::shapes::{Kind, Object, Shapes, Slot, HOST};
+use super::super::heap::shapes::{Kind, Object, Shapes, Slot, HOST, TEXT};
 use super::super::heap::{Heap, Host, Ref, Words, HEADER};
-use super::super::interp::Value;
-use super::super::machine::{self, checked_index, internal, Machine, R};
+use super::super::interp::{OutPiece, Value};
+use super::super::machine::{self, checked_index, internal, Machine, Made, R};
+use super::super::msg;
 use super::super::native;
+use super::super::pure::Arg;
 use super::super::record::{EnumVal, Layouts, StructVal};
+use super::super::stdlib::HostValue;
 use super::exec::{int_of, Frame};
 use super::{Inst, IrTy, Reg};
 
@@ -27,7 +32,9 @@ const LEAST: usize = if cfg!(test) { 4 << 20 } else { 32 << 20 };
 const ELEM: usize = 24;
 const ENTRY: usize = 96;
 
-// The Rust value of a `HOST` object: `Value::Str` or `Value::Native`.
+const EMPTY: usize = 128;
+
+// The Rust value of a `HOST` object: a `Value::Native`.
 struct Owned(Value);
 
 impl Host for Owned {
@@ -53,7 +60,8 @@ pub struct Objects {
     mode: HeapMode,
     // The objects of string literals, by the address of the module's text.
     literals: HashMap<*const u8, Ref>,
-    empty: Option<Ref>,
+    // The texts of one byte or none, 0 until used: `short[c]` for the ASCII character `c`, then "".
+    short: Box<[u64; EMPTY + 1]>,
     // Safe points passed (tests).
     points: u64,
 }
@@ -71,7 +79,7 @@ impl Objects {
             shapes,
             mode,
             literals: HashMap::new(),
-            empty: None,
+            short: Box::new([0; EMPTY + 1]),
             points: 0,
         })
     }
@@ -101,7 +109,7 @@ impl Objects {
             }
         }
         let mut frames = Some(frames);
-        let (literals, empty) = (&self.literals, self.empty);
+        let (literals, short) = (&self.literals, &self.short);
         let mut roots = |see: &mut dyn FnMut(Ref)| {
             for f in frames.take().into_iter().flatten() {
                 for v in f.slots.iter().chain(&f.regs) {
@@ -110,7 +118,8 @@ impl Objects {
                     }
                 }
             }
-            literals.values().chain(&empty).for_each(|r| see(*r));
+            literals.values().for_each(|r| see(*r));
+            short.iter().filter(|r| **r != 0).for_each(|r| see(Ref(*r)));
         };
         if self.mode == HeapMode::Busy {
             self.heap.creep(&mut roots, words);
@@ -175,21 +184,15 @@ impl Objects {
                 if let Some(r) = self.literals.get(&at) {
                     return Ok(Value::Obj(*r));
                 }
-                let r = self.own(Value::Str(text.clone()));
+                let r = self.text(text, "", *span)?;
                 // Every empty text may have the same address.
                 if !text.is_empty() {
                     self.literals.insert(at, r);
                 }
                 Ok(Value::Obj(r))
             }
-            Inst::StrOp { op, a, b, span, .. } => {
-                let v = m.str_binary(*op, self.shallow(get(*a)), self.shallow(get(*b)), *span)?;
-                self.import(v, *span)
-            }
-            Inst::DynOp { op, a, b, span, .. } => {
-                let v = self.dyn_op(m, *op, get(*a), get(*b), *span)?;
-                self.import(v, *span)
-            }
+            Inst::StrOp { op, a, b, span, .. } => self.text_op(m, *op, &get(*a), &get(*b), *span),
+            Inst::DynOp { op, a, b, span, .. } => self.dyn_op(m, *op, get(*a), get(*b), *span),
             Inst::Cast { ty, src, span, .. } => {
                 let v = get(*src);
                 let v = m.cast_from(self.dyn_type(&v), *ty, self.shallow(v), *span)?;
@@ -287,9 +290,12 @@ impl Objects {
                 span,
                 ..
             } => {
-                let args = all(args).into_iter().map(|v| self.export(v)).collect();
-                let v = m.str_method(name, self.shallow(get(*recv)), args, *span)?;
-                self.import(v, *span)
+                let recv = get(*recv);
+                let s = as_text(&recv).ok_or_else(|| internal(*span))?;
+                let arg = |i: usize| args.get(i).map_or(Arg::Other, |r| self.text_arg(&get(*r)));
+                let args = [arg(0), arg(1)];
+                let made = m.text_method(name, s, &args, *span)?;
+                self.object_of(m, made, *span)
             }
             Inst::NewNative { ty, args, span, .. } => {
                 let v = m.new_native(*ty, all(args), *span)?;
@@ -304,8 +310,14 @@ impl Objects {
             } => self.native_method(m, name, get(*recv), all(args), *span),
             Inst::Len { src, span, .. } => {
                 let v = get(*src);
-                match self.array(&v) {
-                    Some((_, len, _)) => Ok(Value::Int(len as i64)),
+                if let Some((_, len, _)) = self.array(&v) {
+                    return Ok(Value::Int(len as i64));
+                }
+                match as_text(&v) {
+                    Some(s) => {
+                        let made = m.text_method("length", s, &[], *span)?;
+                        self.object_of(m, made, *span)
+                    }
                     None => m.len(self.shallow(v), *span),
                 }
             }
@@ -324,6 +336,9 @@ impl Objects {
                 if x == y {
                     return Ok(Value::Bool(*op == BinOp::Same));
                 }
+                if let (Some(s), Some(t)) = (as_text(&a), as_text(&b)) {
+                    return Ok(Value::Bool((s == t) == (*op == BinOp::Same)));
+                }
                 if self.owned(*x).is_some() {
                     return Ok(machine::same(*op, &self.shallow(a), &self.shallow(b)));
                 }
@@ -336,11 +351,18 @@ impl Objects {
                 Ok(Value::Bool(same == (*op == BinOp::Same)))
             }
             Inst::Print { fmt, args, span } => {
-                let vals = all(args).into_iter().map(|v| self.shallow(v)).collect();
-                m.print(&formats[*fmt as usize], vals, *span)
+                let mut args = args.iter().map(|r| get(*r));
+                let mut next = || {
+                    let v = args.next();
+                    match v.as_ref().and_then(as_text) {
+                        Some(s) => Ok(OutPiece::Text(s.to_string())),
+                        None => machine::out_piece(v.as_ref(), *span),
+                    }
+                };
+                m.print_with(&formats[*fmt as usize], &mut next, *span)
             }
             Inst::HostText { src, span } => {
-                if let Value::Str(s) = self.shallow(get(*src)) {
+                if let Some(s) = as_text(&get(*src)) {
                     m.charge_text(s.len(), *span)?;
                 }
                 Ok(Value::Unit)
@@ -348,12 +370,23 @@ impl Objects {
             Inst::StdCall {
                 name, args, span, ..
             } => {
+                let host = name.strip_prefix("std.").and_then(|n| n.split_once('.'));
+                let (module, function) = host.ok_or_else(|| internal(*span))?;
+                if module != "json" {
+                    let vals = args.iter().map(|(a, _)| {
+                        let v = get(*a);
+                        match as_text(&v) {
+                            Some(s) => Ok(HostValue::Str(s.to_string())),
+                            None => machine::host_value(v, *span),
+                        }
+                    });
+                    let made = m.std_host(module, function, vals.collect::<R<_>>()?, *span)?;
+                    return self.object_of(m, made, *span);
+                }
                 let vals = args.iter().map(|(a, _)| self.export(get(*a))).collect();
                 let before = m.taken;
-                let v = m.std_call(name, vals, *span)?;
-                if name.starts_with("std.json.") {
-                    self.took(m.taken.wrapping_sub(before));
-                }
+                let v = m.json_fn(function, vals, *span)?;
+                self.took(m.taken.wrapping_sub(before));
                 self.import(v, *span)
             }
             _ => Err(internal(Span::default())),
@@ -365,13 +398,108 @@ impl Objects {
         self.type_of(v).map(|(t, _)| t)
     }
 
-    fn dyn_op(&self, m: &mut Machine, op: BinOp, l: Value, r: Value, at: Span) -> R<Value> {
-        let (l, r) = (self.shallow(l), self.shallow(r));
-        if matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)) {
-            m.str_binary(op, l, r, at)
+    fn dyn_op(&mut self, m: &mut Machine, op: BinOp, l: Value, r: Value, at: Span) -> R<Value> {
+        if as_text(&l).is_some() || as_text(&r).is_some() {
+            self.text_op(m, op, &l, &r, at)
         } else {
             machine::binary(op, l, r, at)
         }
+    }
+
+    // `op` of two values of which one is a text at least.
+    fn text_op(&mut self, m: &mut Machine, op: BinOp, l: &Value, r: &Value, at: Span) -> R<Value> {
+        let text = |v| match as_text(v) {
+            Some(s) => Ok(Cow::Borrowed(s)),
+            None => machine::concat_text(v, at),
+        };
+        let made = m.text_binary(op, text(l)?, text(r)?, at)?;
+        self.object_of(m, made, at)
+    }
+
+    fn text_arg(&self, v: &Value) -> Arg<'static> {
+        match v {
+            Value::Int(n) => Arg::Int(*n),
+            _ => match (as_text(v), self.array(v)) {
+                (Some(s), _) => Arg::Text(s),
+                (None, Some((Kind::Ref, len, at))) => {
+                    // SAFETY: the elements of a live array of references.
+                    let part = |i| unsafe { load(Kind::Ref, at + 8 * i) };
+                    Arg::Texts((0..len).filter_map(|i| as_text(&part(i))).collect())
+                }
+                _ => Arg::Other,
+            },
+        }
+    }
+
+    // `made` as an object of the heap, like `Machine::value_of`.
+    fn object_of(&mut self, m: &mut Machine, made: Made, span: Span) -> R<Value> {
+        let (ty, tag, v) = match made {
+            Made::Plain(v) => return Ok(v),
+            Made::Text(s) => return Ok(Value::Obj(self.text(&s, "", span)?)),
+            Made::Both(a, b) => return Ok(Value::Obj(self.text(&a, &b, span)?)),
+            Made::Texts(n, parts) => return self.texts(n, parts, span),
+            Made::List(parts) => {
+                return self.texts(parts.len(), parts.iter().map(|s| &**s), span);
+            }
+            Made::Maybe(s) => {
+                let (ty, tag) = m.text_option(s.is_some(), span)?;
+                (ty, tag, s.map(Err))
+            }
+            Made::Parsed(ty, v) => (ty, m.parsed_tag(ty, v.is_ok(), span)?, Some(v)),
+        };
+        let v = match v {
+            Some(Ok(v)) => Some(v),
+            Some(Err(s)) => Some(Value::Obj(self.text(&s, "", span)?)),
+            None => None,
+        };
+        let vals: Vec<Value> = v.into_iter().collect();
+        m.charge_struct(vals.len(), span)?;
+        self.object(ty, tag, vals, span)
+    }
+
+    // A `String[]` of `n` parts.
+    fn texts<'t>(
+        &mut self,
+        n: usize,
+        parts: impl Iterator<Item = &'t str>,
+        span: Span,
+    ) -> R<Value> {
+        let (r, kind) = self.new_array(Ty::String, n, span)?;
+        for (i, p) in parts.enumerate().take(n) {
+            let v = Value::Obj(self.text(p, "", span)?);
+            // SAFETY: `i` is below the length of the array just made.
+            unsafe { put(kind, r.0 as usize + HEADER + i * kind.size(), v, span)? };
+        }
+        Ok(Value::Obj(r))
+    }
+
+    // The text `a` followed by `b`.
+    fn text(&mut self, a: &str, b: &str, span: Span) -> R<Ref> {
+        let n = a.len() + b.len();
+        let short = match n {
+            0 => Some(EMPTY),
+            // One byte of UTF-8 is an ASCII character.
+            1 => a.bytes().chain(b.bytes()).next().map(usize::from),
+            _ => None,
+        };
+        if let Some(r) = short.map(|k| self.short[k]).filter(|r| *r != 0) {
+            return Ok(Ref(r));
+        }
+        let Ok(len) = u32::try_from(n) else {
+            let text = msg::step_limit(machine::NO_BUDGET_WORK);
+            return Err(Diagnostic::new(Code::StepLimit, span, text));
+        };
+        let r = self.heap.alloc(TEXT, len, n);
+        // SAFETY: the object just made has room for `n` bytes after its header.
+        unsafe {
+            let to = (r.0 as usize + HEADER) as *mut u8;
+            std::ptr::copy_nonoverlapping(a.as_ptr(), to, a.len());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), to.add(a.len()), b.len());
+        }
+        if let Some(k) = short {
+            self.short[k] = r.0;
+        }
+        Ok(r)
     }
 
     fn native_method(
@@ -429,8 +557,7 @@ impl Objects {
             Some(op) => {
                 m.charge(1, span)?;
                 let old = unsafe { load(kind, at) };
-                let v = self.dyn_op(m, op, old, v, span)?;
-                self.import(v, span)?
+                self.dyn_op(m, op, old, v, span)?
             }
         };
         if kind == Kind::Ref {
@@ -456,7 +583,7 @@ impl Objects {
         for i in 0..n {
             let v = match elem {
                 Ty::Array(_) if !rest.is_empty() => self.build(m, elem, rest, span)?,
-                Ty::String => Value::Obj(self.empty_text()),
+                Ty::String => Value::Obj(self.text("", "", span)?),
                 _ => {
                     let v = m.default_value(elem, span)?;
                     self.import(v, span)?
@@ -466,17 +593,6 @@ impl Objects {
             unsafe { put(kind, r.0 as usize + HEADER + i * kind.size(), v, span)? };
         }
         Ok(Value::Obj(r))
-    }
-
-    fn empty_text(&mut self) -> Ref {
-        match self.empty {
-            Some(r) => r,
-            None => {
-                let r = self.own(Value::Str(Rc::from("")));
-                self.empty = Some(r);
-                r
-            }
-        }
     }
 
     // An array of `n` zeros.
@@ -520,11 +636,7 @@ impl Objects {
     }
 
     fn own(&mut self, v: Value) -> Ref {
-        let outside = match &v {
-            Value::Str(s) => s.len() + 16,
-            _ => 96,
-        };
-        self.heap.alloc_host(HOST, Box::new(Owned(v)), outside)
+        self.heap.alloc_host(HOST, Box::new(Owned(v)), 96)
     }
 
     // The Rust value `r` owns, if it owns one.
@@ -566,7 +678,7 @@ impl Objects {
         Ok((*r, *slot.ok_or_else(|| internal(span))?))
     }
 
-    // The value a text or built-in object owns; anything else as it is.
+    // The value a built-in object owns; anything else as it is.
     fn shallow(&self, v: Value) -> Value {
         match &v {
             Value::Obj(r) => self.owned(*r).cloned().unwrap_or(v),
@@ -574,13 +686,22 @@ impl Objects {
         }
     }
 
+    // `r` as a value of the other engines, unless it may hold objects.
+    fn closed(&self, r: Ref) -> Option<Value> {
+        if let Some(s) = as_text(&Value::Obj(r)) {
+            return Some(Value::Str(Rc::from(s)));
+        }
+        match self.owned(r) {
+            Some(Value::Native(n)) if n.holds_values() => None,
+            v => v.cloned(),
+        }
+    }
+
     /// `v` made of the values of the other engines: a copy, with the same sharing.
     pub fn export(&self, v: Value) -> Value {
         let Value::Obj(root) = v else { return v };
-        match self.owned(root) {
-            Some(Value::Native(n)) if n.holds_values() => {}
-            Some(v) => return v.clone(),
-            None => {}
+        if let Some(v) = self.closed(root) {
+            return v;
         }
         // Everything that can be changed is made first and filled last, so it may be in a cycle.
         // Enum values cannot be in one of their own.
@@ -593,10 +714,13 @@ impl Objects {
             if done.contains_key(&r) {
                 continue;
             }
+            if let Some(v) = self.closed(r) {
+                done.insert(r, v);
+                continue;
+            }
             let shell = match self.owned(r) {
-                Some(Value::Native(n)) if n.holds_values() => Value::Native(Rc::new(n.shell())),
-                Some(v) => v.clone(),
-                None => match self.type_of(&Value::Obj(r)) {
+                Some(Value::Native(n)) => Value::Native(Rc::new(n.shell())),
+                _ => match self.type_of(&Value::Obj(r)) {
                     Some((Ty::Struct(ty), _)) => Value::Struct(Rc::new(StructVal {
                         ty,
                         fields: Default::default(),
@@ -713,8 +837,8 @@ impl Objects {
     /// in it that are objects already stay.
     pub fn import(&mut self, v: Value, span: Span) -> R<Value> {
         Ok(match v {
-            Value::Str(s) if s.is_empty() => Value::Obj(self.empty_text()),
-            Value::Str(_) | Value::Native(_) => Value::Obj(self.own(v)),
+            Value::Str(s) => Value::Obj(self.text(&s, "", span)?),
+            Value::Native(_) => Value::Obj(self.own(v)),
             Value::Struct(s) => {
                 let vals = s.fields.borrow().clone();
                 let vals = self.import_all(vals, span)?;
@@ -773,7 +897,7 @@ pub fn to_word(o: &Objects, layouts: &Layouts, v: Value, t: IrTy) -> Option<u64>
         (Value::Obj(r), _) => {
             let is = |want: Ty| o.dyn_type(&v).is_some_and(|t| layouts.is_type(t, want));
             let ok = match want {
-                IrTy::Str => matches!(o.owned(*r), Some(Value::Str(_))),
+                IrTy::Str => as_text(&v).is_some(),
                 IrTy::Native(_) => matches!(o.owned(*r), Some(Value::Native(_))),
                 IrTy::Array(id) => {
                     let elem = Ty::Array(id).elem().and_then(Kind::of);
@@ -800,6 +924,19 @@ pub fn from_word(w: u64, t: IrTy) -> Value {
         IrTy::Unit => Value::Unit,
         _ if w == 0 => Value::Unit,
         _ => Value::Obj(Ref(w)),
+    }
+}
+
+// The text `v` is, if it is one. It stays where it is as long as something refers to it, and what
+// an instruction reads stays until the next safe point, whatever the instruction allocates.
+fn as_text<'a>(v: &Value) -> Option<&'a str> {
+    let Value::Obj(r) = v else { return None };
+    // SAFETY: a live object; `Objects::text` wrote as many bytes of UTF-8 as its header says.
+    unsafe {
+        let (shape, len) = Heap::header(*r);
+        let at = (r.0 as usize + HEADER) as *const u8;
+        let bytes = || std::slice::from_raw_parts(at, len as usize);
+        (shape == TEXT).then(|| std::str::from_utf8_unchecked(bytes()))
     }
 }
 

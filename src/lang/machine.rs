@@ -3,6 +3,7 @@
 // the resource budgets. Every operation takes values that are already evaluated, so the two
 // engines charge budgets, record operations and report runtime errors through the same code.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use qxide::{Circuit, Qubit};
@@ -33,6 +34,23 @@ pub const STR_BYTE_STEPS: u64 = 8;
 pub const NO_BUDGET_WORK: u64 = 1 << 36;
 
 pub type R<T> = Result<T, Diagnostic>;
+
+/// What an operation on text made, before the heap it is for keeps it (`Machine::value_of`,
+/// `Objects::object_of`).
+pub enum Made<'a> {
+    // A number, a `boolean` or nothing.
+    Plain(Value),
+    Text(Cow<'a, str>),
+    // One after the other.
+    Both(Cow<'a, str>, Cow<'a, str>),
+    // This many, already charged: a `String[]`.
+    Texts(usize, Box<dyn Iterator<Item = &'a str> + 'a>),
+    List(Vec<String>),
+    // An `Option<String>`.
+    Maybe(Option<String>),
+    // `Ok(v)` or `Err(text)` of this `Result` instance.
+    Parsed(Ty, Result<Value, String>),
+}
 
 // Java-style widening of an `int` into a `double` slot.
 pub fn coerce(v: Value, ty: Ty) -> Value {
@@ -392,29 +410,73 @@ impl<'h> Machine<'h> {
         Ok(Value::Str(text.into()))
     }
 
-    // `String` `+` (either side a `String`), `==` and `!=`, charged by the text they touch.
+    // `text_binary` on the values of the reference counted heap.
     pub fn str_binary(&mut self, op: BinOp, l: Value, r: Value, at: Span) -> R<Value> {
+        let made = self.text_binary(op, concat_text(&l, at)?, concat_text(&r, at)?, at)?;
+        self.value_of(made, at)
+    }
+
+    /// `String` `+` (either side a `String`), `==` and `!=`, charged by the text they touch.
+    pub fn text_binary<'a>(
+        &mut self,
+        op: BinOp,
+        a: Cow<'a, str>,
+        b: Cow<'a, str>,
+        at: Span,
+    ) -> R<Made<'a>> {
         match op {
             BinOp::Add => {
-                let (a, b) = (concat_text(&l, at)?, concat_text(&r, at)?);
                 self.charge_text(a.len() + b.len(), at)?;
-                let mut text = String::with_capacity(a.len() + b.len());
-                text.push_str(&a);
-                text.push_str(&b);
-                Ok(Value::Str(text.into()))
+                Ok(Made::Both(a, b))
             }
             BinOp::Eq | BinOp::Ne => {
-                let (Value::Str(a), Value::Str(b)) = (&l, &r) else {
-                    return Err(internal(at));
-                };
                 self.charge_text(a.len().min(b.len()), at)?;
-                Ok(Value::Bool((a == b) == (op == BinOp::Eq)))
+                Ok(Made::Plain(Value::Bool((a == b) == (op == BinOp::Eq))))
             }
             _ => Err(internal(at)),
         }
     }
 
-    // Counts one circuit operation before it is recorded, with an upper bound of its QASM line.
+    /// `made` as a value of the reference counted heap.
+    pub fn value_of(&mut self, made: Made, span: Span) -> R<Value> {
+        let text = |s: &str| Value::Str(Rc::from(s));
+        Ok(match made {
+            Made::Plain(v) => v,
+            Made::Text(s) => text(&s),
+            Made::Both(a, b) => {
+                let mut s = String::with_capacity(a.len() + b.len());
+                s.push_str(&a);
+                s.push_str(&b);
+                text(&s)
+            }
+            Made::Texts(_, parts) => self.texts(parts),
+            Made::List(parts) => self.texts(parts.iter()),
+            Made::Maybe(s) => {
+                let (ty, tag) = self.text_option(s.is_some(), span)?;
+                let s = s.map(|s| text(&s));
+                self.new_enum(ty, tag, s.into_iter().collect(), span)?
+            }
+            Made::Parsed(ty, v) => {
+                let tag = self.parsed_tag(ty, v.is_ok(), span)?;
+                let v = v.unwrap_or_else(|e| text(&e));
+                self.new_enum(ty, tag, vec![v], span)?
+            }
+        })
+    }
+
+    /// `Option<String>` and the tag of its `Some` or `None`.
+    pub fn text_option(&self, some: bool, span: Span) -> R<(Ty, u32)> {
+        let ty = Ty::instance(Ty::enum_named("Option"), &[Ty::String]);
+        let tag = self.layouts.variant(ty, if some { "Some" } else { "None" });
+        Ok((ty, tag.ok_or_else(|| internal(span))?.0))
+    }
+
+    /// The tag of `Ok` or `Err` of the `Result` instance `ty`.
+    pub fn parsed_tag(&self, ty: Ty, ok: bool, span: Span) -> R<u32> {
+        let tag = self.layouts.variant(ty, if ok { "Ok" } else { "Err" });
+        Ok(tag.ok_or_else(|| internal(span))?.0)
+    }
+
     fn record(&mut self, op: Rec, at: Span) -> R<()> {
         self.ops += 1;
         if self.ops > self.limits.max_ops {
@@ -627,21 +689,21 @@ impl<'h> Machine<'h> {
     }
 
     pub fn print(&mut self, pieces: &[FmtPiece], values: Vec<Value>, span: Span) -> R<Value> {
-        let mut values = values.into_iter();
+        let mut values = values.iter();
+        self.print_with(pieces, &mut || out_piece(values.next(), span), span)
+    }
+
+    /// `println`, with `next` giving what fills the next hole.
+    pub fn print_with(
+        &mut self,
+        pieces: &[FmtPiece],
+        next: &mut dyn FnMut() -> R<OutPiece>,
+        span: Span,
+    ) -> R<Value> {
         for p in pieces {
             let piece = match p {
                 FmtPiece::Lit(s) => OutPiece::Text(s.clone()),
-                FmtPiece::Hole => match values.next() {
-                    Some(Value::Int(n)) => OutPiece::Text(n.to_string()),
-                    Some(Value::Double(v)) => OutPiece::Text(format!("{v:?}")),
-                    Some(Value::Bool(b)) => OutPiece::Text(b.to_string()),
-                    // `emit` charges the copy to the output budget.
-                    Some(Value::Str(s)) => OutPiece::Text(s.to_string()),
-                    Some(Value::Bit(b)) => OutPiece::Bit(b),
-                    Some(Value::Bits(v)) => OutPiece::Bits(v, BitsFmt::Array),
-                    Some(Value::ShotView(fmt, v)) => OutPiece::Bits(v, fmt),
-                    _ => return Err(internal(span)),
-                },
+                FmtPiece::Hole => next()?,
             };
             self.emit(piece, span)?;
         }
@@ -735,20 +797,24 @@ impl<'h> Machine<'h> {
             .into_iter()
             .map(|v| host_value(v, span))
             .collect::<R<Vec<HostValue>>>()?;
+        let made = self.std_host(module, function, vals, span)?;
+        self.value_of(made, span)
+    }
+
+    /// A std function that takes no `Json`.
+    pub fn std_host(
+        &mut self,
+        module: &str,
+        function: &str,
+        vals: Vec<HostValue>,
+        span: Span,
+    ) -> R<Made<'static>> {
         // Pure modules run here, never through the host.
         let result = if module == "path" {
-            let out = super::pure::path(function, &vals, span)?;
-            if let HostValue::Str(s) = &out {
-                self.charge_text(s.len(), span)?;
-            }
-            return Ok(match out {
-                HostValue::Str(s) => Value::Str(s.into()),
-                HostValue::Bool(b) => Value::Bool(b),
-                _ => return Err(internal(span)),
-            });
+            super::pure::path(function, &vals, span).map(Ok)?
         } else if module == "test" {
             super::pure::assertion(function, &vals, span)?;
-            return Ok(Value::Unit);
+            Ok(HostValue::Unit)
         } else if super::pure::is_pure_module(module) {
             Ok(super::pure::math(function, &vals, span)?)
         } else {
@@ -766,43 +832,32 @@ impl<'h> Machine<'h> {
                 Ok(HostValue::Unit) => None,
                 Ok(HostValue::Str(s)) => {
                     self.charge_text(s.len(), span)?;
-                    Some(Value::Str(s.into()))
+                    Some(s)
                 }
                 Ok(_) => return Err(internal(span)),
                 Err(e) => return Err(std_error(e, span)),
             };
-            return self.option_string(some, span);
+            return Ok(Made::Maybe(some));
         }
-        match result {
-            Ok(HostValue::Unit) => Ok(Value::Unit),
-            Ok(HostValue::Int(n)) => Ok(Value::Int(n)),
-            Ok(HostValue::Double(v)) => Ok(Value::Double(v)),
-            Ok(HostValue::Bool(b)) => Ok(Value::Bool(b)),
+        Ok(match result {
+            Ok(HostValue::Unit) => Made::Plain(Value::Unit),
+            Ok(HostValue::Int(n)) => Made::Plain(Value::Int(n)),
+            Ok(HostValue::Double(v)) => Made::Plain(Value::Double(v)),
+            Ok(HostValue::Bool(b)) => Made::Plain(Value::Bool(b)),
             // Hosts cap what they read (16 MiB for `std.fs` and `std.http`); the program pays for
             // bringing it in like for text it builds itself.
             Ok(HostValue::Str(s)) => {
                 self.charge_text(s.len(), span)?;
-                Ok(Value::Str(s.into()))
+                Made::Text(Cow::Owned(s))
             }
             // `std.fs.list`: a new `String[]`, charged like `split`.
             Ok(HostValue::Texts(parts)) => {
                 let bytes = parts.iter().map(String::len).sum();
                 self.charge_texts(parts.len(), bytes, span)?;
-                Ok(self.texts(parts.iter()))
+                Made::List(parts)
             }
-            Err(e) => Err(std_error(e, span)),
-        }
-    }
-
-    // `Option.Some(text)` or `Option.None` of the prelude's `Option<String>`.
-    fn option_string(&mut self, v: Option<Value>, span: Span) -> R<Value> {
-        let ty = Ty::instance(Ty::enum_named("Option"), &[Ty::String]);
-        let variant = if v.is_some() { "Some" } else { "None" };
-        let (tag, _) = self
-            .layouts()
-            .variant(ty, variant)
-            .ok_or_else(|| internal(span))?;
-        self.new_enum(ty, tag, v.into_iter().collect(), span)
+            Err(e) => return Err(std_error(e, span)),
+        })
     }
 
     /// The `String[] args` of `main`: the arguments the host was given (`qxide run f.qx -- a b`),
@@ -881,6 +936,21 @@ impl<'h> Machine<'h> {
         }
         out.try_into().map_err(|_| internal(at))
     }
+}
+
+/// What `println` prints for `v`.
+pub fn out_piece(v: Option<&Value>, span: Span) -> R<OutPiece> {
+    Ok(match v {
+        Some(Value::Int(n)) => OutPiece::Text(n.to_string()),
+        Some(Value::Double(v)) => OutPiece::Text(format!("{v:?}")),
+        Some(Value::Bool(b)) => OutPiece::Text(b.to_string()),
+        // `emit` charges the copy to the output budget.
+        Some(Value::Str(s)) => OutPiece::Text(s.to_string()),
+        Some(Value::Bit(b)) => OutPiece::Bit(*b),
+        Some(Value::Bits(v)) => OutPiece::Bits(v.clone(), BitsFmt::Array),
+        Some(Value::ShotView(fmt, v)) => OutPiece::Bits(v.clone(), *fmt),
+        _ => return Err(internal(span)),
+    })
 }
 
 /// A build-time value as a std function receives it (`std_arg` without the text charge).
@@ -1094,8 +1164,7 @@ fn int_in(num: Num, op: Arith, (a, b): (i64, i64), at: Span) -> R<i64> {
 }
 
 // The text of a build-time value in `String` concatenation, spelled like `println` prints it.
-fn concat_text(v: &Value, at: Span) -> R<std::borrow::Cow<'_, str>> {
-    use std::borrow::Cow;
+pub fn concat_text(v: &Value, at: Span) -> R<Cow<'_, str>> {
     Ok(match v {
         Value::Int(n) => Cow::Owned(n.to_string()),
         Value::Double(v) => Cow::Owned(format!("{v:?}")),

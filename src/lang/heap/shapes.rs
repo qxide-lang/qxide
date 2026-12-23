@@ -81,7 +81,7 @@ pub struct Object {
     pub slots: Vec<Slot>,
 }
 
-#[allow(dead_code)] // For native code (docs/design/heap.md).
+/// A `String`: UTF-8, as many bytes as the header says.
 pub const TEXT: ShapeId = 1;
 /// A `List`: its length, then the address of the array of its elements.
 #[allow(dead_code)] // For native code (docs/design/heap.md).

@@ -111,6 +111,53 @@ void main() {
         );
 }
 
+// Expected texts, not a comparison: the engines share the code for texts. Lengths and places count
+// characters, and an object holds bytes.
+#[test]
+fn texts_of_any_length_and_alphabet() {
+    all_modes(
+        r#"import std.path;
+enum Kind { Odd(String s), Even }
+Kind kind(String s) { if s.length() % 2 == 1 { return Kind.Odd(s); } return Kind.Even; }
+String show(Result<long, String> r) { match r { Ok(n) => { return "ok " + n; } Err(e) => { return "no " + e; } } }
+void main() {
+    String s = "가나" + "é" + "x🙂" + "";
+    String all = "";
+    for i in 0..s.length() { all = all + s.charAt(i) + "."; }
+    println("{} {} {} {}", all, s.length(), len(s), s.indexOf("x"));
+    println("{} {} [{}] {}", s.substring(1, 4), s.substring(5, 5) == "", s.substring(2, 3), "abc".substring(1, 2));
+    String[] parts = "a,,나무,b".split(",");
+    println("{} {} {}", len(parts), "-".join(parts), parts[1] == "");
+    println("{} {} {}", "|".join(s.chars()), "|".join(" 한 글\tx ".splitWhitespace()), "|".join("a\r\n\nb".lines()));
+    println("{} {} {}", s.toUpperCase(), "ß".toUpperCase(), "가a가".replace("가", "bc"));
+    println("{} {} {}", "é".repeat(3), show("12".tryParseInt()), show("나".tryParseInt()));
+    println("{} {} {} {}", 1 + "a", "a" + 1.5, "a" + true, path.fileName("x/가.qx"));
+    String[] none = new String[3]; none[1] = none[1] + "z"; none[2] += "가" + 1;
+    println("[{}] [{}] [{}]", none[0], none[1], none[2]);
+    Map<String, String> m = new Map<String, String>();
+    for w in "가 a 가 b a 가".split(" ") { m.put(w, m.getOrDefault(w, "") + "1"); }
+    println("{} {} {}", "|".join(m.keys()), "|".join(m.values()), m.containsKey("b" + ""));
+    match kind("가" + "나" + "다") { Odd(t) => { println("{}", t); } Even => { println("even"); } }
+    int big = 0; for i in 0..200 { String t = "가".repeat(i * 20); big += t.length() + t.trim().length(); }
+    println("{}", big);
+}"#,
+        &[
+            "가.나.é.x.🙂. 5 5 3",
+            "나éx true [é] b",
+            "4 a--나무-b true",
+            "가|나|é|x|🙂 한|글|x a||b",
+            "가나ÉX🙂 SS bcabc",
+            "ééé ok 12 no cannot parse `나` as `long`",
+            "1a a1.5 atrue 가.qx",
+            "[] [z] [가1]",
+            "가|a|b 111|11|1 true",
+            "가나다",
+            "796000",
+        ]
+        .join("\\n"),
+    );
+}
+
 #[test]
 fn what_a_returned_call_used_is_gone() {
     all_modes(
