@@ -6,10 +6,12 @@ use qxide::Circuit;
 
 use super::super::ast::Ty;
 use super::super::diag::{Code, Diagnostic, Span};
+use super::super::features::{self, HeapMode};
 use super::super::interp::{Elaborated, Value};
 use super::super::machine::{self, coerce, internal, Machine, R};
 use super::super::stdlib::Host;
 use super::super::{msg, Limits};
+use super::objects::{self, Objects};
 use super::*;
 
 /// Runs the function `name` of a lowered module once with `args`.
@@ -46,11 +48,19 @@ pub fn run_with(
         .index
         .get(name)
         .ok_or_else(|| internal(Span::default()))?;
+    let objects = match features::heap() {
+        HeapMode::Off => None,
+        mode => Some(Objects::new(&module.layouts, mode).ok_or_else(|| internal(Span::default()))?),
+    };
+    // Native code would read objects of the traced heap as reference counted values.
+    let native = native.filter(|_| objects.is_none());
     let mut x = Exec {
         module,
         m: Machine::new(host, limits, module.layouts.clone()),
         free: vec![Vec::new(); module.funcs.len()],
         native,
+        objects,
+        frames: Vec::new(),
     };
     let mut c = Circuit::new();
     let span = module.funcs[id as usize].span;
@@ -60,7 +70,17 @@ pub fn run_with(
     } else {
         args
     };
-    let ret = x.call(&mut c, id, args, span)?;
+    let args = match &mut x.objects {
+        Some(o) => args
+            .into_iter()
+            .map(|v| o.import(v, span))
+            .collect::<R<_>>()?,
+        None => args,
+    };
+    let mut ret = x.call(&mut c, id, args, span)?;
+    if let Some(o) = &x.objects {
+        ret = o.export(ret);
+    }
     Ok((x.m.finish(c), ret))
 }
 
@@ -71,12 +91,15 @@ struct Exec<'m, 'h, 'n> {
     // Frames of returned calls, per function, reused as they are: lowering writes every register
     // and slot before reading it, so a call costs no work in proportion to the function's size.
     free: Vec<Vec<Frame>>,
+    // The traced heap, if the run uses it, and the frames of the calls below the running one.
+    objects: Option<Objects>,
+    frames: Vec<Frame>,
 }
 
-#[derive(Clone)]
-struct Frame {
-    slots: Vec<Value>,
-    regs: Vec<Value>,
+#[derive(Clone, Default)]
+pub struct Frame {
+    pub slots: Vec<Value>,
+    pub regs: Vec<Value>,
 }
 
 enum Exit {
@@ -135,11 +158,17 @@ impl<'m> Exec<'m, '_, '_> {
         for (i, (v, ty)) in args.into_iter().zip(&f.param_tys).enumerate() {
             fr.slots[i] = coerce(v, *ty);
         }
+        self.safe_point(&fr);
         let exit = if f.host {
             Err(internal(at))
         } else {
             self.run(c, f, &mut fr, 0)
         };
+        if self.objects.is_some() {
+            // Nothing keeps what an unused frame refers to.
+            fr.slots.fill(Value::Unit);
+            fr.regs.fill(Value::Unit);
+        }
         self.free[id as usize].push(fr);
         self.m.leave_call();
         match exit? {
@@ -149,10 +178,38 @@ impl<'m> Exec<'m, '_, '_> {
         }
     }
 
+    // Where the traced heap may collect: `fr` is the running frame, and no reference is held
+    // outside of the frames.
+    #[inline]
+    fn safe_point(&mut self, fr: &Frame) {
+        if let Some(o) = &mut self.objects {
+            o.safe_point(self.frames.iter().chain([fr]));
+        }
+    }
+
+    // `call` from the frame `fr`, which the traced heap finds in `frames` meanwhile.
+    fn call_from(
+        &mut self,
+        c: &mut Circuit,
+        fr: &mut Frame,
+        id: FuncId,
+        args: Vec<Value>,
+        at: Span,
+    ) -> R<Value> {
+        if self.objects.is_none() {
+            return self.call(c, id, args, at);
+        }
+        self.frames.push(std::mem::take(fr));
+        let r = self.call(c, id, args, at);
+        *fr = self.frames.pop().ok_or_else(|| internal(at))?;
+        r
+    }
+
     fn run(&mut self, c: &mut Circuit, f: &'m Func, fr: &mut Frame, entry: BlockId) -> R<Exit> {
         let mut b = entry as usize;
         loop {
             let blk = &f.blocks[b];
+            let from = b;
             for i in &blk.insts {
                 self.inst(c, f, fr, i)?;
             }
@@ -176,13 +233,20 @@ impl<'m> Exec<'m, '_, '_> {
                 }
                 Term::Trap(d) => return Err((**d).clone()),
             }
+            if b <= from {
+                self.safe_point(fr);
+            }
         }
     }
 
     fn inst(&mut self, c: &mut Circuit, f: &'m Func, fr: &mut Frame, i: &'m Inst) -> R<()> {
-        let heap = heap_inst(&mut self.m, i, &|r| fr.get(r));
+        let heap = match &mut self.objects {
+            Some(o) => o.inst(&mut self.m, f, i, &|r| fr.get(r)),
+            None => heap_inst(&mut self.m, i, &|r| fr.get(r)),
+        };
         if let Some(r) = heap {
             if let Some((dst, v)) = r? {
+                debug_assert!(self.objects.is_none() || !objects::foreign(&v), "{i:?}");
                 fr.set(dst, v);
             }
             return Ok(());
@@ -371,7 +435,7 @@ impl<'m> Exec<'m, '_, '_> {
                 let module: &'m Module = self.module;
                 let callee = &module.funcs[*func as usize];
                 self.m.check_aliasing(&vals, &callee.name, *span)?;
-                let v = self.call(c, *func, vals, *span)?;
+                let v = self.call_from(c, fr, *func, vals, *span)?;
                 fr.set(*dst, v);
             }
             Inst::CallDyn {
@@ -384,14 +448,17 @@ impl<'m> Exec<'m, '_, '_> {
                 let module: &'m Module = self.module;
                 let func = vals
                     .first()
-                    .and_then(super::super::interp::dyn_type)
+                    .and_then(|v| match &self.objects {
+                        Some(o) => o.dyn_type(v),
+                        None => super::super::interp::dyn_type(v),
+                    })
                     .and_then(|t| module.methods.get(&t))
                     .and_then(|ms| ms.get(&**method))
                     .copied()
                     .ok_or_else(|| internal(*span))?;
                 let callee = &module.funcs[func as usize];
                 self.m.check_aliasing(&vals, &callee.name, *span)?;
-                let v = self.call(c, func, vals, *span)?;
+                let v = self.call_from(c, fr, func, vals, *span)?;
                 fr.set(*dst, v);
             }
             // Only native code has these.
@@ -440,7 +507,7 @@ impl<'m> Exec<'m, '_, '_> {
     }
 }
 
-fn int_of(v: Value, at: Span) -> R<i64> {
+pub fn int_of(v: Value, at: Span) -> R<i64> {
     match v {
         Value::Int(n) => Ok(n),
         _ => Err(internal(at)),

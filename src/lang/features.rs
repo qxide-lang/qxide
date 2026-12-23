@@ -153,6 +153,13 @@ pub fn heap() -> HeapMode {
         true => HeapMode::On,
         false => HeapMode::Off,
     };
+    #[cfg(test)]
+    let cli = || match std::env::var("QXIDE_TEST_HEAP").as_deref() {
+        Ok("on") => HeapMode::On,
+        Ok("always") => HeapMode::Always,
+        Ok("busy") => HeapMode::Busy,
+        _ => cli(),
+    };
     HEAP_MODE.with(|h| h.get()).unwrap_or_else(cli)
 }
 

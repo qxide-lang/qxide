@@ -11,7 +11,10 @@ use super::diag::{Diagnostic, Span};
 use super::machine::{Gate1, Rot};
 
 pub mod exec;
+#[cfg(test)]
+mod heap_tests;
 pub mod lower;
+pub mod objects;
 pub mod verify;
 
 #[cfg(test)]

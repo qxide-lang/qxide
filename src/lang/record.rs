@@ -205,13 +205,16 @@ impl Layouts {
 
     /// `v instanceof want`; `null` is nothing.
     pub fn is(&self, v: &Value, want: Ty) -> bool {
-        super::interp::dyn_type(v).is_some_and(|t| {
-            t == want
-                || self
-                    .above
-                    .get(&t)
-                    .is_some_and(|above| above.contains(&want))
-        })
+        super::interp::dyn_type(v).is_some_and(|t| self.is_type(t, want))
+    }
+
+    /// Whether every `t` is a `want`.
+    pub fn is_type(&self, t: Ty, want: Ty) -> bool {
+        t == want
+            || self
+                .above
+                .get(&t)
+                .is_some_and(|above| above.contains(&want))
     }
 
     /// The struct types whose values are a `want`: itself and the classes below it.
@@ -273,7 +276,7 @@ pub(super) fn new_value(ty: TyId, fields: Vec<Value>) -> Value {
 
 impl Machine<'_> {
     // One value slot per field, charged per byte before the struct is built.
-    fn charge_struct(&mut self, n: usize, span: Span) -> R<()> {
+    pub fn charge_struct(&mut self, n: usize, span: Span) -> R<()> {
         let bytes = (n as u64).saturating_mul(std::mem::size_of::<Value>() as u64);
         self.charge_work(bytes.saturating_mul(STR_BYTE_STEPS), span)
     }

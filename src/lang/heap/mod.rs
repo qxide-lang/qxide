@@ -8,7 +8,9 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-mod shapes;
+use super::interp::Value;
+
+pub mod shapes;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +40,11 @@ pub enum Refs {
 /// A Rust value owned by an object: dropped with it.
 pub trait Host {
     fn trace(&self, see: &mut dyn FnMut(Ref));
+
+    /// The value of an object the `ir` engine made (src/lang/ir/objects.rs).
+    fn value(&self) -> Option<&Value> {
+        None
+    }
 }
 
 type HostBox = Box<dyn Host>;
@@ -131,6 +138,8 @@ pub struct Heap {
     // Bytes allocated but not yet paid for with marking.
     debt: usize,
     stress: bool,
+    // Whether freed cells are overwritten.
+    poison: bool,
     pub stats: Stats,
 }
 
@@ -179,13 +188,30 @@ impl Heap {
             marked: 0,
             debt: 0,
             stress,
+            poison: stress,
             stats: Stats::default(),
+        }
+    }
+
+    /// Overwrites freed cells from now on (tests).
+    pub fn poison(&mut self) {
+        self.poison = true;
+    }
+
+    /// Marks one object, or begins a cycle if none is under way: called at every safe point, it
+    /// keeps the heap marking nearly all the time (tests).
+    pub fn creep(&mut self, roots: Roots) {
+        if self.phase == Phase::Marking {
+            self.mark(1);
+        } else {
+            self.since = self.goal;
+            self.collect(roots);
         }
     }
 
     /// Whether the caller should `collect` at its next safe point.
     pub fn due(&self) -> bool {
-        self.stress || (self.phase == Phase::Idle && self.since >= self.goal)
+        self.stress || self.debt >= SLICE || (self.phase == Phase::Idle && self.since >= self.goal)
     }
 
     /// Whether `barrier` has something to do.
@@ -251,13 +277,17 @@ impl Heap {
         }
     }
 
-    /// Begins a cycle. `roots` shows every reference the program holds outside of objects. With
-    /// `stress` the whole cycle runs here.
+    /// Does the marking or sweeping that is owed, and begins a cycle if it is time. `roots` shows
+    /// every reference the program holds outside of objects. With `stress` a whole cycle runs here.
     pub fn collect(&mut self, roots: Roots) {
         if self.stress {
             self.finish();
-        } else if self.phase == Phase::Marking {
-            return;
+        } else {
+            // What `grew` counted: allocating pays for the rest.
+            self.pay(0);
+            if self.phase == Phase::Marking || self.since < self.goal {
+                return;
+            }
         }
         while let Some(b) = self.sweep.pop() {
             self.sweep_block(b);
@@ -285,6 +315,7 @@ impl Heap {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // For the stacks of native code.
     /// The object that `addr` is in, header included.
     pub fn object_at(&self, addr: u64) -> Option<Ref> {
         let a = addr as usize;
@@ -597,7 +628,7 @@ impl Heap {
                             self.drop_host(p);
                         }
                         *s = FREE;
-                        if self.stress {
+                        if self.poison {
                             std::ptr::write_bytes(p as *mut u8, POISON, step);
                         }
                     }

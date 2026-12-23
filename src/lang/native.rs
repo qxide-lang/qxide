@@ -311,6 +311,50 @@ impl fmt::Debug for NativeVal {
 }
 
 impl NativeVal {
+    /// Whether it is a `List` or a `Map`.
+    pub fn holds_values(&self) -> bool {
+        matches!(self.obj, Obj::List(_) | Obj::Map(_))
+    }
+
+    /// Shows the elements of a `List` or the values of a `Map`.
+    pub fn each(&self, see: &mut dyn FnMut(&Value)) {
+        match &self.obj {
+            Obj::List(items) => items.borrow().iter().for_each(see),
+            Obj::Map(m) => m.borrow().live().for_each(|(_, v)| see(v)),
+            Obj::Random(_) | Obj::Json(_) => {}
+        }
+    }
+
+    /// An empty `List` or `Map` of the same type.
+    pub fn shell(&self) -> NativeVal {
+        NativeVal {
+            obj: match &self.obj {
+                Obj::Map(_) => Obj::Map(RefCell::default()),
+                _ => Obj::List(RefCell::default()),
+            },
+            elem: self.elem,
+            key: self.key,
+            opt: self.opt,
+        }
+    }
+
+    /// Fills a `shell` of `from` with its contents, each value changed by `f`.
+    pub fn fill(&self, from: &NativeVal, f: &dyn Fn(Value) -> Value) {
+        match (&self.obj, &from.obj) {
+            (Obj::List(to), Obj::List(from)) => {
+                to.borrow_mut().extend(from.borrow().iter().cloned().map(f));
+            }
+            (Obj::Map(to), Obj::Map(from)) => {
+                let mut to = to.borrow_mut();
+                for (i, (k, v)) in from.borrow().live().enumerate() {
+                    to.entries.push(Some((k.clone(), f(v.clone()))));
+                    to.index.insert(k.clone(), i);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The values a dropped `List` or `Map` holds, for `record::drop_values`.
     pub fn take_values(&mut self) -> Vec<Value> {
         match &mut self.obj {
@@ -423,6 +467,19 @@ impl Machine<'_> {
         })
     }
 
+    // Notes values that leave a `List` or `Map`.
+    #[inline]
+    fn left<'v>(&mut self, vals: impl IntoIterator<Item = &'v Value>) {
+        if self.gone.is_some() {
+            self.keep_left(&mut vals.into_iter());
+        }
+    }
+
+    #[cold]
+    fn keep_left(&mut self, vals: &mut dyn Iterator<Item = &Value>) {
+        self.gone.iter_mut().for_each(|g| g.extend(vals.cloned()));
+    }
+
     // `Some(v)` or `None` of the receiver's `Option` instance.
     fn option(&mut self, ty: Ty, v: Option<Value>, span: Span) -> R<Value> {
         let name = if v.is_some() { "Some" } else { "None" };
@@ -469,7 +526,8 @@ impl Machine<'_> {
                     "set" => {
                         let i = checked_index(int(arg()?)?, len, span)?;
                         let v = machine::coerce(arg()?, n.elem);
-                        items.borrow_mut()[i] = v;
+                        let old = std::mem::replace(&mut items.borrow_mut()[i], v);
+                        self.left([&old]);
                         Ok(Value::Unit)
                     }
                     // Like Java's `add(index, value)`: `index` may equal the size.
@@ -491,14 +549,18 @@ impl Machine<'_> {
                     "removeAt" => {
                         let i = checked_index(int(arg()?)?, len, span)?;
                         self.charge((len - i - 1) as u64, span)?;
-                        Ok(items.borrow_mut().remove(i))
+                        let old = items.borrow_mut().remove(i);
+                        self.left([&old]);
+                        Ok(old)
                     }
                     "pop" => {
                         let v = items.borrow_mut().pop();
+                        self.left(&v);
                         self.option(n.opt, v, span)
                     }
                     "clear" => {
                         let old = std::mem::take(&mut *items.borrow_mut());
+                        self.left(&old);
                         drop(old);
                         Ok(Value::Unit)
                     }
@@ -517,7 +579,10 @@ impl Machine<'_> {
                     let v = machine::coerce(arg()?, n.elem);
                     let at = m.borrow().index.get(&k).copied();
                     match at {
-                        Some(i) => m.borrow_mut().entries[i] = Some((k, v)),
+                        Some(i) => {
+                            let old = m.borrow_mut().entries[i].replace((k, v));
+                            self.left(old.iter().map(|(_, v)| v));
+                        }
                         None => {
                             self.charge_bytes(ENTRY_BYTES, span)?;
                             let mut d = m.borrow_mut();
@@ -548,10 +613,12 @@ impl Machine<'_> {
                 "remove" => {
                     let k = Key::of(&arg()?, self, span)?;
                     let v = m.borrow_mut().remove(&k);
+                    self.left(&v);
                     self.option(n.opt, v, span)
                 }
                 "clear" => {
                     let old = std::mem::take(&mut *m.borrow_mut());
+                    self.left(old.live().map(|(_, v)| v));
                     drop(old);
                     Ok(Value::Unit)
                 }

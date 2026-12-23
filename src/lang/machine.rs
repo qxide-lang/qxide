@@ -182,6 +182,11 @@ pub struct Machine<'h> {
     pub host: &'h mut dyn Host,
     // Struct field layouts of the program being elaborated.
     layouts: Rc<Layouts>,
+    /// The values that `List` and `Map` methods overwrite or remove, kept while the traced heap
+    /// is marking (src/lang/ir/objects.rs).
+    pub gone: Option<Vec<Value>>,
+    /// The memory charged for `Json` values so far, in steps (`charge_node`).
+    pub taken: u64,
     // `steps` at which the host is next asked whether the call was cancelled.
     next_poll: u64,
     pool: Vec<Option<Qubit>>,
@@ -208,6 +213,8 @@ impl<'h> Machine<'h> {
         Machine {
             host,
             layouts,
+            gone: None,
+            taken: 0,
             // Without a budget no charge polls (`Limits::without_budget`).
             next_poll: if limits.step_budget {
                 CANCEL_POLL
@@ -236,10 +243,19 @@ impl<'h> Machine<'h> {
         if !matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_)) {
             return cast(ty, v, at);
         }
-        if matches!(v, Value::Unit) || self.layouts.is(&v, ty) {
+        let found = super::interp::dyn_type(&v);
+        self.cast_from(found, ty, v, at)
+    }
+
+    /// `cast` of a value whose type, if it is an object, is `found`.
+    pub fn cast_from(&self, found: Option<Ty>, ty: Ty, v: Value, at: Span) -> R<Value> {
+        if !matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_)) {
+            return cast(ty, v, at);
+        }
+        if matches!(v, Value::Unit) || found.is_some_and(|t| self.layouts.is_type(t, ty)) {
             return Ok(v);
         }
-        let found = super::interp::dyn_type(&v).map_or("null", Ty::name);
+        let found = found.map_or("null", Ty::name);
         let text = msg::wrong_object(found, ty.name());
         Err(Diagnostic::new(Code::WrongObject, at, text))
     }

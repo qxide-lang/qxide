@@ -81,8 +81,10 @@ pub struct Object {
     pub slots: Vec<Slot>,
 }
 
+#[allow(dead_code)] // For native code (docs/design/heap.md).
 pub const TEXT: ShapeId = 1;
 /// A `List`: its length, then the address of the array of its elements.
+#[allow(dead_code)] // For native code (docs/design/heap.md).
 pub const LIST: ShapeId = 2;
 /// A Rust value (`Map`, `Random`, `Json`).
 pub const HOST: ShapeId = 3;
@@ -91,10 +93,11 @@ const OBJECTS: ShapeId = ARRAYS + Kind::ALL.len() as ShapeId;
 
 #[derive(Debug)]
 pub struct Shapes {
-    structs: HashMap<TyId, Object>,
-    enums: HashMap<TyId, Vec<Object>>,
-    // The type of each shape from `OBJECTS` on, with the tag of a variant.
-    types: Vec<(Ty, u32)>,
+    // Indices into `objects`; the variants of an enum follow its first.
+    structs: HashMap<TyId, usize>,
+    enums: HashMap<TyId, std::ops::Range<usize>>,
+    // The shapes from `OBJECTS` on, each with its type and the tag of a variant.
+    objects: Vec<(Ty, u32, Object)>,
 }
 
 impl Shapes {
@@ -114,14 +117,10 @@ impl Shapes {
         let mut all = Shapes {
             structs: HashMap::new(),
             enums: HashMap::new(),
-            types: Vec::new(),
+            objects: Vec::new(),
         };
         for (id, variants) in layouts.objects() {
-            let mut objects = Vec::with_capacity(variants.len());
-            let variant_of = |tag: usize| match id {
-                Ty::Enum(_) => (id, tag as u32),
-                _ => (id, 0),
-            };
+            let first = all.objects.len();
             for (tag, fields) in variants.iter().enumerate() {
                 let (slots, body) = place(fields)?;
                 let at: Vec<u32> = slots
@@ -129,24 +128,24 @@ impl Shapes {
                     .filter(|s| s.kind == Kind::Ref)
                     .map(|s| s.at)
                     .collect();
-                objects.push(Object {
+                let o = Object {
                     shape: refs.len() as ShapeId,
                     body,
                     slots,
-                });
+                };
+                all.objects.push((id, tag as u32, o));
                 refs.push(if at.is_empty() {
                     Refs::None
                 } else {
                     Refs::At(at.into())
                 });
-                all.types.push(variant_of(tag));
             }
             match id {
                 Ty::Struct(t) => {
-                    all.structs.extend(objects.pop().map(|o| (t, o)));
+                    all.structs.insert(t, first);
                 }
                 Ty::Enum(t) => {
-                    all.enums.insert(t, objects);
+                    all.enums.insert(t, first..all.objects.len());
                 }
                 _ => return None,
             }
@@ -159,18 +158,31 @@ impl Shapes {
     }
 
     pub fn object(&self, ty: TyId) -> Option<&Object> {
-        self.structs.get(&ty)
+        self.structs.get(&ty).map(|&i| &self.objects[i].2)
     }
 
     pub fn variant(&self, ty: TyId, tag: u32) -> Option<&Object> {
-        self.enums.get(&ty)?.get(tag as usize)
+        let i = self.enums.get(&ty)?.clone().nth(tag as usize)?;
+        Some(&self.objects[i].2)
     }
 
-    /// The type of an object of shape `s`, with its tag if that is an enum. `None` for text,
-    /// arrays and built-in types.
-    pub fn type_of(&self, s: ShapeId) -> Option<(Ty, u32)> {
+    /// The elements of an array of shape `s`.
+    pub fn elem(s: ShapeId) -> Option<Kind> {
+        Kind::ALL.get(s.checked_sub(ARRAYS)? as usize).copied()
+    }
+
+    /// The struct or variant of shape `s`: its type, its tag and where its fields are. `None` for
+    /// text, arrays and built-in types.
+    pub fn of_shape(&self, s: ShapeId) -> Option<(Ty, u32, &Object)> {
         let i = s.checked_sub(OBJECTS)?;
-        self.types.get(i as usize).copied()
+        self.objects
+            .get(i as usize)
+            .map(|(t, tag, o)| (*t, *tag, o))
+    }
+
+    /// The type and the tag of `of_shape`.
+    pub fn type_of(&self, s: ShapeId) -> Option<(Ty, u32)> {
+        self.of_shape(s).map(|(t, tag, _)| (t, tag))
     }
 }
 

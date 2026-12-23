@@ -114,7 +114,6 @@ pub enum Value {
     Enum(Rc<super::record::EnumVal>) = value_tag::ENUM,
     Unit = value_tag::UNIT,
     // An object of the traced heap (src/lang/heap), only in the frames of the `ir` engine.
-    #[allow(dead_code)] // Not made yet (docs/design/heap.md).
     Obj(super::heap::Ref) = value_tag::OBJ,
 }
 

@@ -1,0 +1,231 @@
+// Programs on the traced heap: what they print, the steps they take and their errors are those of
+// the reference counted values of the `ast` engine, however often the heap collects. The other
+// unit tests run this way too with `QXIDE_TEST_HEAP=on`, `always` or `busy`.
+
+use super::super::edition_tests::run;
+use super::super::engine::{self, Engine};
+use super::super::features::{self, HeapMode};
+use super::super::heap::Stats;
+use super::super::interp::Value;
+use super::super::stdlib::LogOnly;
+use super::super::{front, Limits};
+use super::objects;
+
+// Runs `src` in every mode; `text` is what it prints or reports.
+fn all_modes(src: &str, text: &str) {
+    for mode in [HeapMode::On, HeapMode::Always, HeapMode::Busy] {
+        features::set_heap(mode);
+        let out = run(src);
+        features::set_heap(HeapMode::Off);
+        assert!(out.contains(text), "{mode:?}: want {text}\n{out}");
+    }
+}
+
+fn with_classes(f: impl FnOnce()) {
+    features::set_classes(true);
+    f();
+    features::set_classes(false);
+}
+
+#[test]
+fn references_are_found_wherever_a_program_keeps_them() {
+    with_classes(|| {
+        all_modes(
+            "interface Named { String name(); }
+class Node implements Named { int v; Node? next; Node?[] all; String name() { return \"n\" + this.v; } }
+struct Pair { Node a; String s; }
+enum Tree { Leaf, Fork(Tree l, Node n, Tree r) }
+Tree grow(int d) { if d == 0 { return Tree.Leaf; } return Tree.Fork(grow(d - 1), new Node(d, null, new Node?[1]), grow(d - 1)); }
+int sum(Tree t) { match t { Leaf => { return 0; } Fork(l, n, r) => { return sum(l) + n.v + sum(r); } } }
+Node pass(Node n, int k) { if k == 0 { return n; } Node m = new Node(k, n, new Node?[2]); return pass(m, k - 1); }
+void main() {
+    List<Node> l = new List<Node>();
+    Map<String, Node> m = new Map<String, Node>();
+    for i in 0..30 { Node n = new Node(i, null, new Node?[3]); l.add(n); m.put(\"k\" + (i % 7), n); n.all[1] = n; }
+    Pair p = new Pair(l[3], \"s\" + \"t\");
+    Named q = l.removeAt(5);
+    String?[] texts = new String?[4];
+    for i in 0..4 { texts[i] = q.name() + p.s; }
+    int s = 0;
+    for n in l { if n.all[1] != null { s += n.v; } }
+    for n in m.values() { s += n.v; }
+    Node end = pass(l[0], 20);
+    while end.next != null { s += end.v; end = end.next!; }
+    println(\"{} {} {} {}\", s, sum(grow(5)), texts[3]!, end == l[0]);
+}",
+            "\"822 57 n5st true\\n\"",
+        );
+    });
+}
+
+#[test]
+fn what_is_taken_out_of_an_object_while_marking_stays() {
+    with_classes(|| {
+        all_modes(
+            "class N { int v; N? next; }
+class Hold { N? one; N?[] many; List<N> list; Map<int, N> map; }
+N chain(int k, int v) { N n = new N(v, null); for i in 1..k { n = new N(v + i, n); } return n; }
+N or(Option<N> o, N x) { match o { Some(v) => { return v; } None => { return x; } } }
+int total(N? n) { int s = 0; N? at = n; while at != null { s += at.v; at = at.next; } return s; }
+void main() {
+    Hold h = new Hold(chain(9, 1), new N?[2], new List<N>(), new Map<int, N>());
+    h.many[0] = chain(9, 1);
+    for i in 0..4 { h.list.add(chain(9, 1)); h.map.put(i, chain(9, 1)); }
+    int s = 0;
+    for round in 0..40 {
+        N? a = h.one; h.one = null; N x = a!; h.one = chain(9, 1);
+        N? b = h.many[0]; h.many[0] = chain(9, 1);
+        N c = h.list.removeAt(round % 4); h.list.add(chain(9, 1));
+        N d = h.list[0]; h.list.set(0, chain(9, 1));
+        N e = or(h.map.get(round % 4), x); h.map.put(round % 4, chain(9, 1));
+        N f = or(h.map.remove((round + 1) % 4), x); h.map.put((round + 1) % 4, chain(9, 1));
+        N g = or(h.list.pop(), x); h.list.insert(0, chain(9, 1));
+        s += total(x) + total(b) + total(c) + total(d) + total(e) + total(f) + total(g);
+    }
+    N last = h.list[1]; h.list.clear(); N kept = or(h.map.get(2), last); h.map.clear();
+    s += total(chain(50, 1)) + total(last) + total(kept);
+    println(\"{}\", s);
+}",
+            // 45 a chain, 7 of them a round, then 1275 and two more.
+            "\"13965\\n\"",
+        );
+    });
+}
+
+#[test]
+fn a_field_overwritten_before_marking_comes_to_it_keeps_its_old_value() {
+    with_classes(|| {
+        // A cycle of `Busy` takes about as many safe points as there are objects, so each `x` is
+        // taken at another moment of one and read after its end.
+        all_modes(
+            "class N { int v; N? next; }
+class Hold { N? one; N?[] many; }
+int spin(int n) { int s = 0; for i in 0..n { s += i % 2; } return s; }
+void main() {
+    Hold[] hs = new Hold[]{HOLDS};
+    int s = 0;
+    for r in 0..60 {
+        Hold h = hs[(r * 7) % 16];
+        N x = h.one!; h.one = new N(r, new N(1, null));
+        N y = h.many[r % 2]!; h.many[r % 2] = new N(r, new N(1, null));
+        spin(90 + r * 3);
+        s += x.next!.v + y.next!.v;
+    }
+    println(\"{}\", s);
+}"
+            .replace(
+                "HOLDS",
+                &["new Hold(new N(1, new N(1, null)), new N?[]{new N(1, new N(1, null)), new N(1, new N(1, null))})"; 16].join(", "),
+            )
+            .as_str(),
+            "\"120\\n\"",
+        );
+    });
+}
+
+#[test]
+fn what_a_returned_call_used_is_gone() {
+    all_modes(
+        "int blank(int k) { String[] a = new String[k + 1]; String t = \"x\" + k; return len(a[k]) + len(t); }
+void main() { int s = 0; for i in 0..50 { s += blank(i % 3); } println(\"{}\", s); }",
+        "\"100\\n\"",
+    );
+}
+
+#[test]
+fn arguments_from_the_host_are_roots() {
+    let src = "String twice(String s, int n) { int k = 0; for i in 0..n { String t = \"a\" + i; k += len(t); } return s + s; } void main() {}";
+    let p = front(src).unwrap_or_else(|e| panic!("{e:?}"));
+    for mode in [HeapMode::On, HeapMode::Always, HeapMode::Busy] {
+        features::set_heap(mode);
+        let args = vec![Value::Str("host".into()), Value::Int(300)];
+        let mut host = LogOnly::default();
+        let r = engine::elaborate_call(&p, "twice", args, &mut host, &Limits::CLI);
+        features::set_heap(HeapMode::Off);
+        let v = r.unwrap_or_else(|e| panic!("{e:?}")).1;
+        assert_eq!(format!("{v:?}"), "Str(\"hosthost\")", "{mode:?}");
+    }
+}
+
+#[test]
+fn values_cross_into_the_library_and_back() {
+    all_modes(
+        "import std.json;
+struct K { int a; String b; }
+enum Kind { Num(int n), Text(String s), None0 }
+String again(String text) { match json.parse(text) { Ok(j) => { return json.stringify(j); } Err(e) => { return e; } } }
+void main() {
+    Map<K, List<String>> m = new Map<K, List<String>>();
+    for i in 0..6 { List<String> l = new List<String>(); l.add(\"v\" + i); m.put(new K(i % 3, \"b\"), l); }
+    K[] ks = m.keys();
+    Map<String, Json> o = new Map<String, Json>();
+    o.put(\"list\", json.ofArray(new Json[]{json.ofInt(1), json.ofString(\"x\" + \"y\")}));
+    List<Json> js = new List<Json>(); js.add(json.ofBoolean(true)); js.add(o.getOrDefault(\"list\", json.ofNull()));
+    o.put(\"more\", json.ofList(js));
+    String text = json.stringify(json.ofMap(o));
+    String[] parts = \"a,b,,c\".split(\",\");
+    int[][] grid = new int[3][4]; grid[2][3] = 7;
+    println(\"{} {} {} {} {} {}\", ks[2].a, ks[2].b, text, text == again(text), \"-\".join(parts), grid[2][3] + len(grid[1]));
+}",
+        "2 b {\\\"list\\\":[1,\\\"xy\\\"],\\\"more\\\":[true,[1,\\\"xy\\\"]]} true a-b--c 11",
+    );
+}
+
+#[test]
+fn errors_are_those_of_the_other_engines() {
+    for (body, code) in [
+        ("int[] a = new int[2]; a[2] = 1;", "Q0403"),
+        ("int n = -1; int[] a = new int[n];", "Q0408"),
+        ("List<int> l = new List<int>(); l.removeAt(0);", "Q0403"),
+        (
+            "String s = \"abc\"; println(\"{}\", s.substring(2, 9));",
+            "Q04",
+        ),
+    ] {
+        all_modes(&format!("void main() {{ {body} }}"), code);
+    }
+    with_classes(|| {
+        let src = "class A { int v; } class B extends A { } A mk(int k) { return new A(k); }
+A? no() { return null; } void main() { BODY }";
+        for (body, code) in [("B b = (B) mk(1);", "Q0424"), ("A a = no()!;", "Q0423")] {
+            all_modes(&src.replace("BODY", body), code);
+        }
+    });
+}
+
+// What the heap did when it ran `src`, which prints `text`.
+fn stats_of(src: &str, text: &str) -> Stats {
+    features::set_classes(true);
+    features::set_heap(HeapMode::On);
+    objects::STATS.with(|s| s.set(Default::default()));
+    let out = features::with_edition(true, || super::super::edition_tests::on(Engine::Ir, src));
+    features::set_heap(HeapMode::Off);
+    features::set_classes(false);
+    assert!(out.contains(text), "{out}");
+    objects::STATS.with(|s| s.get())
+}
+
+#[test]
+fn a_tree_of_json_counts_whole() {
+    let src = "import std.json;
+int size(String t) { match json.parse(t) { Ok(v) => { return v.size(); } Err(e) => { return 0; } } }
+void main() {
+    Json[] a = new Json[2000]; for i in 0..2000 { a[i] = json.ofInt(i); }
+    String t = json.stringify(json.ofArray(a)); int s = 0;
+    for i in 0..100 { s += size(t); }
+    println(\"{}\", s);
+}";
+    // About 20 MB of nodes in 100 objects.
+    let stats = stats_of(src, "200000");
+    assert!(stats.cycles >= 3, "{stats:?}");
+}
+
+#[test]
+fn objects_in_cycles_are_freed() {
+    // About 34 MB of rings, one of them alive at a time.
+    let src = "class N { N? other; int[] data; }
+void main() { int s = 0; for i in 0..700 { N a = new N(null, new int[12000]); N b = new N(a, new int[4]); a.other = b; s += len(b.other!.data); } println(\"{}\", s); }";
+    let stats = stats_of(src, "8400000");
+    assert!(stats.cycles > 2, "{stats:?}");
+    assert!(stats.held < 24 << 20, "{stats:?}");
+}

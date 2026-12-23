@@ -137,7 +137,7 @@ impl Machine<'_> {
         })
     }
 
-    fn charge_elems(&mut self, n: usize, elem: Ty, span: Span) -> R<()> {
+    pub fn charge_elems(&mut self, n: usize, elem: Ty, span: Span) -> R<()> {
         let bytes = (n as u64).saturating_mul(elem_bytes(elem));
         self.charge_work(bytes.saturating_mul(STR_BYTE_STEPS), span)
     }
@@ -157,14 +157,20 @@ impl Machine<'_> {
 
     /// `new T[d1][d2]...`: `ty` is the array type, `dims` the given lengths (outermost first).
     pub fn new_array(&mut self, ty: Ty, dims: &[i64], span: Span) -> R<Value> {
-        if let Some(&n) = dims.iter().find(|&&n| n < 0) {
-            return Err(Diagnostic::new(
+        Self::check_lens(dims, span)?;
+        self.build(ty, dims, span)
+    }
+
+    /// Reports the first negative length of a new array.
+    pub fn check_lens(dims: &[i64], span: Span) -> R<()> {
+        match dims.iter().find(|&&n| n < 0) {
+            Some(&n) => Err(Diagnostic::new(
                 Code::NegativeSize,
                 span,
                 msg::negative_array_size(n),
-            ));
+            )),
+            None => Ok(()),
         }
-        self.build(ty, dims, span)
     }
 
     fn build(&mut self, ty: Ty, dims: &[i64], span: Span) -> R<Value> {

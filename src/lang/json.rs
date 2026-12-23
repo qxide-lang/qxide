@@ -177,7 +177,7 @@ impl Parser<'_> {
     }
 
     fn make(&self, m: &mut Machine<'_>, v: Json, depth: usize) -> Result<Rc<NativeVal>, Fail> {
-        m.charge_work(NODE_BYTES * STR_BYTE_STEPS, self.span)?;
+        m.charge_node(NODE_BYTES, self.span)?;
         Ok(native::json_val(JsonNode { v, depth }, self.opt))
     }
 
@@ -206,7 +206,7 @@ impl Parser<'_> {
                         let v = self.value(m, level + 1)?;
                         depth = depth.max(depth_of(&v) + 1);
                         if members.put(k, v) {
-                            m.charge_work(MEMBER_BYTES * STR_BYTE_STEPS, self.span)?;
+                            m.charge_node(MEMBER_BYTES, self.span)?;
                         }
                         self.ws();
                         match self.peek() {
@@ -235,7 +235,7 @@ impl Parser<'_> {
                     loop {
                         let v = self.value(m, level + 1)?;
                         depth = depth.max(depth_of(&v) + 1);
-                        m.charge_work(ITEM_BYTES * STR_BYTE_STEPS, self.span)?;
+                        m.charge_node(ITEM_BYTES, self.span)?;
                         items.push(v);
                         self.ws();
                         match self.peek() {
@@ -572,6 +572,13 @@ fn text_len(j: &JsonNode, indent: Option<usize>, level: usize, cap: u64) -> u64 
 }
 
 impl Machine<'_> {
+    // `charge_work` for `bytes` of a `Json` value, which the traced heap counts as well.
+    fn charge_node(&mut self, bytes: u64, span: Span) -> R<()> {
+        let steps = bytes.saturating_mul(STR_BYTE_STEPS);
+        self.taken = self.taken.wrapping_add(steps);
+        self.charge_work(steps, span)
+    }
+
     fn json_option(&mut self, v: Option<Value>, span: Span) -> R<Value> {
         let ty = native::option_of(json_ty());
         let name = if v.is_some() { "Some" } else { "None" };
@@ -590,17 +597,14 @@ impl Machine<'_> {
                 msg::json_too_deep(MAX_DEPTH),
             ));
         }
-        self.charge_work(NODE_BYTES * STR_BYTE_STEPS, span)?;
+        self.charge_node(NODE_BYTES, span)?;
         let opt = native::option_of(json_ty());
         Ok(Value::Native(native::json_val(JsonNode { v, depth }, opt)))
     }
 
     // An array value of the given members (each already a `Json`).
     fn json_array(&mut self, items: Vec<Value>, span: Span) -> R<Value> {
-        self.charge_work(
-            (items.len() as u64).saturating_mul(ITEM_BYTES * STR_BYTE_STEPS),
-            span,
-        )?;
+        self.charge_node((items.len() as u64).saturating_mul(ITEM_BYTES), span)?;
         let mut depth = 1;
         let mut out = Vec::with_capacity(items.len());
         for v in items {
@@ -656,10 +660,9 @@ impl Machine<'_> {
             }
             ("ofMap", Some(Value::Native(m))) => {
                 let entries = native::map_entries(&m).ok_or_else(|| internal(span))?;
-                self.charge(
-                    (entries.len() as u64).saturating_mul(MEMBER_BYTES * STR_BYTE_STEPS),
-                    span,
-                )?;
+                let steps = (entries.len() as u64).saturating_mul(MEMBER_BYTES * STR_BYTE_STEPS);
+                self.taken = self.taken.wrapping_add(steps);
+                self.charge(steps, span)?;
                 let mut members = Members::default();
                 let mut depth = 1;
                 for (k, v) in entries {
@@ -679,6 +682,9 @@ impl Machine<'_> {
     // `Ok(value)`, or `Err("line L, column C: what")`.
     fn json_parse(&mut self, s: &str, span: Span) -> R<Value> {
         self.charge_text(s.len(), span)?;
+        // Its texts are at most as long.
+        let text = (s.len() as u64).saturating_mul(STR_BYTE_STEPS);
+        self.taken = self.taken.wrapping_add(text);
         let ty = super::pure::parse_result(json_ty());
         let mut p = Parser {
             s: s.as_bytes(),

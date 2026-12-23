@@ -20,7 +20,6 @@ mod explain;
 pub mod features;
 mod ffi;
 mod fmt;
-#[allow(dead_code)] // No engine uses it yet (docs/design/heap.md).
 mod heap;
 pub mod ide;
 mod interp;
