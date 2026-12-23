@@ -1015,6 +1015,8 @@ void main() {
 
 #[test]
 fn values_are_read_in_place_with_the_interpreters_results() {
+    // Counts of the values of the reference counted heap.
+    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
     assert!(layout::Layout::probe().is_some());
     let m = module(IN_PLACE);
     let id = m.index["all"];
@@ -1034,7 +1036,9 @@ fn values_are_read_in_place_with_the_interpreters_results() {
             };
             let mut host = super::super::stdlib::LogOnly::default();
             let mut machine = Machine::new(&mut host, &limits, m.layouts.clone());
-            let got = jit.call(id, vec![Value::Int(2)], &mut machine).unwrap();
+            let got = jit
+                .call(id, vec![Value::Int(2)], &mut machine, None)
+                .unwrap();
             let Value::Double(x) = got else {
                 panic!("{got:?}");
             };
@@ -1097,6 +1101,8 @@ fn values_are_read_in_place_with_the_interpreters_results() {
 
 #[test]
 fn reference_counts_balance_in_native_code() {
+    // Counts of the values of the reference counted heap.
+    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
     use super::super::array::ArrayData;
     use std::cell::RefCell;
     let src = "struct Box2 { int[] xs; String s; }
@@ -1166,7 +1172,7 @@ void main() {
             Value::Int(3),
         ]
     };
-    let back = jit.call(id("keep"), args(), &mut machine).unwrap();
+    let back = jit.call(id("keep"), args(), &mut machine, None).unwrap();
     let Value::Array(same_arr) = back else {
         panic!("{back:?}");
     };
@@ -1175,13 +1181,13 @@ void main() {
     assert_eq!(Rc::strong_count(&arr), 1);
     assert_eq!(Rc::strong_count(&text), 1);
     let err = jit
-        .call(id("fails"), args()[..2].to_vec(), &mut machine)
+        .call(id("fails"), args()[..2].to_vec(), &mut machine, None)
         .unwrap_err();
     assert_eq!(err.code, Code::IndexOutOfBounds);
     assert_eq!(Rc::strong_count(&arr), 1);
     assert_eq!(Rc::strong_count(&text), 1);
     let Value::Array(made) = jit
-        .call(id("fresh"), vec![Value::Int(4)], &mut machine)
+        .call(id("fresh"), vec![Value::Int(4)], &mut machine, None)
         .unwrap()
     else {
         panic!("not an array");
@@ -1189,7 +1195,7 @@ void main() {
     assert_eq!(Rc::strong_count(&made), 1);
     assert_eq!(made.borrow().len(), 4);
     // Reassigned in a loop, left by `break` and by `return` inside a loop, results discarded.
-    let back = jit.call(id("churn"), args(), &mut machine).unwrap();
+    let back = jit.call(id("churn"), args(), &mut machine, None).unwrap();
     assert!(matches!(&back, Value::Array(r) if Rc::ptr_eq(r, &arr)));
     drop(back);
     assert_eq!(Rc::strong_count(&arr), 1);
@@ -1202,6 +1208,8 @@ void main() {
 // twice, and errors raised while a moved value is on its way. Every count comes back to one.
 #[test]
 fn moved_references_balance_in_native_code() {
+    // Counts of the values of the reference counted heap.
+    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
     use super::super::array::ArrayData;
     use std::cell::RefCell;
     let src = "enum T { Leaf, Node(T l, T r), Val(int[] xs, String s, int n, double d, boolean b) }
@@ -1264,12 +1272,14 @@ void main() {
             Value::Int(last),
         ]
     };
-    jit.call(id("work"), args(1), &mut machine).unwrap();
+    jit.call(id("work"), args(1), &mut machine, None).unwrap();
     assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
-    let err = jit.call(id("work"), args(2), &mut machine).unwrap_err();
+    let err = jit
+        .call(id("work"), args(2), &mut machine, None)
+        .unwrap_err();
     assert_eq!(err.code, Code::IndexOutOfBounds);
     assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
-    let tree = jit.call(id("make"), args(3), &mut machine).unwrap();
+    let tree = jit.call(id("make"), args(3), &mut machine, None).unwrap();
     let Value::Enum(root) = &tree else {
         panic!("{tree:?}");
     };
@@ -1278,7 +1288,9 @@ void main() {
     drop(tree);
     assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
     // The depth limit, the step limits and every engine's result.
-    let err = jit.call(id("make"), args(250), &mut machine).unwrap_err();
+    let err = jit
+        .call(id("make"), args(250), &mut machine, None)
+        .unwrap_err();
     assert_eq!(err.code, Code::RecursionLimit);
     assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
     assert!(same(src, Limits::CLI).contains("Q0403"));
@@ -1290,7 +1302,7 @@ void main() {
         same(src, small);
         let mut host = super::super::stdlib::LogOnly::default();
         let mut machine = Machine::new(&mut host, &small, m.layouts.clone());
-        let _ = jit.call(id("work"), args(1), &mut machine);
+        let _ = jit.call(id("work"), args(1), &mut machine, None);
         drop(machine);
         assert_eq!((Rc::strong_count(&arr), Rc::strong_count(&text)), (1, 1));
     }
@@ -1425,6 +1437,8 @@ void main() {
 // count is returned, also on a run-time error.
 #[test]
 fn interface_reference_counts_balance() {
+    // Counts of the values of the reference counted heap.
+    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
     let src = "interface Named {
     int id();
 }
@@ -1465,7 +1479,7 @@ void main() {
     let mut host = super::super::stdlib::LogOnly::default();
     let mut machine = Machine::new(&mut host, &Limits::CLI, m.layouts.clone());
     let Value::Struct(p) = jit
-        .call(id("make"), vec![Value::Int(3)], &mut machine)
+        .call(id("make"), vec![Value::Int(3)], &mut machine, None)
         .unwrap()
     else {
         panic!("not a struct");
@@ -1476,6 +1490,7 @@ void main() {
             id("twice"),
             vec![Value::Struct(p.clone()), Value::Int(4)],
             &mut machine,
+            None,
         )
         .unwrap();
     assert!(
@@ -1485,7 +1500,12 @@ void main() {
     drop(back);
     assert_eq!(Rc::strong_count(&p), 1);
     let err = jit
-        .call(id("fails"), vec![Value::Struct(p.clone())], &mut machine)
+        .call(
+            id("fails"),
+            vec![Value::Struct(p.clone())],
+            &mut machine,
+            None,
+        )
         .unwrap_err();
     assert_eq!(err.code, Code::DivByZero);
     assert_eq!(Rc::strong_count(&p), 1);
@@ -1558,6 +1578,8 @@ void main() {
 // through more structs and arrays, and never when the index can replace it.
 #[test]
 fn arrays_in_fields_are_read_in_place() {
+    // Counts of the values of the reference counted heap.
+    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
     use super::super::array::ArrayData;
     use std::cell::RefCell;
     let src = "struct H { int[] data; double[][] rows; boolean[] on; String[] names; int n; void h2(int k) { this.n += k; } }
@@ -1631,7 +1653,14 @@ void main() {
     let h = super::super::record::new_value(ty, fields);
     let mut host = super::super::stdlib::LogOnly::default();
     let mut machine = Machine::new(&mut host, &Limits::CLI, m.layouts.clone());
-    let mut get = |k| jit.call(id("get"), vec![h.clone(), Value::Int(k)], &mut machine);
+    let mut get = |k| {
+        jit.call(
+            id("get"),
+            vec![h.clone(), Value::Int(k)],
+            &mut machine,
+            None,
+        )
+    };
     assert!(matches!(get(1), Ok(Value::Int(6))));
     assert_eq!(get(2).unwrap_err().code, Code::IndexOutOfBounds);
     assert_eq!(get(-1).unwrap_err().code, Code::IndexOutOfBounds);
@@ -1700,6 +1729,8 @@ void main() {
 // position, the call-depth limit inside a copy, and reference counts stay those of real calls.
 #[test]
 fn small_calls_are_copied_into_their_callers() {
+    // Counts of the values of the reference counted heap.
+    crate::lang::features::set_heap(crate::lang::features::HeapMode::Off);
     use super::super::array::ArrayData;
     use std::cell::RefCell;
     let src = "struct V { double x; double y; int[] tag; }
@@ -1789,7 +1820,7 @@ void main() {
         for bad in [0, 150] {
             let mut host = super::super::stdlib::LogOnly::default();
             let mut machine = Machine::new(&mut host, &limits, m.layouts.clone());
-            let r = jit.call(id("work"), args(bad), &mut machine);
+            let r = jit.call(id("work"), args(bad), &mut machine, None);
             assert!(r.is_err() || max > 100);
             drop((r, machine));
             assert_eq!(Rc::strong_count(&arr), 1, "{max} {bad}");

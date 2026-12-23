@@ -127,7 +127,10 @@ fn random_program(seed: u64, steps: usize, least: usize, stress: bool) -> Stats 
                 .filter(|&&n| n != 0)
                 .map(|n| m.at[n].0)
                 .collect();
-            h.collect(&mut |see| held.iter().for_each(|&r| see(r)));
+            h.collect(
+                &mut |see| held.iter().for_each(|&r| see(r)),
+                &mut std::iter::empty(),
+            );
         }
         if step % 512 == 0 || step + 1 == steps {
             let live = m.reachable(&roots);
@@ -172,7 +175,7 @@ fn garbage_that_refers_to_itself_is_freed() {
         let b = pair(&mut h, a.0, a.0, 2);
         put(&mut h, a, 0, b.0, true);
         if h.due() {
-            h.collect(&mut |_| {});
+            h.collect(&mut |_| {}, &mut std::iter::empty());
         }
     }
     assert!(
@@ -193,7 +196,7 @@ fn what_was_reachable_when_marking_began_stays_until_it_ends() {
         head = pair(&mut h, head.0, 0, n);
     }
     let holder = pair(&mut h, head.0, 0, 0);
-    h.collect(&mut |see| see(holder));
+    h.collect(&mut |see| see(holder), &mut std::iter::empty());
     // Far enough to have looked at `holder`, far from the end of the chain.
     for _ in 0..20_000 {
         h.alloc(LEAF, 0, 24);
@@ -242,7 +245,7 @@ fn host_values_are_traced_and_dropped_once() {
     let kept = make(&mut h, vec![inner]);
     for _ in 0..100 {
         make(&mut h, Vec::new());
-        h.collect(&mut |see| see(kept));
+        h.collect(&mut |see| see(kept), &mut std::iter::empty());
         assert_eq!(count.get(), 1);
         assert_eq!(get(inner, 2), 5);
     }
@@ -265,9 +268,9 @@ fn addresses_inside_objects_find_them() {
     for a in [0, 1, small.0 + 48, block, block + 100, large.0 + 100_008] {
         assert_eq!(h.object_at(a), None, "{a:x}");
     }
-    h.collect(&mut |see| see(small));
+    h.collect(&mut |see| see(small), &mut std::iter::empty());
     assert_eq!(h.object_at(large.0), None);
-    h.collect(&mut |_| {});
+    h.collect(&mut |_| {}, &mut std::iter::empty());
     assert_eq!(h.object_at(small.0), None);
 }
 
@@ -296,7 +299,7 @@ fn pauses_with_a_million_objects() {
         put(&mut h, table, at, r.0, true);
         if h.due() {
             let s = Instant::now();
-            h.collect(&mut |see| see(table));
+            h.collect(&mut |see| see(table), &mut std::iter::empty());
             start = start.max(s.elapsed().as_secs_f64() * 1e3);
         }
         if i % 64 == 0 {
@@ -406,11 +409,11 @@ void main() { }",
     set(&mut h, a, 1, b);
     set(&mut h, b, 1, a);
     set(&mut h, b, 2, data);
-    h.collect(&mut |see| see(a));
+    h.collect(&mut |see| see(a), &mut std::iter::empty());
     for r in [a, b, data] {
         assert_eq!(h.object_at(r.0), Some(r));
     }
-    h.collect(&mut |_| {});
+    h.collect(&mut |_| {}, &mut std::iter::empty());
     for r in [a, b, data] {
         assert_eq!(h.object_at(r.0), None);
     }

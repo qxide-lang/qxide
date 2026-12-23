@@ -16,11 +16,13 @@ use cranelift_module::{default_libcall_names, FuncId as ClId, Linkage, Module as
 
 use super::ast::{Arith, BinOp, FmtPiece, Num, Ty, UnOp};
 use super::diag::{Code, Diagnostic, Span};
+use super::features::{self, HeapMode};
 use super::interp::Value;
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use super::ir::exec::{heap_inst, Native};
+use super::ir::exec::{heap_inst, Frame, Native, Traced};
+use super::ir::objects::Objects;
 use super::ir::{Const, Func, FuncId, Inst, IrTy, Module, Reg, Term};
 use super::machine::{coerce, internal, Machine, MAX_CALL_DEPTH, R, STR_BYTE_STEPS};
 use super::msg;
@@ -31,6 +33,8 @@ mod inline;
 mod layout;
 #[cfg(test)]
 mod tests;
+mod traced;
+use traced::Traces;
 
 // What native code shares with the runtime. Field offsets are used by the generated code.
 #[repr(C)]
@@ -42,6 +46,9 @@ struct Ctx {
     // Return value of the last call: `i64`, `f64` bits, or a `boolean` in the low byte.
     ret: u64,
     rt: *mut Rt,
+    // On the traced heap (`traced`), the two parts of its `View`.
+    marking: *const u8,
+    sizes: *mut u8,
 }
 
 const STEPS: i32 = 0;
@@ -49,6 +56,12 @@ const NEXT_POLL: i32 = 8;
 const MAX_STEPS: i32 = 16;
 const DEPTH: i32 = 24;
 const RET: i32 = 32;
+const MARKING: i32 = 48;
+const SIZES: i32 = 56;
+const _: () = assert!(
+    std::mem::offset_of!(Ctx, marking) == MARKING as usize
+        && std::mem::offset_of!(Ctx, sizes) == SIZES as usize
+);
 
 // Runtime state for the helpers, valid during one native call.
 struct Rt {
@@ -59,6 +72,11 @@ struct Rt {
     heaps: *const Vec<HeapSite>,
     dyns: *const Vec<DynSite>,
     err: Option<Diagnostic>,
+    // On the traced heap (`traced`): the heap, the interpreter's frames, and an address above
+    // every frame of the native call.
+    objects: *mut Objects,
+    frames: *const [Frame],
+    top: usize,
 }
 
 // One call through an interface value (`CallDyn`): the receiver types that have the method, in
@@ -78,8 +96,8 @@ struct HeapSite {
     moved: Vec<bool>,
     // The type of the field a `SetField` stores to, when it keeps fewer bits than a register.
     narrows: Option<Ty>,
-    // The format of a `println`.
-    format: Vec<FmtPiece>,
+    // The format of a `println`, whose `fmt` is 0 here.
+    formats: Vec<Vec<FmtPiece>>,
 }
 
 // One `std.math` call of native code: the function and the IR types of its arguments.
@@ -460,9 +478,10 @@ fn callees_of(m: &Module, inst: &Inst) -> Vec<FuncId> {
 #[inline(never)]
 fn host_inst(m: &mut Machine, s: &HeapSite, get: &dyn Fn(Reg) -> Value) -> R<Option<(Reg, Value)>> {
     match &s.inst {
-        Inst::Print { args, .. } => {
+        Inst::Print { fmt, args, .. } => {
             let values = args.iter().map(|a| get(*a)).collect();
-            m.print(&s.format, values, s.span).map(|_| None)
+            m.print(&s.formats[*fmt as usize], values, s.span)
+                .map(|_| None)
         }
         Inst::HostText { src, span } => match get(*src) {
             Value::Str(t) => m.charge_text(t.len(), *span).map(|()| None),
@@ -1597,7 +1616,7 @@ pub struct Jit<'m> {
     // Cranelift ids of each compiled function's body and of its entry trampoline.
     ids: Vec<Option<(ClId, ClId)>>,
     entries: Vec<Option<Entry>>,
-    helpers: [ClId; 17],
+    helpers: [ClId; 18],
     charges: Vec<ChargeSite>,
     fails: Vec<Diagnostic>,
     maths: Vec<MathSite>,
@@ -1610,6 +1629,8 @@ pub struct Jit<'m> {
     inline_rc: bool,
     // Where native code reads struct and enum values itself (`None`: always through helpers).
     layout: Option<layout::Layout>,
+    // The objects of the traced heap, when values are on it (`traced`).
+    traced: Option<Traces>,
     // `Limits::step_budget`: without it, native code has no step checks at all.
     budget: bool,
     // After a failed compilation nothing more runs natively (the module may hold declarations
@@ -1643,6 +1664,12 @@ impl<'m> Jit<'m> {
         if cfg!(target_endian = "big") {
             return None;
         }
+        let traces = match features::heap() {
+            HeapMode::Off => None,
+            _ if !traced::SUPPORTED => return None,
+            mode => Some(Traces::of(ir, mode)?),
+        };
+        let traced = traces.is_some();
         cranelift_native::builder().ok()?;
         // Inline stack probes touch every page of a large frame (Windows grows the stack only
         // through its guard page).
@@ -1656,7 +1683,8 @@ impl<'m> Jit<'m> {
         b.symbol("qx_fail", qx_fail as *const u8);
         b.symbol("qx_fmod", qx_fmod as *const u8);
         b.symbol("qx_math", qx_math as *const u8);
-        b.symbol("qx_heap", qx_heap as *const u8);
+        let heap = if traced { traced::qx_object } else { qx_heap };
+        b.symbol("qx_heap", heap as *const u8);
         b.symbol("qx_retain", qx_retain as *const u8);
         b.symbol("qx_release", qx_release as *const u8);
         b.symbol("qx_upcast", qx_upcast as *const u8);
@@ -1668,7 +1696,13 @@ impl<'m> Jit<'m> {
         b.symbol("qx_elem_ref", qx_elem_ref as *const u8);
         b.symbol("qx_fields", qx_fields as *const u8);
         b.symbol("qx_elem_field", qx_elem_field as *const u8);
-        b.symbol("qx_new", qx_new as *const u8);
+        let new = if traced {
+            traced::qx_object_new
+        } else {
+            qx_new
+        };
+        b.symbol("qx_new", new as *const u8);
+        b.symbol("qx_barrier", traced::qx_barrier as *const u8);
         let mut cl = JITModule::new(b);
         let ptr = cl.target_config().pointer_type();
         let mut sig = cl.make_signature();
@@ -1784,6 +1818,11 @@ impl<'m> Jit<'m> {
         ];
         nsig.returns = vec![AbiParam::new(types::I64)];
         let new = cl.declare_function("qx_new", Linkage::Import, &nsig).ok()?;
+        let mut bsig = cl.make_signature();
+        bsig.params = vec![AbiParam::new(ptr), AbiParam::new(types::I64)];
+        let barrier = cl
+            .declare_function("qx_barrier", Linkage::Import, &bsig)
+            .ok()?;
         Some(Jit {
             ir,
             cl: Some(cl),
@@ -1792,7 +1831,7 @@ impl<'m> Jit<'m> {
             entries: vec![None; ir.funcs.len()],
             helpers: [
                 charge, fail, fmod, math, heap, retain, release, upcast, unbox, dynf, elem, field,
-                span, elem_ref, fields, elem_field, new,
+                span, elem_ref, fields, elem_field, new, barrier,
             ],
             charges: Vec::new(),
             fails: Vec::new(),
@@ -1803,7 +1842,8 @@ impl<'m> Jit<'m> {
             calls: vec![0; ir.funcs.len()],
             hot: HOT.with(std::cell::Cell::get),
             inline_rc: rc_counts_inline(),
-            layout: layout::Layout::probe().filter(|_| rc_counts_inline()),
+            layout: layout::Layout::probe().filter(|_| rc_counts_inline() && !traced),
+            traced: traces,
             budget,
             broken: false,
             #[cfg(test)]
@@ -1815,6 +1855,34 @@ impl<'m> Jit<'m> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn compiles(&self, id: FuncId) -> bool {
         self.ok[id as usize]
+    }
+
+    // What a native call shares with the runtime; `ctx.rt` is still to be set.
+    fn context(&self, m: &mut Machine) -> (Rt, Ctx) {
+        let (steps, next_poll, max_steps) = m.budget();
+        let rt = Rt {
+            machine: (m as *mut Machine<'_>).cast::<Machine<'static>>(),
+            charges: &self.charges,
+            fails: &self.fails,
+            maths: &self.maths,
+            heaps: &self.heaps,
+            dyns: &self.dyns,
+            err: None,
+            objects: std::ptr::null_mut(),
+            frames: &[],
+            top: 0,
+        };
+        let ctx = Ctx {
+            steps,
+            next_poll,
+            max_steps,
+            depth: m.depth() as u64,
+            ret: 0,
+            rt: std::ptr::null_mut(),
+            marking: std::ptr::null(),
+            sizes: std::ptr::null_mut(),
+        };
+        (rt, ctx)
     }
 
     // `id` and the functions it calls that are not compiled yet.
@@ -1943,7 +2011,11 @@ impl<'m> Jit<'m> {
         }
         let helpers = self.helpers.map(|h| cl.declare_func_in_func(h, func));
         let layout = self.layout;
-        let mut borrowed = borrowed_loads(src);
+        let traced = self.traced.is_some();
+        let mut borrowed = match traced {
+            true => vec![false; src.regs.len()],
+            false => borrowed_loads(src),
+        };
         // Without a layout these reads go to helpers, which return counted values.
         let parts = match layout {
             Some(_) => borrowed_parts(src, &mut borrowed),
@@ -1972,6 +2044,7 @@ impl<'m> Jit<'m> {
             fields: helpers[14],
             elem_field: helpers[15],
             new: helpers[16],
+            barrier: helpers[17],
             charges: &mut self.charges,
             fails: &mut self.fails,
             maths: &mut self.maths,
@@ -1986,7 +2059,10 @@ impl<'m> Jit<'m> {
             owned: Vec::new(),
             frame: None,
             in_frame: std::collections::HashMap::new(),
-            moved: moved_regs(ir, src, &borrowed),
+            moved: match traced {
+                true => vec![false; src.regs.len()],
+                false => moved_regs(ir, src, &borrowed),
+            },
             borrowed,
             parts,
             cache: std::collections::HashMap::new(),
@@ -1997,6 +2073,9 @@ impl<'m> Jit<'m> {
             reg_slot: Vec::new(),
             inline_rc: self.inline_rc,
             layout: self.layout,
+            traced,
+            traces: self.traced.as_ref(),
+            known: std::collections::HashSet::new(),
             budget: self.budget,
             steps: Variable::from_u32(0),
             limit: Variable::from_u32(0),
@@ -2032,7 +2111,17 @@ impl Native for Jit<'_> {
         self.entries[id as usize].is_some()
     }
 
-    fn call(&mut self, id: FuncId, args: Vec<Value>, m: &mut Machine) -> R<Value> {
+    fn call(
+        &mut self,
+        id: FuncId,
+        args: Vec<Value>,
+        m: &mut Machine,
+        heap: Option<Traced>,
+    ) -> R<Value> {
+        debug_assert!(self.traced.is_some() == heap.is_some());
+        if let Some(heap) = heap {
+            return self.call_traced(id, args, m, heap);
+        }
         let f = &self.ir.funcs[id as usize];
         let entry = self.entries[id as usize].ok_or_else(|| internal(f.span))?;
         if args.len() != f.params.len() {
@@ -2053,24 +2142,8 @@ impl Native for Jit<'_> {
                 }
             }
         }
-        let (steps, next_poll, max_steps) = m.budget();
-        let mut rt = Rt {
-            machine: (m as *mut Machine<'_>).cast::<Machine<'static>>(),
-            charges: &self.charges,
-            fails: &self.fails,
-            maths: &self.maths,
-            heaps: &self.heaps,
-            dyns: &self.dyns,
-            err: None,
-        };
-        let mut ctx = Ctx {
-            steps,
-            next_poll,
-            max_steps,
-            depth: m.depth() as u64,
-            ret: 0,
-            rt: &mut rt,
-        };
+        let (mut rt, mut ctx) = self.context(m);
+        ctx.rt = &mut rt;
         // SAFETY: `entry` is finalized code of this module with the `Entry` signature; `raw`
         // holds one word per parameter; `m` is only used through `rt` until the call returns.
         let status = unsafe { entry(&mut ctx, raw.as_ptr()) };
@@ -2117,6 +2190,7 @@ struct Gen<'a, 'b> {
     fields: cl::FuncRef,
     elem_field: cl::FuncRef,
     new: cl::FuncRef,
+    barrier: cl::FuncRef,
     charges: &'a mut Vec<ChargeSite>,
     fails: &'a mut Vec<Diagnostic>,
     maths: &'a mut Vec<MathSite>,
@@ -2158,6 +2232,10 @@ struct Gen<'a, 'b> {
     reg_slot: Vec<Option<u32>>,
     inline_rc: bool,
     layout: Option<layout::Layout>,
+    traced: bool,
+    traces: Option<&'a Traces>,
+    // References known not to be 0 at this point of the current block, on the traced heap.
+    known: std::collections::HashSet<cl::Value>,
     budget: bool,
     // `ctx.steps` and the first step count that needs `qx_charge` (`Gen::load_budget`), kept in
     // registers: written back before every call that reads or charges the budget (`qx_charge`,
@@ -2181,7 +2259,11 @@ impl Gen<'_, '_> {
         self.load_budget();
         let flags = MemFlagsData::trusted();
         self.depth = self.b.ins().load(types::I64, flags, self.ctx, DEPTH);
-        let refs = owned_refs(src, &self.borrowed);
+        // The traced heap finds references by itself: nothing here owns one.
+        let refs = match self.traced {
+            true => 0,
+            false => owned_refs(src, &self.borrowed),
+        };
         if refs > MAX_SSA_REFS {
             self.frame = Some(self.b.create_sized_stack_slot(cl::StackSlotData::new(
                 cl::StackSlotKind::ExplicitSlot,
@@ -2229,8 +2311,12 @@ impl Gen<'_, '_> {
         self.b.ins().jump(blocks[0], &[]);
         for (k, blk) in src.blocks.iter().enumerate() {
             self.b.switch_to_block(blocks[k]);
-            let sets = element_sets(self.ir, src, &self.uses, &blk.insts);
+            let sets = match self.traced {
+                true => Default::default(),
+                false => element_sets(self.ir, src, &self.uses, &blk.insts),
+            };
             self.pending_sets.clear();
+            self.known.clear();
             self.live.clear();
             let mut at = 0;
             while at < blk.insts.len() {
@@ -2371,6 +2457,9 @@ impl Gen<'_, '_> {
 
     // `qx_retain` (`up`) or `qx_release` of a reference word.
     fn count(&mut self, v: cl::Value, kind: u8, up: bool) {
+        if self.traced {
+            return;
+        }
         let k = self.b.ins().iconst(types::I32, i64::from(kind));
         if !self.inline_rc {
             let f = if up { self.retain } else { self.release };
@@ -2651,7 +2740,7 @@ impl Gen<'_, '_> {
                 if only_null(src.regs[*r as usize]) {
                     return self.set(*dst, x);
                 }
-                if ref_kind(src.regs[*dst as usize]) == Some(kind) {
+                if self.traced || ref_kind(src.regs[*dst as usize]) == Some(kind) {
                     self.count(x, kind, true);
                     return self.set(*dst, x);
                 }
@@ -2687,12 +2776,13 @@ impl Gen<'_, '_> {
                 args,
                 span,
             } if math_call(src, name, args, *dst) => self.math(name, *dst, args, *span)?,
+            i if self.traced && self.object(i)? => {}
             i if self.field_ref(i)?
                 || self.part_len(i)?
                 || self.same(i)?
                 || self.class_test(i)? => {}
             i if self.elem(i)? || self.enum_read(i)? => {}
-            i if builds_directly(self.ir, src, i) => self.new_value(i)?,
+            i if !self.traced && builds_directly(self.ir, src, i) => self.new_value(i)?,
             i => match heap_operands(i) {
                 Some((regs, dst, span)) => self.heap(i, regs, dst, span)?,
                 None => return Err(format!("unsupported instruction {i:?}")),
@@ -2971,6 +3061,9 @@ impl Gen<'_, '_> {
     // a call like `call`, the receiver passed as that type's own word (`qx_unbox`).
     fn dyn_call(&mut self, method: &str, dst: u32, args: &[u32], span: Span) -> Result<(), String> {
         let cands = dyn_candidates(self.ir, method);
+        if self.traced {
+            return self.object_call(&cands, dst, args, span);
+        }
         self.dyns.push(DynSite {
             types: cands.iter().map(|(t, _)| *t).collect(),
         });
@@ -3290,7 +3383,8 @@ impl Gen<'_, '_> {
         let (Some(kind), Some(ct)) = (elem_kind(t), cl_ty(t)) else {
             return Ok(false);
         };
-        if recv != r
+        if self.traced
+            || recv != r
             || ref_kind(src.regs[*base as usize]) != Some(ARRAY)
             || ref_kind(src.regs[*r as usize]) != Some(STRUCT)
             || self.uses.get(*r as usize) != Some(&1)
@@ -3440,8 +3534,13 @@ impl Gen<'_, '_> {
             return Ok(false);
         };
         let (ta, tb) = (self.src.regs[*a as usize], self.src.regs[*b as usize]);
-        let words =
-            ref_kind(ta) == ref_kind(tb) && matches!(ref_kind(ta), Some(STRUCT | ARRAY | NATIVE));
+        // Two objects of the traced heap may own the same built-in value.
+        let words = ref_kind(ta) == ref_kind(tb)
+            && match ref_kind(ta) {
+                Some(STRUCT | ARRAY) => true,
+                Some(NATIVE) => !self.traced,
+                _ => false,
+            };
         if !words && !only_null(ta) && !only_null(tb) {
             return Ok(false);
         }
@@ -3981,6 +4080,9 @@ impl Gen<'_, '_> {
     // for any other instruction.
     fn elem(&mut self, i: &Inst) -> Result<bool, String> {
         let src = self.src;
+        if self.traced {
+            return Ok(false);
+        }
         if self.elem_direct(i)? {
             return Ok(true);
         }
@@ -4213,7 +4315,7 @@ impl Gen<'_, '_> {
             span,
             moved: regs.iter().map(|r| self.moved[*r as usize]).collect(),
             narrows: None,
-            format: Vec::new(),
+            formats: Vec::new(),
         });
         let site = self.heaps.len() - 1;
         let site = self.b.ins().iconst(types::I32, site as i64);
@@ -4271,17 +4373,20 @@ impl Gen<'_, '_> {
             }
             _ => None,
         };
+        let mut inst = i.clone();
+        let mut formats = Vec::new();
+        if let Inst::Print { fmt, .. } = &mut inst {
+            formats.push(self.src.formats[*fmt as usize].clone());
+            *fmt = 0;
+        }
         self.heaps.push(HeapSite {
-            inst: i.clone(),
+            inst,
             regs: tys,
             dst,
             span,
             moved: Vec::new(),
             narrows,
-            format: match i {
-                Inst::Print { fmt, .. } => self.src.formats[*fmt as usize].clone(),
-                _ => Vec::new(),
-            },
+            formats,
         });
         let site = self
             .b

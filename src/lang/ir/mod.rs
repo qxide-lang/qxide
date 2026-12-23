@@ -293,10 +293,12 @@ pub enum Inst {
         src: Reg,
         span: Span,
     },
-    /// Payload field `index` of an enum value (of the variant a preceding test established).
+    /// Payload field `index` of an enum value of variant `tag`, which a preceding test
+    /// established.
     EnumField {
         dst: Reg,
         src: Reg,
+        tag: u32,
         index: u32,
         span: Span,
     },
@@ -773,8 +775,12 @@ impl Func {
             }
             Inst::EnumTag { dst, src, .. } => format!("{} = tag {}", r(*dst), r(*src)),
             Inst::EnumField {
-                dst, src, index, ..
-            } => format!("{} = payload {}.{index}", r(*dst), r(*src)),
+                dst,
+                src,
+                tag,
+                index,
+                ..
+            } => format!("{} = payload {}.{tag}.{index}", r(*dst), r(*src)),
             Inst::GetField {
                 dst, recv, index, ..
             } => format!("{} = field {}.{index}", r(*dst), r(*recv)),

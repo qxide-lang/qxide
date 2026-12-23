@@ -32,7 +32,19 @@ pub trait Native {
 
     /// Runs function `id` with `args` after the caller's `Machine::enter_call`. Steps, call
     /// depth and runtime errors are the IR interpreter's, charged at the same points.
-    fn call(&mut self, id: FuncId, args: Vec<Value>, m: &mut Machine) -> R<Value>;
+    fn call(
+        &mut self,
+        id: FuncId,
+        args: Vec<Value>,
+        m: &mut Machine,
+        heap: Option<Traced>,
+    ) -> R<Value>;
+}
+
+/// The traced heap of a run and the frames below a native call.
+pub struct Traced<'a> {
+    pub objects: &'a mut Objects,
+    pub frames: &'a [Frame],
 }
 
 /// `run`, with the functions `native` has compiled running as native code.
@@ -52,8 +64,6 @@ pub fn run_with(
         HeapMode::Off => None,
         mode => Some(Objects::new(&module.layouts, mode).ok_or_else(|| internal(Span::default()))?),
     };
-    // Native code would read objects of the traced heap as reference counted values.
-    let native = native.filter(|_| objects.is_none());
     let mut x = Exec {
         module,
         m: Machine::new(host, limits, module.layouts.clone()),
@@ -146,7 +156,11 @@ impl<'m> Exec<'m, '_, '_> {
         self.m.enter_call(at)?;
         if let Some(n) = self.native.as_deref_mut() {
             if n.has(id) {
-                let r = n.call(id, args, &mut self.m);
+                let heap = self.objects.as_mut().map(|objects| Traced {
+                    objects,
+                    frames: &self.frames,
+                });
+                let r = n.call(id, args, &mut self.m, heap);
                 self.m.leave_call();
                 return r;
             }
@@ -183,7 +197,9 @@ impl<'m> Exec<'m, '_, '_> {
     #[inline]
     fn safe_point(&mut self, fr: &Frame) {
         if let Some(o) = &mut self.objects {
-            o.safe_point(self.frames.iter().chain([fr]));
+            if o.due() {
+                o.safe_point(self.frames.iter().chain([fr]), &mut std::iter::empty());
+            }
         }
     }
 
@@ -241,7 +257,7 @@ impl<'m> Exec<'m, '_, '_> {
 
     fn inst(&mut self, c: &mut Circuit, f: &'m Func, fr: &mut Frame, i: &'m Inst) -> R<()> {
         let heap = match &mut self.objects {
-            Some(o) => o.inst(&mut self.m, f, i, &|r| fr.get(r)),
+            Some(o) => o.inst(&mut self.m, &f.formats, i, &|r| fr.get(r)),
             None => heap_inst(&mut self.m, i, &|r| fr.get(r)),
         };
         if let Some(r) = heap {
@@ -595,6 +611,7 @@ pub fn heap_inst(
             dst,
             src,
             index,
+            tag: _,
             span,
         } => set(
             dst,

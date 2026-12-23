@@ -9,17 +9,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::super::array::ArrayData;
-use super::super::ast::{BinOp, Ty};
+use super::super::ast::{BinOp, FmtPiece, Ty};
 use super::super::diag::Span;
 use super::super::features::HeapMode;
 use super::super::heap::shapes::{Kind, Object, Shapes, Slot, HOST};
-use super::super::heap::{Heap, Host, Ref, HEADER};
+use super::super::heap::{Heap, Host, Ref, Words, HEADER};
 use super::super::interp::Value;
 use super::super::machine::{self, checked_index, internal, Machine, R};
 use super::super::native;
 use super::super::record::{EnumVal, Layouts, StructVal};
 use super::exec::{int_of, Frame};
-use super::{Func, Inst, Reg};
+use super::{Inst, IrTy, Reg};
 
 // Bytes allocated before the first collection; less in tests, so that they have some.
 const LEAST: usize = if cfg!(test) { 4 << 20 } else { 32 << 20 };
@@ -76,13 +76,22 @@ impl Objects {
         })
     }
 
-    /// A safe point: the frames given are all there are, and no other reference is held.
-    pub fn safe_point<'f>(&mut self, frames: impl Iterator<Item = &'f Frame>) {
+    /// For native code, which reads, makes and marks objects itself.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn heap(&mut self) -> &mut Heap {
+        &mut self.heap
+    }
+
+    /// Whether `safe_point` has something to do.
+    #[inline]
+    pub fn due(&self) -> bool {
+        self.mode != HeapMode::On || self.heap.due()
+    }
+
+    /// A safe point: every reference is in one of `frames` or among the `words` of a native stack.
+    pub fn safe_point<'f>(&mut self, frames: impl Iterator<Item = &'f Frame>, words: Words) {
         match self.mode {
-            HeapMode::Off => return,
-            HeapMode::On if !self.heap.due() => return,
-            HeapMode::On => {}
-            HeapMode::Busy => {}
+            HeapMode::Off | HeapMode::On | HeapMode::Busy => {}
             HeapMode::Always => {
                 self.points += 1;
                 // Ever less often, or programs with a million objects would take hours.
@@ -104,18 +113,19 @@ impl Objects {
             literals.values().chain(&empty).for_each(|r| see(*r));
         };
         if self.mode == HeapMode::Busy {
-            self.heap.creep(&mut roots);
+            self.heap.creep(&mut roots, words);
         } else {
-            self.heap.collect(&mut roots);
+            self.heap.collect(&mut roots, words);
         }
     }
 
-    /// Runs an instruction that reads or makes a reference; `None` if `i` does neither.
+    /// Runs an instruction that reads or makes a reference; `None` if `i` does neither. `formats`
+    /// are those of its function.
     #[inline(never)]
     pub fn inst(
         &mut self,
         m: &mut Machine,
-        f: &Func,
+        formats: &[Vec<FmtPiece>],
         i: &Inst,
         get: &dyn Fn(Reg) -> Value,
     ) -> Option<R<Option<(Reg, Value)>>> {
@@ -145,7 +155,7 @@ impl Objects {
             | Inst::HostText { .. } => None,
             _ => return None,
         };
-        let v = self.value(m, f, i, get);
+        let v = self.value(m, formats, i, get);
         Some(v.map(|v| dst.map(|d| (d, v))))
     }
 
@@ -153,7 +163,7 @@ impl Objects {
     fn value(
         &mut self,
         m: &mut Machine,
-        f: &Func,
+        formats: &[Vec<FmtPiece>],
         i: &Inst,
         get: &dyn Fn(Reg) -> Value,
     ) -> R<Value> {
@@ -327,7 +337,7 @@ impl Objects {
             }
             Inst::Print { fmt, args, span } => {
                 let vals = all(args).into_iter().map(|v| self.shallow(v)).collect();
-                m.print(&f.formats[*fmt as usize], vals, *span)
+                m.print(&formats[*fmt as usize], vals, *span)
             }
             Inst::HostText { src, span } => {
                 if let Value::Str(s) = self.shallow(get(*src)) {
@@ -737,6 +747,59 @@ impl Objects {
 
     fn import_all(&mut self, vals: Vec<Value>, span: Span) -> R<Vec<Value>> {
         vals.into_iter().map(|v| self.import(v, span)).collect()
+    }
+}
+
+/// `v` in a register of type `t` as a word of native code: an object's address, 0 for `null`.
+/// `None` if `t` does not allow the value, so that native code can trust the types it reads by.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub fn to_word(o: &Objects, layouts: &Layouts, v: Value, t: IrTy) -> Option<u64> {
+    let want = match t {
+        IrTy::Opt(id) => match Ty::Opt(id).opt() {
+            Some(Ty::Error) | None => return matches!(v, Value::Unit).then_some(0),
+            Some(_) if matches!(v, Value::Unit) => return Some(0),
+            Some(t) => IrTy::of(t),
+        },
+        t => t,
+    };
+    let v = match want {
+        IrTy::F64 => machine::coerce(v, Ty::Double),
+        _ => v,
+    };
+    Some(match (&v, want) {
+        (Value::Int(n), IrTy::I64) => *n as u64,
+        (Value::Double(x), IrTy::F64) => x.to_bits(),
+        (Value::Bool(b), IrTy::Bool) => u64::from(*b),
+        (Value::Obj(r), _) => {
+            let is = |want: Ty| o.dyn_type(&v).is_some_and(|t| layouts.is_type(t, want));
+            let ok = match want {
+                IrTy::Str => matches!(o.owned(*r), Some(Value::Str(_))),
+                IrTy::Native(_) => matches!(o.owned(*r), Some(Value::Native(_))),
+                IrTy::Array(id) => {
+                    let elem = Ty::Array(id).elem().and_then(Kind::of);
+                    elem.is_some() && o.array(&v).map(|(k, _, _)| k) == elem
+                }
+                IrTy::Struct(id) => is(Ty::Struct(id)),
+                IrTy::Enum(id) => is(Ty::Enum(id)),
+                IrTy::Iface(_) => o.dyn_type(&v).is_some(),
+                _ => false,
+            };
+            return ok.then_some(r.0);
+        }
+        _ => return None,
+    })
+}
+
+/// The value of the word `w` of a register of type `t`, made by `to_word`.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub fn from_word(w: u64, t: IrTy) -> Value {
+    match t {
+        IrTy::I64 => Value::Int(w as i64),
+        IrTy::F64 => Value::Double(f64::from_bits(w)),
+        IrTy::Bool => Value::Bool(w & 0xff != 0),
+        IrTy::Unit => Value::Unit,
+        _ if w == 0 => Value::Unit,
+        _ => Value::Obj(Ref(w)),
     }
 }
 

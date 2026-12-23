@@ -193,16 +193,25 @@ A? no() { return null; } void main() { BODY }";
     });
 }
 
-// What the heap did when it ran `src`, which prints `text`.
+// What the heap did when it ran `src`, which prints `text`: the fewest cycles and the most memory
+// of the engines that use it.
 fn stats_of(src: &str, text: &str) -> Stats {
     features::set_classes(true);
     features::set_heap(HeapMode::On);
-    objects::STATS.with(|s| s.set(Default::default()));
-    let out = features::with_edition(true, || super::super::edition_tests::on(Engine::Ir, src));
+    let run = |engine| {
+        objects::STATS.with(|s| s.set(Default::default()));
+        let out = features::with_edition(true, || super::super::edition_tests::on(engine, src));
+        assert!(out.contains(text), "{engine:?}: {out}");
+        objects::STATS.with(|s| s.get())
+    };
+    let (a, b) = (run(Engine::Ir), run(Engine::Jit));
     features::set_heap(HeapMode::Off);
     features::set_classes(false);
-    assert!(out.contains(text), "{out}");
-    objects::STATS.with(|s| s.get())
+    Stats {
+        cycles: a.cycles.min(b.cycles),
+        live: a.live.max(b.live),
+        held: a.held.max(b.held),
+    }
 }
 
 #[test]
@@ -228,4 +237,76 @@ void main() { int s = 0; for i in 0..700 { N a = new N(null, new int[12000]); N 
     let stats = stats_of(src, "8400000");
     assert!(stats.cycles > 2, "{stats:?}");
     assert!(stats.held < 24 << 20, "{stats:?}");
+}
+
+// Native code collects while the interpreter below it holds qubits and objects of its own, and
+// while its own references are only in registers and stack slots.
+#[test]
+fn native_code_collects_below_a_function_with_qubits() {
+    with_classes(|| {
+        all_modes(
+            "class Node { int v; Node? next; int[] data; }
+Node chain(int n) { Node head = new Node(0, null, new int[3]); for i in 1..n { Node m = new Node(i, head, new int[2 + i % 5]); m.data[0] = i; head = m; } return head; }
+int total(Node? n) { int sum = 0; while n != null { sum += n!.v + n!.data[0]; n = n!.next; } return sum; }
+int deep(Node n, int k) { if k == 0 { return n.v; } Node m = new Node(k, n, new int[1]); int below = deep(m, k - 1); return below + m.v + n.v + total(chain(3)); }
+void main() {
+    Qubit q = qubit();
+    h(q);
+    Node mine = chain(20);
+    String s = \"a\" + mine.v;
+    Node far = chain(300);
+    int d = deep(mine, 40);
+    Bit b = measure(q);
+    println(\"{} {} {} {}\", total(mine), total(far), d, s);
+}",
+            "380 89700 ",
+        );
+    });
+}
+
+// Moves references between fields and elements with nothing but a local variable holding them in
+// between, while the heap marks one object at every allocation.
+#[test]
+fn native_stores_show_the_heap_what_they_overwrite() {
+    with_classes(|| {
+        all_modes(
+            "class Node { int v; Node? next; }
+int churn(Node?[] a, Node?[] b, Node[] c, int rounds) {
+    int junk = 0;
+    for r in 0..rounds {
+        int i = r * 7 % 48; int j = r * 11 % 48; int k = r * 5 % 48;
+        Node? x = a[i]; a[i] = null;
+        int[] t = new int[3]; junk += t[1];
+        Node? y = b[j]; b[j] = x;
+        junk += new Node(r, null).v;
+        Node? z = c[k].next; c[k].next = y;
+        junk += new Node(r, null).v;
+        a[i] = z;
+    }
+    return junk % 1000;
+}
+int sum(Node?[] a) { int s = 0; for i in 0..48 { if a[i] != null { s += a[i]!.v; } } return s; }
+void main() {
+    Node?[] a = new Node?[48]; Node?[] b = new Node?[48]; Node[] c = nodes(48);
+    for i in 0..48 { a[i] = new Node(i, null); b[i] = new Node(100 + i, null); c[i].next = new Node(1000 + i, null); }
+    churn(a, b, c, 6000);
+    int s = sum(a) + sum(b);
+    for i in 0..48 { if c[i].next != null { s += c[i].next!.v; } }
+    println(\"{}\", s);
+}
+Node[] nodes(int n) { List<Node> l = new List<Node>(); for i in 0..n { l.add(new Node(i, null)); } return l.toArray(); }",
+            "56184",
+        );
+    });
+}
+
+#[test]
+fn small_objects_made_in_a_loop_are_freed() {
+    // 32 MB of objects made without any other call, one of them alive at a time.
+    let src = "class N { long v; long w; }
+long make(int n) { long s = 0; for i in 0..n { N a = new N(i, 1); s += a.w; } return s; }
+void main() { println(\"{}\", make(1000000)); }";
+    let stats = stats_of(src, "1000000");
+    assert!(stats.cycles > 2, "{stats:?}");
+    assert!(stats.held < 12 << 20, "{stats:?}");
 }

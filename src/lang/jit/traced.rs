@@ -1,0 +1,678 @@
+// Native code on the traced heap (docs/design/heap.md, `--experimental heap`). A reference is the
+// address of an object, 0 for `null`, and nothing counts it: a collection finds the references of
+// native code by looking at every word of its stack. That happens only where a helper that may
+// allocate begins, when the helper itself holds none.
+
+use super::super::ast::TyId;
+use super::super::heap::shapes::{Kind, Shapes, Slot};
+use super::super::heap::{Heap, HEADER};
+use super::super::ir::exec::Traced;
+use super::super::ir::objects::{from_word, to_word};
+use super::*;
+
+// The registers a called function has to preserve: native code may keep references in them across
+// a call, and no function in between needs to have saved them.
+#[cfg(target_arch = "x86_64")]
+const SAVED: usize = 8;
+#[cfg(target_arch = "aarch64")]
+const SAVED: usize = 12;
+
+/// Whether this machine's registers can be read (`stack_words`).
+pub const SUPPORTED: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const SAVED: usize = 1;
+
+fn save_registers(_to: &mut [u64; SAVED]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: writes the eight words of `_to` and changes nothing else.
+    unsafe {
+        std::arch::asm!(
+            "mov [{0}], rbx",
+            "mov [{0} + 8], rbp",
+            "mov [{0} + 16], rdi",
+            "mov [{0} + 24], rsi",
+            "mov [{0} + 32], r12",
+            "mov [{0} + 40], r13",
+            "mov [{0} + 48], r14",
+            "mov [{0} + 56], r15",
+            in(reg) _to.as_mut_ptr(),
+            options(nostack, preserves_flags)
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: writes the twelve words of `_to` and changes nothing else.
+    unsafe {
+        std::arch::asm!(
+            "stp x19, x20, [{0}]",
+            "stp x21, x22, [{0}, #16]",
+            "stp x23, x24, [{0}, #32]",
+            "stp x25, x26, [{0}, #48]",
+            "stp x27, x28, [{0}, #64]",
+            "stp x29, x30, [{0}, #80]",
+            in(reg) _to.as_mut_ptr(),
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+// Shows `see` every word from here up to `top`, an address in the frame that called native code:
+// the frames of native code and of the helper, and the registers they preserve.
+#[inline(never)]
+fn stack_words(top: usize, see: &mut dyn FnMut(&mut dyn Iterator<Item = u64>)) {
+    let mut saved = [0u64; SAVED];
+    save_registers(std::hint::black_box(&mut saved));
+    let from = std::hint::black_box(saved.as_ptr()).expose_provenance();
+    // SAFETY: aligned words of this thread's own stack, between a live local variable here and one
+    // of a caller. Some were never written: `read_volatile` takes whatever is there.
+    let mut words = (from..top)
+        .step_by(8)
+        .map(|p| unsafe { std::ptr::with_exposed_provenance::<u64>(p).read_volatile() });
+    see(&mut words);
+}
+
+// Where a helper that may allocate begins: collects if it is time.
+//
+// SAFETY: `rt` belongs to a run on the traced heap.
+#[inline]
+unsafe fn safe_point(rt: &Rt) {
+    if unsafe { (*rt.objects).due() } {
+        unsafe { collect(rt) }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn collect(rt: &Rt) {
+    // SAFETY: both live as long as the native call, and native code holds no borrow of them.
+    let (o, frames) = unsafe { (&mut *rt.objects, &*rt.frames) };
+    stack_words(rt.top, &mut |words| o.safe_point(frames.iter(), words));
+}
+
+/// `qx_heap` on the traced heap.
+pub extern "C" fn qx_object(ctx: *mut Ctx, site: u32, ops: *const u64) -> u8 {
+    // SAFETY: as in `qx_heap`; `objects` is the heap of this run.
+    let ctx = unsafe { &mut *ctx };
+    let rt = unsafe { &mut *ctx.rt };
+    unsafe { safe_point(rt) };
+    let m = unsafe { &mut *rt.machine };
+    let o = unsafe { &mut *rt.objects };
+    let s = unsafe { &(&*rt.heaps)[site as usize] };
+    let words = unsafe { std::slice::from_raw_parts(ops, s.regs.len()) };
+    let null = |(w, (_, t)): (&u64, &(Reg, IrTy))| is_ref(*t) && *w == 0 && !nullable(*t);
+    if words.iter().zip(&s.regs).any(null) {
+        rt.err = Some(internal(s.span));
+        return 1;
+    }
+    let get = |r: Reg| {
+        let k = s.regs.iter().position(|(x, _)| *x == r);
+        k.map_or(Value::Unit, |k| from_word(words[k], s.regs[k].1))
+    };
+    m.set_budget(ctx.steps, ctx.next_poll);
+    let r = o.inst(m, &s.formats, &s.inst, &get);
+    let r = r.unwrap_or_else(|| Err(internal(s.span)));
+    let (steps, next_poll, _) = m.budget();
+    ctx.steps = steps;
+    ctx.next_poll = next_poll;
+    let word = match (r, s.dst) {
+        (Ok(Some((_, v))), Some((_, t))) if cl_ty(t).is_some() => to_word(o, &m.layouts(), v, t),
+        (Ok(_), _) => return 0,
+        (Err(d), _) => {
+            rt.err = Some(d);
+            return 1;
+        }
+    };
+    match word {
+        Some(w) => ctx.ret = w,
+        None => rt.err = Some(internal(s.span)),
+    }
+    u8::from(word.is_none())
+}
+
+/// Native code found no free cell for an object of `shape` with `body` bytes after its header.
+pub extern "C" fn qx_object_new(ctx: *mut Ctx, shape: u32, body: *const u64) -> u64 {
+    // SAFETY: as in `qx_object`.
+    unsafe {
+        let rt = &*(*ctx).rt;
+        safe_point(rt);
+        (*rt.objects).heap().alloc(shape, 0, body as usize).0
+    }
+}
+
+/// Native code overwrites the reference `old` in an object while the heap is marking.
+pub extern "C" fn qx_barrier(ctx: *mut Ctx, old: u64) {
+    // SAFETY: as in `qx_object`; `old` is 0 or a live object.
+    unsafe { (*(*(*ctx).rt).objects).heap().barrier(old) }
+}
+
+impl Jit<'_> {
+    /// `Native::call` on the traced heap.
+    pub fn call_traced(
+        &mut self,
+        id: FuncId,
+        args: Vec<Value>,
+        m: &mut Machine,
+        heap: Traced,
+    ) -> R<Value> {
+        let f = &self.ir.funcs[id as usize];
+        let entry = self.entries[id as usize].ok_or_else(|| internal(f.span))?;
+        if args.len() != f.params.len() {
+            return Err(internal(f.span));
+        }
+        // The entry loads these into registers before anything can collect.
+        let mut raw: Vec<u64> = Vec::with_capacity(args.len());
+        for ((v, ty), p) in args.into_iter().zip(&f.param_tys).zip(&f.params) {
+            let w = to_word(heap.objects, &m.layouts(), coerce(v, *ty), p.ty);
+            raw.push(w.ok_or_else(|| internal(f.span))?);
+        }
+        let (mut rt, mut ctx) = self.context(m);
+        let view = heap.objects.heap().view();
+        (ctx.marking, ctx.sizes) = (view.marking, view.sizes);
+        rt.objects = heap.objects;
+        rt.frames = heap.frames;
+        let status = enter(entry, &mut ctx, &mut rt, &raw);
+        m.set_budget(ctx.steps, ctx.next_poll);
+        m.set_depth(ctx.depth as usize);
+        if status != 0 {
+            return Err(rt.err.take().unwrap_or_else(|| internal(f.span)));
+        }
+        match f.ret {
+            IrTy::Unit => Ok(Value::Unit),
+            t if is_ref(t) && ctx.ret == 0 && !nullable(t) => Err(internal(f.span)),
+            t => Ok(from_word(ctx.ret, t)),
+        }
+    }
+}
+
+// Runs `entry`; its frames, and those of everything it calls, are below this one.
+#[inline(never)]
+fn enter(entry: Entry, ctx: &mut Ctx, rt: &mut Rt, raw: &[u64]) -> u8 {
+    let mut top = 0u64;
+    rt.top = std::hint::black_box(std::ptr::from_mut(&mut top)).expose_provenance();
+    ctx.rt = rt;
+    // SAFETY: as in `Jit::call`.
+    unsafe { entry(ctx, raw.as_ptr()) }
+}
+
+/// What the objects of a program look like.
+pub struct Traces {
+    shapes: Shapes,
+    // Whether native code takes free cells itself. In the test modes every allocation passes a
+    // safe point instead.
+    inline: bool,
+}
+
+impl Traces {
+    pub fn of(m: &Module, mode: HeapMode) -> Option<Traces> {
+        let (shapes, _) = Shapes::of(&m.layouts)?;
+        Some(Traces {
+            shapes,
+            inline: mode == HeapMode::On,
+        })
+    }
+}
+
+// The `load_kind` kind of a number or `boolean`; `None` for a reference.
+fn number(k: Kind) -> Option<u32> {
+    Some(match k {
+        Kind::I64 => 0,
+        Kind::F64 => 1,
+        Kind::Bool => 2,
+        Kind::I32 => I32S,
+        Kind::I16 => I16S,
+        Kind::I8 => I8S,
+        Kind::F32 => F32S,
+        Kind::Ref => return None,
+    })
+}
+
+impl Gen<'_, '_> {
+    fn shapes(&self) -> Result<&Shapes, String> {
+        Ok(&self.traces.ok_or("no shapes")?.shapes)
+    }
+
+    // The object in register `r`, checked not to be 0: only a bug in lowering could make it so,
+    // and `qx_object` reports that.
+    fn object_in(&mut self, r: Reg, i: &Inst) -> Result<cl::Value, String> {
+        let w = self.get(r)?;
+        if self.known.insert(w) {
+            self.leave_unless(w, i)?;
+        }
+        Ok(w)
+    }
+
+    // Half of the header of the object `w`: its shape at 0, its length at 4. They never change, so
+    // a load may be left out after another one. It must not move: `w` may be 0 before its check.
+    fn header(&mut self, w: cl::Value, at: i32) -> cl::Value {
+        let flags = MemFlagsData::trusted().with_readonly(true);
+        self.b.ins().load(types::I32, flags, w, at)
+    }
+
+    fn length(&mut self, w: cl::Value) -> cl::Value {
+        let n = self.header(w, 4);
+        self.b.ins().uextend(types::I64, n)
+    }
+
+    /// Runs `i` in native code if it reads, writes or makes an object in a way native code knows.
+    pub fn object(&mut self, i: &Inst) -> Result<bool, String> {
+        let kind_of = |r: Reg| ref_kind(self.src.regs[r as usize]);
+        match i {
+            Inst::Index {
+                dst, base, index, ..
+            } if kind_of(*base) == Some(ARRAY) => {
+                let Some(t) = self.declared(*base, None).filter(|t| self.fits(*dst, *t)) else {
+                    return Ok(false);
+                };
+                let at = self.element_at(i, *base, *index, t)?;
+                self.read(*dst, at, t)?;
+            }
+            Inst::SetIndex {
+                base,
+                index,
+                op,
+                value,
+                span,
+            } if kind_of(*base) == Some(ARRAY) => {
+                let Some(t) = self
+                    .declared(*base, None)
+                    .filter(|t| self.storable(*value, *t, *op))
+                else {
+                    return Ok(false);
+                };
+                let at = self.element_at(i, *base, *index, t)?;
+                self.write(at, *op, *value, t, *span)?;
+            }
+            Inst::GetField {
+                dst, recv, index, ..
+            } => {
+                let Some((t, slot)) = self.field(*recv, *index)? else {
+                    return Ok(false);
+                };
+                if !self.fits(*dst, t) {
+                    return Ok(false);
+                }
+                let w = self.object_in(*recv, i)?;
+                let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
+                self.read(*dst, at, t)?;
+            }
+            Inst::SetField {
+                base,
+                index,
+                op,
+                value,
+                span,
+            } => {
+                let Some((t, slot)) = self.field(*base, *index)? else {
+                    return Ok(false);
+                };
+                if !self.storable(*value, t, *op) {
+                    return Ok(false);
+                }
+                let w = self.object_in(*base, i)?;
+                let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
+                self.write(at, *op, *value, t, *span)?;
+            }
+            Inst::EnumField {
+                dst,
+                src,
+                tag,
+                index,
+                ..
+            } => {
+                let IrTy::Enum(id) = self.src.regs[*src as usize] else {
+                    return Ok(false);
+                };
+                let declared = self.ir.layouts.payload(Ty::Enum(id), *tag);
+                let t = declared.and_then(|d| d.get(*index as usize).copied());
+                let Some(t) = t.filter(|t| self.fits(*dst, *t)) else {
+                    return Ok(false);
+                };
+                let o = self.shapes()?.variant(id, *tag).ok_or("variant shape")?;
+                let (shape, at) = (o.shape, o.slots[*index as usize].at);
+                let w = self.object_in(*src, i)?;
+                let found = self.header(w, 0);
+                let same = self
+                    .b
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, found, i64::from(shape));
+                self.leave_unless(same, i)?;
+                let at = self.b.ins().iadd_imm_s(w, i64::from(at));
+                self.read(*dst, at, t)?;
+            }
+            Inst::EnumTag { dst, src, .. } => {
+                let IrTy::Enum(id) = self.src.regs[*src as usize] else {
+                    return Ok(false);
+                };
+                let first = self.shapes()?.variant(id, 0).ok_or("enum shape")?.shape;
+                let w = self.object_in(*src, i)?;
+                let shape = self.header(w, 0);
+                let shape = self.b.ins().uextend(types::I64, shape);
+                let tag = self.b.ins().iadd_imm_s(shape, -i64::from(first));
+                self.set(*dst, tag)?;
+            }
+            Inst::Len { dst, src, .. } if kind_of(*src) == Some(ARRAY) => {
+                let w = self.object_in(*src, i)?;
+                let n = self.length(w);
+                self.set(*dst, n)?;
+            }
+            Inst::As { dst, src, ty } => return self.instance(*dst, *src, *ty),
+            Inst::NewStruct {
+                dst,
+                ty: Ty::Struct(id),
+                args,
+                span,
+            } if builds_directly(self.ir, self.src, i) => {
+                let o = self.shapes()?.object(*id).ok_or("struct shape")?;
+                let (shape, body, slots) = (o.shape, o.body, o.slots.clone());
+                let l = self.ir.layouts.fields(Ty::Struct(*id));
+                let tys = l.map(|l| l.iter().map(|(_, t)| *t).collect::<Vec<_>>());
+                self.make(
+                    *dst,
+                    (shape, body),
+                    &slots,
+                    &tys.unwrap_or_default(),
+                    args,
+                    *span,
+                )?;
+            }
+            Inst::NewEnum {
+                dst,
+                ty: ty @ Ty::Enum(id),
+                tag,
+                args,
+                span,
+            } if builds_directly(self.ir, self.src, i) => {
+                let o = self.shapes()?.variant(*id, *tag).ok_or("variant shape")?;
+                let (shape, body, slots) = (o.shape, o.body, o.slots.clone());
+                let tys = self.ir.layouts.payload(*ty, *tag).unwrap_or_default();
+                self.make(*dst, (shape, body), &slots, &tys, args, *span)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    // Whether register `r` holds what a slot declared `t` does.
+    fn fits(&self, r: Reg, t: Ty) -> bool {
+        let (have, t) = (self.src.regs[r as usize], IrTy::of(t));
+        have == t || is_ref(have) && is_ref(t)
+    }
+
+    // Whether native code can store `value` in a slot declared `t`, or `op` them.
+    fn storable(&self, value: Reg, t: Ty, op: Option<BinOp>) -> bool {
+        if op.is_some() && (is_ref(IrTy::of(t)) || t == Ty::Boolean) {
+            return false;
+        }
+        self.fits(value, t) || t == Ty::Double && self.src.regs[value as usize] == IrTy::I64
+    }
+
+    // The declared type and the place of field `f` of the struct in `base`.
+    fn field(&self, base: Reg, f: u32) -> Result<Option<(Ty, Slot)>, String> {
+        let IrTy::Struct(id) = self.src.regs[base as usize] else {
+            return Ok(None);
+        };
+        let slot = self
+            .shapes()?
+            .object(id)
+            .and_then(|o| o.slots.get(f as usize));
+        Ok(self.declared(base, Some(f)).zip(slot.copied()))
+    }
+
+    // The address of an element, declared `t`, of the array in `base`.
+    fn element_at(&mut self, i: &Inst, base: Reg, index: Reg, t: Ty) -> Result<cl::Value, String> {
+        let size = Kind::of(t).ok_or("element kind")?.size();
+        let w = self.object_in(base, i)?;
+        let n = self.length(w);
+        let k = self.get(index)?;
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
+        self.leave_unless(inside, i)?;
+        let shift = i64::from(size.trailing_zeros());
+        let off = self.b.ins().ishl_imm_u(k, shift);
+        let at = self.b.ins().iadd(w, off);
+        Ok(self.b.ins().iadd_imm_s(at, HEADER as i64))
+    }
+
+    // `dst = *at`, of a slot declared `t`.
+    fn read(&mut self, dst: Reg, at: cl::Value, t: Ty) -> Result<(), String> {
+        let ct = cl_ty(IrTy::of(t)).ok_or("slot type")?;
+        let v = match number(Kind::of(t).ok_or("slot kind")?) {
+            Some(kind) => self.load_kind(at, kind, ct),
+            None => self.b.ins().load(ct, MemFlagsData::trusted(), at, 0),
+        };
+        self.set(dst, v)
+    }
+
+    // `*at = value` or `*at op= value`, of a slot declared `t`.
+    fn write(
+        &mut self,
+        at: cl::Value,
+        op: Option<BinOp>,
+        value: Reg,
+        t: Ty,
+        span: Span,
+    ) -> Result<(), String> {
+        if let Some(kind) = number(Kind::of(t).ok_or("slot kind")?) {
+            return self.store_through(at, op, value, (kind, t), span);
+        }
+        self.charge(1, vec![(1, span)]);
+        let v = self.get(value)?;
+        // The deletion barrier: while the heap is marking, it is shown what goes away.
+        let flags = MemFlagsData::trusted();
+        let (show, store) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(show);
+        let marking = self.b.ins().load(types::I64, flags, self.ctx, MARKING);
+        let marking = self.b.ins().load(types::I8, flags, marking, 0);
+        self.b.ins().brif(marking, show, &[], store, &[]);
+        self.b.switch_to_block(show);
+        let old = self.b.ins().load(types::I64, flags, at, 0);
+        self.b.ins().call(self.barrier, &[self.ctx, old]);
+        self.b.ins().jump(store, &[]);
+        self.b.switch_to_block(store);
+        self.b.ins().store(flags, v, at, 0);
+        Ok(())
+    }
+
+    // `x instanceof C` and `(C) x`: the object has the shape of `C` or of one of the few below it.
+    fn instance(&mut self, dst: Reg, src: Reg, ty: Ty) -> Result<bool, String> {
+        const MAX_BELOW: usize = 8;
+        let below = self.ir.layouts.below(ty);
+        if !matches!(ty, Ty::Struct(_)) || below.is_empty() || below.len() > MAX_BELOW {
+            return Ok(false);
+        }
+        let shape = |id: &TyId| self.shapes().ok()?.object(*id).map(|o| o.shape);
+        let shapes: Option<Vec<u32>> = below.iter().map(shape).collect();
+        let shapes = shapes.ok_or("struct shape")?;
+        let w = self.get(src)?;
+        let (look, done) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(done, types::I64);
+        self.b
+            .ins()
+            .brif(w, look, &[], done, &[cl::BlockArg::Value(w)]);
+        self.b.switch_to_block(look);
+        let found = self.header(w, 0);
+        let mut any = self.b.ins().iconst(types::I8, 0);
+        for s in shapes {
+            let is = self.b.ins().icmp_imm_u(IntCC::Equal, found, i64::from(s));
+            any = self.b.ins().bor(any, is);
+        }
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let v = self.b.ins().select(any, w, zero);
+        self.b.ins().jump(done, &[cl::BlockArg::Value(v)]);
+        self.b.switch_to_block(done);
+        let v = self.b.block_params(done)[0];
+        self.set(dst, v)?;
+        Ok(true)
+    }
+
+    // `new P(...)` or `E.V(...)`, charged first like `Machine::charge_struct`.
+    fn make(
+        &mut self,
+        dst: Reg,
+        (shape, body): (u32, usize),
+        slots: &[Slot],
+        tys: &[Ty],
+        args: &[Reg],
+        span: Span,
+    ) -> Result<(), String> {
+        let steps = args.len() as u64 * layout::VALUE_BYTES as u64 * STR_BYTE_STEPS;
+        if steps > 0 {
+            self.charge(steps, vec![(steps, span)]);
+        }
+        let w = self.allocate(shape, body)?;
+        // Nothing can collect before every field is there.
+        let flags = MemFlagsData::trusted();
+        for ((r, slot), t) in args.iter().zip(slots).zip(tys) {
+            let v = self.get(*r)?;
+            let at = self.b.ins().iadd_imm_s(w, i64::from(slot.at));
+            match number(slot.kind) {
+                Some(kind) => self.save_kind(at, v, kind, *t),
+                None => {
+                    self.b.ins().store(flags, v, at, 0);
+                }
+            }
+        }
+        self.known.insert(w);
+        self.set(dst, w)
+    }
+
+    // A new object: the next free cell of its size, or `qx_object_new` when the run is used up.
+    fn allocate(&mut self, shape: u32, body: usize) -> Result<cl::Value, String> {
+        let flags = MemFlagsData::trusted();
+        let inline = self.traces.is_some_and(|t| t.inline);
+        let ptr = self.config.pointer_type();
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(done, types::I64);
+        match Heap::cell(body).filter(|_| inline) {
+            Some((at, step)) => {
+                self.b.set_cold_block(slow);
+                let sizes = self.b.ins().load(types::I64, flags, self.ctx, SIZES);
+                let cur = self.b.ins().load(types::I64, flags, sizes, at as i32);
+                let end = self.b.ins().load(types::I64, flags, sizes, at as i32 + 8);
+                let fast = self.b.create_block();
+                let used = self.b.ins().icmp(IntCC::Equal, cur, end);
+                self.b.ins().brif(used, slow, &[], fast, &[]);
+                self.b.switch_to_block(fast);
+                let next = self.b.ins().iadd_imm_s(cur, step as i64);
+                self.b.ins().store(flags, next, sizes, at as i32);
+                let header = self.b.ins().iconst(types::I64, i64::from(shape));
+                self.b.ins().store(flags, header, cur, 0);
+                self.b.ins().jump(done, &[cl::BlockArg::Value(cur)]);
+            }
+            None => {
+                self.b.ins().jump(slow, &[]);
+            }
+        }
+        self.b.switch_to_block(slow);
+        let shape = self.b.ins().iconst(types::I32, i64::from(shape));
+        let body = self.b.ins().iconst(ptr, body as i64);
+        let call = self.b.ins().call(self.new, &[self.ctx, shape, body]);
+        let w = self.b.inst_results(call)[0];
+        self.b.ins().jump(done, &[cl::BlockArg::Value(w)]);
+        self.b.switch_to_block(done);
+        Ok(self.b.block_params(done)[0])
+    }
+
+    /// `dyn_call`: the shape of the receiver picks the method.
+    pub fn object_call(
+        &mut self,
+        cands: &[(Ty, FuncId)],
+        dst: u32,
+        args: &[u32],
+        span: Span,
+    ) -> Result<(), String> {
+        let recv = self.get(args[0])?;
+        let null = self.b.ins().icmp_imm_s(IntCC::Equal, recv, 0);
+        self.fail_if(null, internal(span));
+        let shape = self.header(recv, 0);
+        let vals = self.enter_call(args, span)?;
+        self.store_budget();
+        let (merge, missing) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(merge, types::I8);
+        self.b.set_cold_block(missing);
+        let mut switch = cranelift_frontend::Switch::new();
+        let mut branches = Vec::with_capacity(cands.len());
+        for (ty, func) in cands {
+            let blk = self.b.create_block();
+            branches.push((blk, *func));
+            let mut tag = 0;
+            while let Some(o) = match ty {
+                Ty::Struct(id) if tag == 0 => self.shapes()?.object(*id),
+                Ty::Enum(id) => self.shapes()?.variant(*id, tag),
+                _ => None,
+            } {
+                switch.set_entry(u128::from(o.shape), blk);
+                tag += 1;
+            }
+        }
+        switch.emit(&mut self.b, shape, missing);
+        for (blk, func) in branches {
+            self.b.switch_to_block(blk);
+            let callee = *self.callees.get(&func).ok_or("callee not declared")?;
+            let c = self.b.ins().call(callee, &vals);
+            let st = self.b.inst_results(c)[0];
+            self.b.ins().jump(merge, &[cl::BlockArg::Value(st)]);
+        }
+        self.b.switch_to_block(missing);
+        self.fail_here(internal(span));
+        self.b.switch_to_block(merge);
+        let st = self.b.block_params(merge)[0];
+        self.leave_call(st, dst)
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static FOUND: Cell<u32> = const { Cell::new(0) };
+    }
+
+    const MARK: u64 = 0x5EED_0000_1234_0000;
+
+    extern "C" fn look() {
+        let here = 0u64;
+        // A little above this frame: what is there is not looked for.
+        let top = std::ptr::from_ref(&here).addr() + 64;
+        stack_words(top & !7, &mut |words| {
+            let mut found = 0;
+            for w in words {
+                if w & !0xf == MARK {
+                    found |= 1u32 << (w & 0xf);
+                }
+            }
+            FOUND.set(found);
+        });
+    }
+
+    // References that native code keeps only in registers its helpers preserve are seen.
+    #[test]
+    fn preserved_registers_are_looked_at() {
+        // SAFETY: calls `look` with an aligned stack; every register it changes is listed, and
+        // `rbx`, which cannot be, is put back.
+        unsafe {
+            std::arch::asm!(
+                "push rbx",
+                "mov rbx, rsp",
+                "and rsp, -16",
+                "sub rsp, 32",
+                "mov r12, {mark}",
+                "lea r13, [r12 + 1]",
+                "lea r14, [r12 + 2]",
+                "lea r15, [r12 + 3]",
+                "call {look}",
+                "mov rsp, rbx",
+                "pop rbx",
+                mark = const MARK,
+                look = sym look,
+                out("r12") _,
+                out("r13") _,
+                out("r14") _,
+                out("r15") _,
+                clobber_abi("C"),
+            );
+        }
+        assert_eq!(FOUND.get(), 0b1111);
+    }
+}

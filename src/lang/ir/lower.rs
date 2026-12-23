@@ -732,10 +732,9 @@ impl<'p, 'a> FnLower<'p, 'a> {
             self.switch(body);
             let mut scope = Vec::new();
             if let (PatKind::Variant { name, binds, .. }, IrTy::Enum(id)) = (&p.kind, self.ty(v)) {
-                let tys = self
+                let (tag, tys) = self
                     .layouts
                     .variant(Ty::Enum(id), &name.name)
-                    .map(|(_, t)| t)
                     .unwrap_or_default();
                 for (i, b) in binds.iter().enumerate() {
                     if b.name == "_" {
@@ -746,6 +745,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
                     self.emit(Inst::EnumField {
                         dst: r,
                         src: v,
+                        tag,
                         index: i as u32,
                         span: b.span,
                     });
@@ -819,6 +819,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
             self.emit(Inst::EnumField {
                 dst: r,
                 src: v,
+                tag: fail,
                 index: 0,
                 span,
             });
@@ -841,6 +842,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
         self.emit(Inst::EnumField {
             dst,
             src: v,
+            tag: ok,
             index: 0,
             span,
         });
