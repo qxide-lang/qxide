@@ -630,3 +630,20 @@ fn a_method_of_a_wrong_receiver_is_not_an_error_of_its_own() {
     );
     assert!(out.contains("Q0214") && !out.contains("Q0203"), "{out}");
 }
+
+#[test]
+fn type_arguments_are_found_through_implemented_interfaces() {
+    prints(
+        "interface Fn<A, B> { B apply(A x); }
+class Off implements Fn<int, String> { int k; String apply(int x) { return \"v\" + (x + this.k); } }
+class Far extends Off { String apply(int x) { return super.apply(x) + \"!\"; } }
+struct Twin<T> implements Fn<int, T[]> { T it; T[] apply(int x) { T[] r = {this.it, this.it}; return r; } }
+<C> C run(Fn<int, C> f) { return f.apply(1); }
+<C> C or(Fn<int, C>? f, C other) { if f == null { return other; } return f.apply(2); }
+void main() {
+    println(\"{} {} {}\", run(new Off(2)), run(new Far(3)), len(run(new Twin<double>(1.5))));
+    println(\"{} {}\", or(new Off(5), \"no\"), or(null, \"no\"));
+}",
+        &["v3 v4! 2", "v7 no"],
+    );
+}

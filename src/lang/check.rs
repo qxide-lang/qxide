@@ -902,6 +902,28 @@ impl Checker {
         }
     }
 
+    // What `t` is where a type like `want` is expected: for `Fn<int, C>`, the `Fn<..>` that the
+    // struct, class or enum `t` implements. `t` itself if there is none.
+    fn seen_as(&self, t: Ty, want: Ty) -> Ty {
+        let act = t.opt().unwrap_or(t);
+        let base = |t: Ty| t.generic_args().map(|(b, _)| b);
+        let want = base(want.opt().unwrap_or(want));
+        if want.is_none() || base(act) == want || !matches!(act, Ty::Struct(_) | Ty::Enum(_)) {
+            return t;
+        }
+        let above = self.above.get(&act).into_iter().flatten().copied();
+        let own = self.impls.get(&act).into_iter().flatten().copied();
+        if let Some(i) = above.chain(own).find(|i| base(*i) == want) {
+            return i;
+        }
+        let Some((of, map)) = self.inst(act) else {
+            return t;
+        };
+        let mut list = self.impls.get(&of).into_iter().flatten();
+        list.find(|i| base(**i) == want)
+            .map_or(t, |i| i.subst(&|p| map.get(&p).copied()))
+    }
+
     // Whether `l == r` compares references: two that can be the same object, or `null`.
     fn references(&self, l: Ty, r: Ty) -> bool {
         if !features::classes() || (l.opt().is_none() && r.opt().is_none()) {
@@ -4203,7 +4225,7 @@ impl Checker {
         let skip = usize::from(recv.is_some());
         if let (Some((t, at)), Some(&(want, _))) = (recv, params.first()) {
             if want.has_param() {
-                unify(want, t, &mut map);
+                unify(want, self.seen_as(t, want), &mut map);
                 deferred.push((at, want, t));
             } else {
                 self.expect_ty(at, want, t);
@@ -4223,7 +4245,7 @@ impl Checker {
                         later.push((a, want));
                     } else if want.has_param() {
                         let t = self.expr(a);
-                        unify(want, t, &mut map);
+                        unify(want, self.seen_as(t, want), &mut map);
                         deferred.push((a.span, want, t));
                     } else {
                         let t = self.expr_hint(a, want);
