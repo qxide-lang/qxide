@@ -8,6 +8,8 @@ use std::cell::Cell;
 
 use super::ast::Program;
 use super::diag::Diagnostic;
+#[cfg(feature = "jit")]
+use super::features;
 use super::interp::{self, Elaborated, OutPiece, Value};
 use super::stdlib::{Host, HostValue, StdResult};
 use super::{ir, Limits};
@@ -133,7 +135,8 @@ pub fn run_lowered(
     limits: &Limits,
 ) -> Result<(Elaborated, Value), Diagnostic> {
     #[cfg(feature = "jit")]
-    if engine == Engine::Jit {
+    // Native code reads reference counted values, so it does not run on the traced heap yet.
+    if engine == Engine::Jit && features::heap() == features::HeapMode::Off {
         // Machines Cranelift does not support run everything in the interpreter.
         if let Some(mut jit) = super::jit::Jit::with_budget(module, limits.step_budget) {
             return ir::exec::run_with(module, name, args, host, limits, Some(&mut jit));

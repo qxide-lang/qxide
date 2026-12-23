@@ -113,6 +113,9 @@ pub enum Value {
     // Immutable: a variant tag and its payload (src/lang/record.rs).
     Enum(Rc<super::record::EnumVal>) = value_tag::ENUM,
     Unit = value_tag::UNIT,
+    // An object of the traced heap (src/lang/heap), only in the frames of the `ir` engine.
+    #[allow(dead_code)] // Not made yet (docs/design/heap.md).
+    Obj(super::heap::Ref) = value_tag::OBJ,
 }
 
 /// The tag bytes native code compares with.
@@ -125,6 +128,7 @@ pub mod value_tag {
     pub const NATIVE: u8 = 34;
     pub const ENUM: u8 = 35;
     pub const UNIT: u8 = 36;
+    pub const OBJ: u8 = 37;
 }
 
 #[cfg(target_pointer_width = "64")]

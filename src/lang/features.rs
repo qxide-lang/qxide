@@ -15,8 +15,12 @@ pub const VALUE_SEMANTICS: &str = "value-semantics";
 /// `class`, `struct` values, inheritance and `T?` in the 2026 edition (docs/design/classes.md).
 pub const CLASSES: &str = "classes";
 
+/// The traced heap of the `ir` engine (docs/design/heap.md). It changes no result, so it goes with
+/// every edition and feature.
+pub const HEAP: &str = "heap";
+
 /// Every experimental feature this build knows.
-pub const ALL: &[&str] = &[VALUE_SEMANTICS, CLASSES];
+pub const ALL: &[&str] = &[VALUE_SEMANTICS, CLASSES, HEAP];
 
 thread_local! {
     static VALUES: Cell<Option<bool>> = const { Cell::new(None) };
@@ -50,6 +54,7 @@ pub fn take_cli_flags(args: Vec<String>) -> Result<Vec<String>, String> {
         match rest.next() {
             Some(name) if name == VALUE_SEMANTICS => CLI_VALUES.store(true, Ordering::Relaxed),
             Some(name) if name == CLASSES => CLI_CLASSES.store(true, Ordering::Relaxed),
+            Some(name) if name == HEAP => CLI_HEAP.store(true, Ordering::Relaxed),
             Some(name) => return Err(name),
             None => return Err(String::new()),
         }
@@ -83,6 +88,9 @@ pub fn take_env() {
     if from_env(CLASSES) {
         CLI_CLASSES.store(true, Ordering::Relaxed);
     }
+    if from_env(HEAP) {
+        CLI_HEAP.store(true, Ordering::Relaxed);
+    }
     if from_env(VALUE_SEMANTICS) {
         CLI_VALUES.store(true, Ordering::Relaxed);
     }
@@ -111,6 +119,41 @@ pub fn classes() -> bool {
     CLASSES_ON
         .with(|c| c.get())
         .unwrap_or_else(|| CLI_CLASSES.load(Ordering::Relaxed))
+}
+
+/// How the traced heap collects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub enum HeapMode {
+    // Not used: values are reference counted.
+    Off,
+    On,
+    // Tests: a whole collection at every safe point, which shows a missing root.
+    Always,
+    // Tests: marking is nearly always under way, which shows a missing barrier.
+    Busy,
+}
+
+thread_local! {
+    static HEAP_MODE: Cell<Option<HeapMode>> = const { Cell::new(None) };
+}
+
+// `--experimental heap` on the command line.
+static CLI_HEAP: AtomicBool = AtomicBool::new(false);
+
+/// Sets the heap of programs run on this thread (tests).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn set_heap(mode: HeapMode) {
+    HEAP_MODE.with(|h| h.set(Some(mode)));
+}
+
+/// The heap the `ir` engine uses. The `ast` engine always counts references.
+pub fn heap() -> HeapMode {
+    let cli = || match CLI_HEAP.load(Ordering::Relaxed) {
+        true => HeapMode::On,
+        false => HeapMode::Off,
+    };
+    HEAP_MODE.with(|h| h.get()).unwrap_or_else(cli)
 }
 
 thread_local! {
