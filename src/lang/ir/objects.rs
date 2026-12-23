@@ -1,6 +1,6 @@
 // The traced heap under the IR interpreter (docs/design/heap.md, `--experimental heap`). Registers
 // and variables hold every reference as `Value::Obj`: structs, enums, arrays and texts are objects
-// of the heap, as are `List`s (objects/list.rs), and a `Map`, `Random` or `Json` is an object that owns the value the other
+// of the heap, as are `List`s and `Map`s (objects/), and a `Random` or `Json` is an object that owns the value the other
 // engines use. Texts go through the same `Machine` functions as those of the other engines, which
 // take a `&str` and say what they made (`Made`); operations on the rest call the same methods, so
 // steps, limits and errors are the same: `Objects::shallow` and `Objects::export` turn arguments
@@ -14,7 +14,7 @@ use super::super::array::ArrayData;
 use super::super::ast::{BinOp, FmtPiece, Ty};
 use super::super::diag::{Code, Diagnostic, Span};
 use super::super::features::HeapMode;
-use super::super::heap::shapes::{Kind, Object, Shapes, Slot, HOST, LIST, TEXT};
+use super::super::heap::shapes::{Kind, Object, Shapes, Slot, HOST, LIST, MAP, TEXT};
 use super::super::heap::{Heap, Host, Ref, Words, GRAIN, HEADER};
 use super::super::interp::{OutPiece, Value};
 use super::super::machine::{self, checked_index, internal, Machine, Made, R};
@@ -27,27 +27,18 @@ use super::exec::{int_of, Frame};
 use super::{Inst, IrTy, Reg};
 
 pub mod list;
+mod map;
 
 // Bytes allocated before the first collection; less in tests, so that they have some.
 const LEAST: usize = if cfg!(test) { 4 << 20 } else { 32 << 20 };
-// About what an entry of a `Map` takes.
-const ENTRY: usize = 96;
-
 const EMPTY: usize = 128;
 
 // The Rust value of a `HOST` object: a `Value::Native`.
 struct Owned(Value);
 
 impl Host for Owned {
-    fn trace(&self, see: &mut dyn FnMut(Ref)) {
-        if let Value::Native(n) = &self.0 {
-            n.each(&mut |v| {
-                if let Value::Obj(r) = v {
-                    see(*r);
-                }
-            });
-        }
-    }
+    // A `Random` or `Json` holds no objects.
+    fn trace(&self, _see: &mut dyn FnMut(Ref)) {}
 
     fn value(&self) -> Option<&Value> {
         Some(&self.0)
@@ -63,9 +54,11 @@ pub struct Objects {
     literals: HashMap<*const u8, Ref>,
     // The texts of one byte or none, 0 until used: `short[c]` for the ASCII character `c`, then "".
     short: Box<[u64; EMPTY + 1]>,
-    // The `List` types met so far.
+    // The `List` and `Map` types met so far.
     types: Vec<list::Held>,
     type_ids: HashMap<Ty, u32>,
+    // What the hashes of this run begin with.
+    seed: [u64; 2],
     // Safe points passed (tests).
     points: u64,
 }
@@ -86,6 +79,7 @@ impl Objects {
             short: Box::new([0; EMPTY + 1]),
             types: Vec::new(),
             type_ids: HashMap::new(),
+            seed: [seed(), seed() | 1],
             points: 0,
         })
     }
@@ -310,9 +304,16 @@ impl Objects {
                 self.object_of(m, made, *span)
             }
             Inst::NewNative { ty, args, span, .. } => {
-                if matches!(native::kind(*ty), Some(("List", _))) {
-                    m.charge(1, *span)?;
-                    return Ok(Value::Obj(self.new_list(*ty, *span)?));
+                match native::kind(*ty) {
+                    Some(("List", _)) => {
+                        m.charge(1, *span)?;
+                        return Ok(Value::Obj(self.new_list(*ty, *span)?));
+                    }
+                    Some(("Map", _)) => {
+                        m.charge(1, *span)?;
+                        return Ok(Value::Obj(self.new_map(*ty, *span)?));
+                    }
+                    _ => {}
                 }
                 let v = m.new_native(*ty, all(args), *span)?;
                 self.import(v, *span)
@@ -521,37 +522,17 @@ impl Objects {
         m: &mut Machine,
         name: &str,
         recv: Value,
-        mut args: Vec<Value>,
+        args: Vec<Value>,
         span: Span,
     ) -> R<Value> {
-        if let Some(r) = self.list_method(m, name, &recv, &args, span) {
+        let list = self.list_method(m, name, &recv, &args, span);
+        if let Some(r) = list.or_else(|| self.map_method(m, name, &recv, &args, span)) {
             return r;
         }
         let recv = self.shallow(recv);
-        let Value::Native(n) = &recv else {
-            return Err(internal(span));
-        };
-        // Keys are copied, and `Json` holds no objects. Values stay as they are.
-        let read = match &n.obj {
-            native::Obj::Map(_) => 1,
-            native::Obj::Json(_) => args.len(),
-            native::Obj::List(_) | native::Obj::Random(_) => 0,
-        };
-        for a in args.iter_mut().take(read) {
-            *a = self.export(std::mem::replace(a, Value::Unit));
-        }
-        m.gone = self.heap.marking().then(Vec::new);
-        let out = m.native_method(name, recv, args, span);
-        // Nothing was marked since the values left, so this is as good as before.
-        for v in m.gone.take().into_iter().flatten() {
-            if let Value::Obj(r) = v {
-                self.heap.barrier(r.0);
-            }
-        }
-        if name == "put" {
-            self.heap.grew(ENTRY);
-        }
-        self.import(out?, span)
+        let args = args.into_iter().map(|v| self.export(v)).collect();
+        let v = m.native_method(name, recv, args, span)?;
+        self.import(v, span)
     }
 
     // `at = v` or `at op= v`: one step for the store, one more for the operation.
@@ -693,6 +674,13 @@ impl Objects {
         Ok((*r, *slot.ok_or_else(|| internal(span))?))
     }
 
+    // The type of a `List` or `Map`.
+    fn held_of(&self, r: Ref) -> Option<&list::Held> {
+        // SAFETY: registers and slots hold live objects.
+        let (shape, t) = unsafe { Heap::header(r) };
+        (shape == LIST || shape == MAP).then(|| &self.types[t as usize])
+    }
+
     // The value a built-in object owns; anything else as it is.
     fn shallow(&self, v: Value) -> Value {
         match &v {
@@ -706,10 +694,7 @@ impl Objects {
         if let Some(s) = as_text(&Value::Obj(r)) {
             return Some(Value::Str(Rc::from(s)));
         }
-        match self.owned(r) {
-            Some(Value::Native(n)) if n.holds_values() => None,
-            v => v.cloned(),
-        }
+        self.owned(r).cloned()
     }
 
     /// `v` made of the values of the other engines: a copy, with the same sharing.
@@ -733,16 +718,11 @@ impl Objects {
                 done.insert(r, v);
                 continue;
             }
-            let shell = match self.owned(r) {
-                Some(Value::Native(n)) => Value::Native(Rc::new(n.shell())),
-                _ if self.list(&Value::Obj(r)).is_some() => {
-                    let held = self.list(&Value::Obj(r)).map(|l| l.3.elem);
-                    Value::Native(Rc::new(native::list_of(
-                        held.unwrap_or(Ty::Error),
-                        Vec::new(),
-                    )))
+            let shell = match self.held_of(r) {
+                Some(held) => {
+                    native::empty(held.ty).map_or(Value::Unit, |n| Value::Native(Rc::new(n)))
                 }
-                _ => match self.type_of(&Value::Obj(r)) {
+                None => match self.type_of(&Value::Obj(r)) {
                     Some((Ty::Struct(ty), _)) => Value::Struct(Rc::new(StructVal {
                         ty,
                         fields: Default::default(),
@@ -800,10 +780,11 @@ impl Objects {
                     }
                 }
                 Value::Native(n) => {
-                    if let Some(Value::Native(from)) = self.owned(*r) {
-                        n.fill(from, &made);
-                    } else {
-                        self.parts(*r, &mut |v| native::push(n, made(v)));
+                    for (k, v) in self.pairs(*r).unwrap_or_default() {
+                        native::fill(n, Some(self.export(k)), made(v));
+                    }
+                    if self.list(&Value::Obj(*r)).is_some() {
+                        self.parts(*r, &mut |v| native::fill(n, None, made(v)));
                     }
                 }
                 _ => {}
@@ -831,8 +812,8 @@ impl Objects {
                 for i in 0..len {
                     see(load(held.kind, data + i * held.kind.size()));
                 }
-            } else if let Some(Value::Native(n)) = self.owned(r) {
-                n.each(&mut |v| see(v.clone()));
+            } else if let Some(pairs) = self.pairs(r) {
+                pairs.into_iter().for_each(|(_, v)| see(v));
             }
         }
     }
@@ -866,17 +847,25 @@ impl Objects {
     pub fn import(&mut self, v: Value, span: Span) -> R<Value> {
         Ok(match v {
             Value::Str(s) => Value::Obj(self.text(&s, "", span)?),
-            Value::Native(n) => {
-                let Some(elem) = n.list_elem() else {
-                    return Ok(Value::Obj(self.own(Value::Native(n))));
-                };
-                let r = self.new_list(Ty::instance(Ty::native("List"), &[elem]), span)?;
-                for v in native::list_items(&n).unwrap_or_default() {
-                    let v = self.import(v, span)?;
-                    self.push(r, v, span)?;
+            Value::Native(n) => match native::type_of(&n) {
+                None => Value::Obj(self.own(Value::Native(n))),
+                Some(ty) => {
+                    let list = native::list_items(&n);
+                    let r = match list {
+                        Some(_) => self.new_list(ty, span)?,
+                        None => self.new_map(ty, span)?,
+                    };
+                    for v in list.unwrap_or_default() {
+                        let v = self.import(v, span)?;
+                        self.push(r, v, span)?;
+                    }
+                    for (k, v) in native::map_entries(&n).unwrap_or_default() {
+                        let (k, v) = (self.import(k, span)?, self.import(v, span)?);
+                        self.put_entry(r, &k, v, span)?;
+                    }
+                    Value::Obj(r)
                 }
-                Value::Obj(r)
-            }
+            },
             Value::Struct(s) => {
                 let vals = s.fields.borrow().clone();
                 let vals = self.import_all(vals, span)?;
@@ -936,8 +925,8 @@ pub fn to_word(o: &Objects, layouts: &Layouts, v: Value, t: IrTy) -> Option<u64>
             let is = |want: Ty| o.dyn_type(&v).is_some_and(|t| layouts.is_type(t, want));
             let ok = match want {
                 IrTy::Str => as_text(&v).is_some(),
-                IrTy::Native(id) => match o.list(&v) {
-                    Some((_, _, _, held)) => held.ty == Ty::Native(id),
+                IrTy::Native(id) => match o.held_of(*r) {
+                    Some(held) => held.ty == Ty::Native(id),
                     None => o.owned(*r).is_some(),
                 },
                 IrTy::Array(id) => {
@@ -966,6 +955,11 @@ pub fn from_word(w: u64, t: IrTy) -> Value {
         _ if w == 0 => Value::Unit,
         _ => Value::Obj(Ref(w)),
     }
+}
+
+// Not the same in every run, so that nobody can choose keys with equal hashes.
+fn seed() -> u64 {
+    std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0u8)
 }
 
 // What takes more than the 4 GiB or 2^32 elements an object may have.

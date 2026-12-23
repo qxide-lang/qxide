@@ -225,6 +225,20 @@ impl Key {
         })
     }
 
+    // `of` without charging for it.
+    fn copied(v: &Value) -> Option<Key> {
+        Some(match v {
+            Value::Struct(s) => {
+                let keys: Option<Vec<Key>> = s.fields.borrow().iter().map(Key::copied).collect();
+                Key::Struct(s.ty, keys?.into())
+            }
+            Value::Int(n) => Key::Int(*n),
+            Value::Bool(b) => Key::Bool(*b),
+            Value::Str(s) => Key::Str(s.clone()),
+            _ => return None,
+        })
+    }
+
     fn value(&self) -> Value {
         match self {
             Key::Int(n) => Value::Int(*n),
@@ -311,55 +325,6 @@ impl fmt::Debug for NativeVal {
 }
 
 impl NativeVal {
-    /// Whether it is a `List` or a `Map`.
-    pub fn holds_values(&self) -> bool {
-        matches!(self.obj, Obj::List(_) | Obj::Map(_))
-    }
-
-    /// Shows the elements of a `List` or the values of a `Map`.
-    pub fn each(&self, see: &mut dyn FnMut(&Value)) {
-        match &self.obj {
-            Obj::List(items) => items.borrow().iter().for_each(see),
-            Obj::Map(m) => m.borrow().live().for_each(|(_, v)| see(v)),
-            Obj::Random(_) | Obj::Json(_) => {}
-        }
-    }
-
-    /// An empty `List` or `Map` of the same type.
-    pub fn shell(&self) -> NativeVal {
-        NativeVal {
-            obj: match &self.obj {
-                Obj::Map(_) => Obj::Map(RefCell::default()),
-                _ => Obj::List(RefCell::default()),
-            },
-            elem: self.elem,
-            key: self.key,
-            opt: self.opt,
-        }
-    }
-
-    /// The type of the elements of a `List`.
-    pub fn list_elem(&self) -> Option<Ty> {
-        matches!(self.obj, Obj::List(_)).then_some(self.elem)
-    }
-
-    /// Fills a `shell` of `from` with its contents, each value changed by `f`.
-    pub fn fill(&self, from: &NativeVal, f: &dyn Fn(Value) -> Value) {
-        match (&self.obj, &from.obj) {
-            (Obj::List(to), Obj::List(from)) => {
-                to.borrow_mut().extend(from.borrow().iter().cloned().map(f));
-            }
-            (Obj::Map(to), Obj::Map(from)) => {
-                let mut to = to.borrow_mut();
-                for (i, (k, v)) in from.borrow().live().enumerate() {
-                    to.entries.push(Some((k.clone(), f(v.clone()))));
-                    to.index.insert(k.clone(), i);
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// The values a dropped `List` or `Map` holds, for `record::drop_values`.
     pub fn take_values(&mut self) -> Vec<Value> {
         match &mut self.obj {
@@ -384,20 +349,42 @@ pub fn json_val(j: JsonNode, opt: Ty) -> Rc<NativeVal> {
     })
 }
 
-/// A `List` of `elem` that holds `items`.
-pub fn list_of(elem: Ty, items: Vec<Value>) -> NativeVal {
-    NativeVal {
-        obj: Obj::List(RefCell::new(items)),
-        elem,
-        key: Ty::Error,
-        opt: option_of(elem),
+/// The type of a `List` or `Map`.
+pub fn type_of(n: &NativeVal) -> Option<Ty> {
+    match n.obj {
+        Obj::List(_) => Some(Ty::instance(Ty::native("List"), &[n.elem])),
+        Obj::Map(_) => Some(Ty::instance(Ty::native("Map"), &[n.key, n.elem])),
+        Obj::Random(_) | Obj::Json(_) => None,
     }
 }
 
-/// Adds to a `List` just made.
-pub fn push(n: &NativeVal, v: Value) {
-    if let Obj::List(items) = &n.obj {
-        items.borrow_mut().push(v);
+/// An empty `List` or `Map` of the type `ty`.
+pub fn empty(ty: Ty) -> Option<NativeVal> {
+    let (obj, elem, key) = match kind(ty)?.1.as_slice() {
+        [elem] => (Obj::List(RefCell::default()), *elem, Ty::Error),
+        [key, elem] => (Obj::Map(RefCell::default()), *elem, *key),
+        _ => return None,
+    };
+    let opt = option_of(elem);
+    Some(NativeVal {
+        obj,
+        elem,
+        key,
+        opt,
+    })
+}
+
+/// Adds to a `List` or `Map` just made; `k` is a new key of the `Map`.
+pub fn fill(n: &NativeVal, k: Option<Value>, v: Value) {
+    match (&n.obj, k.as_ref().and_then(Key::copied)) {
+        (Obj::List(items), _) => items.borrow_mut().push(v),
+        (Obj::Map(m), Some(k)) => {
+            let mut m = m.borrow_mut();
+            let i = m.entries.len();
+            m.entries.push(Some((k.clone(), v)));
+            m.index.insert(k, i);
+        }
+        _ => {}
     }
 }
 
@@ -423,11 +410,11 @@ pub fn map_entries(n: &NativeVal) -> Option<Vec<(Value, Value)>> {
 }
 
 // Memory charged per field of a struct key, as a key and as a value.
-const KEY_BYTES: u64 = std::mem::size_of::<Value>() as u64;
+pub const KEY_BYTES: u64 = std::mem::size_of::<Value>() as u64;
 
 // Memory charged per `List` element and per new `Map` entry (with its index slot).
 pub const ELEM_BYTES: u64 = std::mem::size_of::<Value>() as u64;
-const ENTRY_BYTES: u64 = (std::mem::size_of::<(Key, Value)>()
+pub const ENTRY_BYTES: u64 = (std::mem::size_of::<(Key, Value)>()
     + std::mem::size_of::<(Key, usize)>()
     + std::mem::size_of::<Option<(Key, Value)>>()) as u64;
 
@@ -489,19 +476,6 @@ impl Machine<'_> {
         })
     }
 
-    // Notes values that leave a `List` or `Map`.
-    #[inline]
-    fn left<'v>(&mut self, vals: impl IntoIterator<Item = &'v Value>) {
-        if self.gone.is_some() {
-            self.keep_left(&mut vals.into_iter());
-        }
-    }
-
-    #[cold]
-    fn keep_left(&mut self, vals: &mut dyn Iterator<Item = &Value>) {
-        self.gone.iter_mut().for_each(|g| g.extend(vals.cloned()));
-    }
-
     // `Some(v)` or `None` of the receiver's `Option` instance.
     fn option(&mut self, ty: Ty, v: Option<Value>, span: Span) -> R<Value> {
         let name = if v.is_some() { "Some" } else { "None" };
@@ -548,8 +522,7 @@ impl Machine<'_> {
                     "set" => {
                         let i = checked_index(int(arg()?)?, len, span)?;
                         let v = machine::coerce(arg()?, n.elem);
-                        let old = std::mem::replace(&mut items.borrow_mut()[i], v);
-                        self.left([&old]);
+                        items.borrow_mut()[i] = v;
                         Ok(Value::Unit)
                     }
                     // Like Java's `add(index, value)`: `index` may equal the size.
@@ -572,17 +545,14 @@ impl Machine<'_> {
                         let i = checked_index(int(arg()?)?, len, span)?;
                         self.charge((len - i - 1) as u64, span)?;
                         let old = items.borrow_mut().remove(i);
-                        self.left([&old]);
                         Ok(old)
                     }
                     "pop" => {
                         let v = items.borrow_mut().pop();
-                        self.left(&v);
                         self.option(n.opt, v, span)
                     }
                     "clear" => {
                         let old = std::mem::take(&mut *items.borrow_mut());
-                        self.left(&old);
                         drop(old);
                         Ok(Value::Unit)
                     }
@@ -602,8 +572,7 @@ impl Machine<'_> {
                     let at = m.borrow().index.get(&k).copied();
                     match at {
                         Some(i) => {
-                            let old = m.borrow_mut().entries[i].replace((k, v));
-                            self.left(old.iter().map(|(_, v)| v));
+                            m.borrow_mut().entries[i] = Some((k, v));
                         }
                         None => {
                             self.charge_bytes(ENTRY_BYTES, span)?;
@@ -635,12 +604,10 @@ impl Machine<'_> {
                 "remove" => {
                     let k = Key::of(&arg()?, self, span)?;
                     let v = m.borrow_mut().remove(&k);
-                    self.left(&v);
                     self.option(n.opt, v, span)
                 }
                 "clear" => {
                     let old = std::mem::take(&mut *m.borrow_mut());
-                    self.left(old.live().map(|(_, v)| v));
                     drop(old);
                     Ok(Value::Unit)
                 }

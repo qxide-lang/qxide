@@ -260,6 +260,104 @@ void main() { List<int> l = new List<int>(); l.add(1); l.add(2); l.add(3); print
 }
 
 #[test]
+fn maps_keep_their_order_and_copies_of_struct_keys() {
+    all_modes(
+        r#"struct K { int a; String s; }
+struct Q { K k; boolean b; }
+void main() {
+    Map<int, int> m = new Map<int, int>();
+    for i in 0..200 { m.put(i * 7 % 200, i); }
+    for i in 0..200 { if i % 3 != 0 { m.remove(i); } }
+    m.put(1, -1); m.put(3, -3);
+    int h = 0; for k in m.keys() { h = h * 31 + k; } for v in m.values() { h = h * 31 + v; }
+    println("{} {} {} {}", m.size(), h, m.keys()[0], m.keys()[67]);
+    Map<K, String> t = new Map<K, String>();
+    for i in 0..12 { K k = new K(i % 5, "s" + i % 4); t.put(k, "v" + i); k.a = 100; }
+    K one = new K(1, "s" + 1); K[] ks = t.keys(); ks[1].a = 50;
+    println("{} {} {} {}", t.size(), t.getOrDefault(one, "none"), t.containsKey(new K(100, "s0")), t.keys()[1].a);
+    Map<Q, long> q = new Map<Q, long>();
+    for i in 0..40 { q.put(new Q(new K(i % 10, "x"), i % 2 == 0), i); }
+    println("{} {} {}", q.size(), q.getOrDefault(new Q(new K(3, "x"), false), 0), q.getOrDefault(new Q(new K(3, "x"), true), 0));
+    Map<String, byte> b = new Map<String, byte>(); Map<boolean, double> d = new Map<boolean, double>();
+    for w in "b a c a b d e f g h i j a".split(" ") { b.put(w, (byte) (b.getOrDefault(w, (byte) 100) + 100)); }
+    b.remove("c"); b.remove("zz"); d.put(true, 1); d.put(false, 2); d.put(true, 3);
+    println("{} {} {} {} {}", "".join(b.keys()), b.getOrDefault("a", (byte) 0), b.size(), d.values()[0], d.size());
+    Map<int, int> few = new Map<int, int>(); for i in 0..5 { few.put(i, i); }
+    few.remove(1); few.remove(4); few.put(1, 9); int f = 0; for k in few.keys() { f = f * 10 + k; }
+    m.clear(); m.put(5, 6); println("{} {} {} {}", f, few.values()[3], m.size(), m.values()[0]);
+}"#,
+        [
+            "68 -807511040 0 1",
+            "12 v1 false 1",
+            "10 33 0",
+            "badefghij -112 9 3.0 2",
+            "231 9 1 6",
+        ]
+        .join("\\n")
+        .as_str(),
+    );
+}
+
+#[test]
+fn what_leaves_a_map_before_marking_comes_to_it_stays() {
+    // As for lists. Maps of 3 have no index, those of 20 do. Keys are read from the array that
+    // `keys` made, values from variables.
+    for n in ["3", "20"] {
+        for leave in [
+            "m.put(k, new N(r, new N(1, null)));",
+            "m.remove(k); m.put(k, new N(r, new N(1, null)));",
+            "m.clear(); for i in 0..COUNT { m.put(\"k\" + i, new N(i, new N(1, null))); }",
+            "for i in 0..COUNT { m.remove(\"k\" + i); } for i in 0..COUNT { m.put(\"k\" + i, new N(i, new N(1, null))); }",
+        ] {
+            let src = "class N { int v; N? next; }
+int spin(int n) { int s = 0; for i in 0..n { s += i % 2; } return s; }
+void main() {
+    N none = new N(0, null);
+    Map<String, N>[] ms = new Map<String, N>[8];
+    for m in ms { for i in 0..COUNT { m.put(\"k\" + i, new N(i, new N(1, null))); } }
+    int s = 0;
+    for r in 0..60 {
+        Map<String, N> m = ms[(r * 5) % 8];
+        String k = m.keys()[r % 3];
+        N x = m.getOrDefault(k, none); N y = m.getOrDefault(\"k2\", none);
+        LEAVE
+        spin(90 + r * 5);
+        s += x.next!.v + y.next!.v + k.length();
+    }
+    println(\"{}\", s);
+}";
+            let src = src.replace("LEAVE", leave).replace("COUNT", n);
+            all_modes(&src, "\"240");
+        }
+    }
+}
+
+// Removing makes holes, and closing them moves entries past the part of the arrays seen so far.
+#[test]
+fn entries_that_move_within_a_long_map_stay() {
+    all_modes(
+        r#"class N { int v; int[] w; }
+void main() {
+    N none = new N(0, new int[]{1});
+    Map<String, N> m = new Map<String, N>();
+    for i in 0..1500 { m.put("k" + i, new N(i, new int[]{i})); }
+    int s = 0;
+    for r in 1500..20000 {
+        m.put("k" + r, new N(r, new int[]{r}));
+        if r >= 1600 {
+            N x = m.getOrDefault("k" + (r - 100), none);
+            if x.v != x.w[0] { s += 1; }
+            m.remove("k" + (r - 100));
+        }
+    }
+    for k in m.keys() { N x = m.getOrDefault(k, none); if x.v != x.w[0] { s += 1; } if k.length() < 2 { s += 1; } }
+    println("{} {} {}", s, m.size(), m.keys()[1500]);
+}"#,
+        "\"0 1600 k19900",
+    );
+}
+
+#[test]
 fn what_a_returned_call_used_is_gone() {
     all_modes(
         "int blank(int k) { String[] a = new String[k + 1]; String t = \"x\" + k; return len(a[k]) + len(t); }

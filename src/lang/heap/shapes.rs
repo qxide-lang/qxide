@@ -86,9 +86,12 @@ pub const TEXT: ShapeId = 1;
 /// A `List`: its length, then the address of the array of its elements. The header says of which
 /// type (`Objects::held`).
 pub const LIST: ShapeId = 2;
-/// A Rust value (`Map`, `Random`, `Json`).
+/// A Rust value (`Random`, `Json`).
 pub const HOST: ShapeId = 3;
-const ARRAYS: ShapeId = 4;
+/// A `Map`: the addresses of the arrays of its keys and values and of its index
+/// (src/lang/ir/objects/map.rs). The header is that of a `LIST`.
+pub const MAP: ShapeId = 4;
+const ARRAYS: ShapeId = 5;
 const OBJECTS: ShapeId = ARRAYS + Kind::ALL.len() as ShapeId;
 
 #[derive(Debug)]
@@ -109,6 +112,7 @@ impl Shapes {
             Refs::None,
             Refs::At([HEADER as u32 + 8].into()),
             Refs::Host,
+            Refs::At([HEADER as u32, HEADER as u32 + 8, HEADER as u32 + 16].into()),
         ];
         refs.extend(Kind::ALL.map(|k| match k {
             Kind::Ref => Refs::Elements,

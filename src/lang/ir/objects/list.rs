@@ -13,8 +13,11 @@ pub struct Held {
     pub ty: Ty,
     pub elem: Ty,
     pub kind: Kind,
+    // Of a `Map`.
+    pub key: Ty,
+    pub key_kind: Kind,
     // What `get`, `pop` and `remove` return.
-    opt: Ty,
+    pub opt: Ty,
 }
 
 // An array of references is followed `CHUNK` elements at a time (src/lang/heap), so one that moves
@@ -27,15 +30,19 @@ impl Objects {
         if let Some(i) = self.type_ids.get(&ty) {
             return Ok(*i);
         }
-        let Some(("List", args)) = native::kind(ty) else {
-            return Err(internal(span));
+        let (key, elem) = match native::kind(ty).map(|(_, args)| args).as_deref() {
+            Some([elem]) => (Ty::Int, *elem),
+            Some([key, elem]) => (*key, *elem),
+            _ => return Err(internal(span)),
         };
-        let elem = *args.first().ok_or_else(|| internal(span))?;
+        let kind = |t| Kind::of(t).ok_or_else(|| internal(span));
         let i = self.types.len() as u32;
         self.types.push(Held {
             ty,
             elem,
-            kind: Kind::of(elem).ok_or_else(|| internal(span))?,
+            kind: kind(elem)?,
+            key,
+            key_kind: kind(key)?,
             opt: option_of(elem),
         });
         self.type_ids.insert(ty, i);
@@ -61,7 +68,7 @@ impl Objects {
     }
 
     // Shows the barrier `n` references from `at` on that are about to be overwritten.
-    unsafe fn leave(&mut self, kind: Kind, at: usize, n: usize) {
+    pub(super) unsafe fn leave(&mut self, kind: Kind, at: usize, n: usize) {
         if kind == Kind::Ref && self.heap.marking() {
             for i in 0..n {
                 self.heap.barrier(unsafe { *((at + 8 * i) as *const u64) });
@@ -104,10 +111,16 @@ impl Objects {
         }
     }
 
-    // Room for one more element of the list `r`: the address of all.
-    unsafe fn room(&mut self, r: Ref, kind: Kind, len: usize, span: Span) -> R<usize> {
+    // Room for one more than `len` elements in the array whose address is at `at`: the address of
+    // the first.
+    pub(super) unsafe fn room(
+        &mut self,
+        at: usize,
+        kind: Kind,
+        len: usize,
+        span: Span,
+    ) -> R<usize> {
         unsafe {
-            let at = r.0 as usize + DATA;
             let data = *(at as *const u64);
             if data == 0 || Heap::header(Ref(data)).1 as usize == len {
                 let new = self.grown(kind, data, len, span)?;
@@ -123,7 +136,7 @@ impl Objects {
         let (len, kind) = (list.1, list.3.kind);
         // SAFETY: `r` is a list; the slot after its last element is 0.
         unsafe {
-            let data = self.room(r, kind, len, span)?;
+            let data = self.room(r.0 as usize + DATA, kind, len, span)?;
             put(kind, data + len * kind.size(), v, span)?;
             *((r.0 as usize + LEN) as *mut usize) = len + 1;
         }
@@ -230,7 +243,7 @@ impl Objects {
                     let v = arg(1)?;
                     m.charge_bytes(ELEM_BYTES, span)?;
                     m.charge((len - i) as u64, span)?;
-                    let data = self.room(r, kind, len, span)?;
+                    let data = self.room(r.0 as usize + DATA, kind, len, span)?;
                     let at = data + i * size;
                     self.leave(kind, at, len - i);
                     std::ptr::copy(at as *const u8, (at + size) as *mut u8, (len - i) * size);
