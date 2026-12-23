@@ -71,6 +71,7 @@ pub fn run_with(
         native,
         objects,
         frames: Vec::new(),
+        found: [None; FOUND],
     };
     let mut c = Circuit::new();
     let span = module.funcs[id as usize].span;
@@ -104,12 +105,18 @@ struct Exec<'m, 'h, 'n> {
     // The traced heap, if the run uses it, and the frames of the calls below the running one.
     objects: Option<Objects>,
     frames: Vec<Frame>,
+    // Methods `CallDyn` looked up: the address of the name in the module, the type, the function.
+    found: [Option<(*const u8, Ty, FuncId)>; FOUND],
 }
+
+const FOUND: usize = 64;
 
 #[derive(Clone, Default)]
 pub struct Frame {
     pub slots: Vec<Value>,
     pub regs: Vec<Value>,
+    // Of an unused frame: `Objects::cycles` when its call returned.
+    cycles: u64,
 }
 
 enum Exit {
@@ -168,7 +175,16 @@ impl<'m> Exec<'m, '_, '_> {
         let mut fr = self.free[id as usize].pop().unwrap_or_else(|| Frame {
             slots: vec![Value::Unit; f.slots.len()],
             regs: vec![Value::Unit; f.regs.len()],
+            cycles: 0,
         });
+        // What the frame's last call left in it is gone if a collection began since then, and
+        // still an object otherwise: a cycle frees nothing that was in use after it began.
+        if let Some(o) = &self.objects {
+            if fr.cycles != o.cycles() {
+                fr.slots.fill(Value::Unit);
+                fr.regs.fill(Value::Unit);
+            }
+        }
         for (i, (v, ty)) in args.into_iter().zip(&f.param_tys).enumerate() {
             fr.slots[i] = coerce(v, *ty);
         }
@@ -178,10 +194,8 @@ impl<'m> Exec<'m, '_, '_> {
         } else {
             self.run(c, f, &mut fr, 0)
         };
-        if self.objects.is_some() {
-            // Nothing keeps what an unused frame refers to.
-            fr.slots.fill(Value::Unit);
-            fr.regs.fill(Value::Unit);
+        if let Some(o) = &self.objects {
+            fr.cycles = o.cycles();
         }
         self.free[id as usize].push(fr);
         self.m.leave_call();
@@ -199,6 +213,23 @@ impl<'m> Exec<'m, '_, '_> {
         if let Some(o) = &mut self.objects {
             if o.due() {
                 o.safe_point(self.frames.iter().chain([fr]), &mut std::iter::empty());
+            }
+        }
+    }
+
+    // The function that `name`, a text of the module, calls on a value of type `t`.
+    fn method(&mut self, t: Ty, name: &'m str) -> Option<FuncId> {
+        let raw = match t {
+            Ty::Struct(id) | Ty::Enum(id) => id.raw() as usize,
+            _ => 0,
+        };
+        let at = (name.as_ptr() as usize / 8 + raw * 5) % FOUND;
+        match self.found[at] {
+            Some((n, of, id)) if n == name.as_ptr() && of == t => Some(id),
+            _ => {
+                let id = *self.module.methods.get(&t)?.get(name)?;
+                self.found[at] = Some((name.as_ptr(), t, id));
+                Some(id)
             }
         }
     }
@@ -468,9 +499,7 @@ impl<'m> Exec<'m, '_, '_> {
                         Some(o) => o.dyn_type(v),
                         None => super::super::interp::dyn_type(v),
                     })
-                    .and_then(|t| module.methods.get(&t))
-                    .and_then(|ms| ms.get(&**method))
-                    .copied()
+                    .and_then(|t| self.method(t, method))
                     .ok_or_else(|| internal(*span))?;
                 let callee = &module.funcs[func as usize];
                 self.m.check_aliasing(&vals, &callee.name, *span)?;

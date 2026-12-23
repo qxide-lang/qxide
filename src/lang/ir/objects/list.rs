@@ -153,9 +153,8 @@ impl Objects {
     ) -> R<Value> {
         let name = if v.is_some() { "Some" } else { "None" };
         let tag = m.layouts().variant(opt, name).map(|(tag, _)| tag);
-        let vals: Vec<Value> = v.into_iter().collect();
-        m.charge_struct(vals.len(), span)?;
-        self.object(opt, tag.ok_or_else(|| internal(span))?, vals, span)
+        m.charge_struct(v.iter().len(), span)?;
+        self.object(opt, tag.ok_or_else(|| internal(span))?, v, span)
     }
 
     // The first `n` elements at `data` as a new array, charged like an array literal.

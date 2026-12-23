@@ -2,8 +2,6 @@
 // its fields are. Fields keep their declaration order, each aligned to its own size, and a class
 // begins with the fields of its parent, so a field has one place in a class and all below it.
 
-use std::collections::HashMap;
-
 use super::super::ast::{Ty, TyId};
 use super::super::record::Layouts;
 use super::{Refs, ShapeId, HEADER};
@@ -106,9 +104,9 @@ const OBJECTS: ShapeId = ARRAYS + Kind::ALL.len() as ShapeId;
 
 #[derive(Debug)]
 pub struct Shapes {
-    // Indices into `objects`; the variants of an enum follow its first.
-    structs: HashMap<TyId, usize>,
-    enums: HashMap<TyId, std::ops::Range<usize>>,
+    // By `TyId`, the place in `objects` of a struct or of the first variant of an enum, and how
+    // many there are: none for other types.
+    places: Vec<(u32, u32)>,
     // The shapes from `OBJECTS` on, each with its type and the tag of a variant.
     objects: Vec<(Ty, u32, Object)>,
 }
@@ -135,8 +133,7 @@ impl Shapes {
             _ => Refs::None,
         }));
         let mut all = Shapes {
-            structs: HashMap::new(),
-            enums: HashMap::new(),
+            places: Vec::new(),
             objects: Vec::new(),
         };
         for (id, variants) in layouts.objects() {
@@ -160,15 +157,14 @@ impl Shapes {
                     Refs::At(at.into())
                 });
             }
-            match id {
-                Ty::Struct(t) => {
-                    all.structs.insert(t, first);
-                }
-                Ty::Enum(t) => {
-                    all.enums.insert(t, first..all.objects.len());
-                }
-                _ => return None,
+            let (Ty::Struct(t) | Ty::Enum(t)) = id else {
+                return None;
+            };
+            let t = t.raw() as usize;
+            if all.places.len() <= t {
+                all.places.resize(t + 1, (0, 0));
             }
+            all.places[t] = (first as u32, (all.objects.len() - first) as u32);
         }
         Some((all, refs))
     }
@@ -178,12 +174,12 @@ impl Shapes {
     }
 
     pub fn object(&self, ty: TyId) -> Option<&Object> {
-        self.structs.get(&ty).map(|&i| &self.objects[i].2)
+        self.variant(ty, 0)
     }
 
     pub fn variant(&self, ty: TyId, tag: u32) -> Option<&Object> {
-        let i = self.enums.get(&ty)?.clone().nth(tag as usize)?;
-        Some(&self.objects[i].2)
+        let (first, n) = *self.places.get(ty.raw() as usize)?;
+        (tag < n).then(|| &self.objects[(first + tag) as usize].2)
     }
 
     /// The elements of an array of shape `s`.

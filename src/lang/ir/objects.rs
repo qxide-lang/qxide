@@ -102,6 +102,11 @@ impl Objects {
         &mut self.heap
     }
 
+    /// How many collections have begun. What was live at one count stays until the next.
+    pub fn cycles(&self) -> u64 {
+        self.heap.stats.cycles
+    }
+
     /// Whether `safe_point` has something to do.
     #[inline]
     pub fn due(&self) -> bool {
@@ -142,13 +147,13 @@ impl Objects {
 
     /// Runs an instruction that reads or makes a reference; `None` if `i` does neither. `formats`
     /// are those of its function.
-    #[inline(never)]
+    #[inline]
     pub fn inst(
         &mut self,
         m: &mut Machine,
         formats: &[Vec<FmtPiece>],
         i: &Inst,
-        get: &dyn Fn(Reg) -> Value,
+        get: &impl Fn(Reg) -> Value,
     ) -> Option<R<Option<(Reg, Value)>>> {
         let dst = match i {
             Inst::Str { dst, .. }
@@ -181,12 +186,13 @@ impl Objects {
     }
 
     // The result of `i`, `Unit` for a store.
+    #[inline(never)]
     fn value(
         &mut self,
         m: &mut Machine,
         formats: &[Vec<FmtPiece>],
         i: &Inst,
-        get: &dyn Fn(Reg) -> Value,
+        get: &impl Fn(Reg) -> Value,
     ) -> R<Value> {
         let all = |regs: &[Reg]| -> Vec<Value> { regs.iter().map(|r| get(*r)).collect() };
         match i {
@@ -282,9 +288,8 @@ impl Objects {
                 self.array_of(elem, all(elems), *span)
             }
             Inst::NewStruct { ty, args, span, .. } => {
-                let vals = all(args);
-                m.charge_struct(vals.len(), *span)?;
-                self.object(*ty, 0, vals, *span)
+                m.charge_struct(args.len(), *span)?;
+                self.object(*ty, 0, args.iter().map(|r| get(*r)), *span)
             }
             Inst::NewEnum {
                 ty,
@@ -293,9 +298,8 @@ impl Objects {
                 span,
                 ..
             } => {
-                let vals = all(args);
-                m.charge_struct(vals.len(), *span)?;
-                self.object(*ty, *tag, vals, *span)
+                m.charge_struct(args.len(), *span)?;
+                self.object(*ty, *tag, args.iter().map(|r| get(*r)), *span)
             }
             Inst::EnumTag { src, span, .. } => match self.type_of(&get(*src)) {
                 Some((Ty::Enum(_), tag)) => Ok(Value::Int(i64::from(tag))),
@@ -483,9 +487,8 @@ impl Objects {
             Some(Err(s)) => Some(Value::Obj(self.text(&s, "", span)?)),
             None => None,
         };
-        let vals: Vec<Value> = v.into_iter().collect();
-        m.charge_struct(vals.len(), span)?;
-        self.object(ty, tag, vals, span)
+        m.charge_struct(v.iter().len(), span)?;
+        self.object(ty, tag, v, span)
     }
 
     // A `String[]` of `n` parts.
@@ -632,7 +635,14 @@ impl Objects {
     }
 
     // A struct, or a variant of an enum, of `vals`.
-    fn object(&mut self, ty: Ty, tag: u32, vals: Vec<Value>, span: Span) -> R<Value> {
+    fn object(
+        &mut self,
+        ty: Ty,
+        tag: u32,
+        vals: impl IntoIterator<Item = Value, IntoIter: ExactSizeIterator>,
+        span: Span,
+    ) -> R<Value> {
+        let vals = vals.into_iter();
         let o = match ty {
             Ty::Struct(id) => self.shapes.object(id),
             Ty::Enum(id) => self.shapes.variant(id, tag),

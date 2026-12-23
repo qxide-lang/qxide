@@ -50,6 +50,37 @@ void main() {
 }
 
 #[test]
+fn a_frame_used_again_refers_to_nothing_that_is_gone() {
+    // Each call leaves its objects in the frame the next call at that depth takes over, before it
+    // has written to it, right after the call or many collections later.
+    all_modes(
+        "class N { int v; N? next; }
+interface Shape { int area(N n); }
+class A implements Shape { int k; int area(N n) { N m = new N(this.k, n); return m.next!.v + m.v; } }
+class B extends A { int area(N n) { N m = new N(n.v, null); N o = new N(this.k, m); return o.next!.v * o.v; } }
+int deep(int d, boolean late) {
+    if d == 0 { return 1; }
+    if late { N a = new N(d, new N(1, null)); String s = \"x\" + d; return a.v + a.next!.v + s.length() + deep(d - 1, late); }
+    int r = deep(d - 1, late);
+    N b = new N(r, null); int[] c = new int[3]; c[1] = b.v;
+    return c[1] + 1;
+}
+int churn(int n) { int s = 0; for i in 0..n { s += new N(i, new N(1, null)).next!.v; } return s; }
+void main() {
+    Shape[] shapes = new Shape[]{new A(2), new B(3), new A(5)};
+    int s = 0;
+    for r in 0..60 {
+        s += deep(6, r % 2 == 0);
+        if r % 3 == 0 { s += churn(r * 5); }
+        s += deep(4, r % 2 == 1) + shapes[r % 3].area(new N(r, null));
+    }
+    println(\"{}\", s);
+}",
+        "\"8190\\n\"",
+    );
+}
+
+#[test]
 fn what_is_taken_out_of_an_object_while_marking_stays() {
     all_modes(
         "class N { int v; N? next; }
