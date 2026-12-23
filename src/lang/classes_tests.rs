@@ -622,3 +622,11 @@ void main() {
         &["1 2 0 0", "5 7 6"],
     );
 }
+
+#[test]
+fn a_method_of_a_wrong_receiver_is_not_an_error_of_its_own() {
+    let out = edition_tests::run(
+        "void main() { String s = \"a{}\".replace(\"a\", \"b\"); println(\"{}\", s); }",
+    );
+    assert!(out.contains("Q0214") && !out.contains("Q0203"), "{out}");
+}

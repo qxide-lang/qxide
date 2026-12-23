@@ -2842,6 +2842,13 @@ impl Checker {
                 if t == Ty::String {
                     return self.string_method(name, args, e.span);
                 }
+                // What is wrong with the receiver is reported already.
+                if t == Ty::Error {
+                    for a in args {
+                        self.expr(a);
+                    }
+                    return Ty::Error;
+                }
                 if !args.is_empty() {
                     self.err(Code::Arity, e.span, msg::arity(&name.name, 0, args.len()));
                     for a in args {
