@@ -26,25 +26,40 @@ def program(members, body):
     return java + f"public class Main {{\n{members}\npublic static void main(String[] args) {{\n{body}\n}}\n}}\n"
 
 
+def parts(path):
+    """The name, the members, the statements of main and the last lines of each part of a file."""
+    for part in re.split(r"^=== ", path.read_text(encoding="utf-8"), flags=re.M)[1:]:
+        name, rest = part.split("\n", 1)
+        source, last = rest.split("\n---\n")
+        members, _, body = source.rpartition("main:\n")
+        yield name, members, body, last.rstrip("\n").split("\n")
+
+
 def cases(files=None):
     """The name, the Java program and the expected lines of each case."""
-    texts = [p.read_text(encoding="utf-8") for p in files or sorted((HERE / "cases").glob("*.txt"))]
-    for part in re.split(r"^=== ", "".join(texts), flags=re.M)[1:]:
-        name, rest = part.split("\n", 1)
-        source, want = rest.split("\n---\n")
-        members, _, body = source.rpartition("main:\n")
-        yield name, program(members, body), want.rstrip("\n").split("\n")
+    for path in files or sorted((HERE / "cases").glob("*.txt")):
+        for name, members, body, want in parts(path):
+            yield name, program(members, body), want
     if not files:
         yield from throwing()
+        yield from values()
 
 
 def throwing():
     """The programs of cases/throws.list: Java prints `ok`, and then throws in the line it is about."""
-    setup, lines = (HERE / "cases" / "throws.list").read_text(encoding="utf-8").split("\n---\n")
-    for line in lines.strip().split("\n"):
-        *first, last = line.split("; ")
-        body = [setup, 'System.out.println("ok");', *(x + ";" for x in first), f"System.out.println({last});"]
-        yield f"throws: {line}", program("", "\n".join(body)), ["ok", "!stops"]
+    for _, members, setup, lines in parts(HERE / "cases" / "throws.list"):
+        for line in lines:
+            *first, last = line.split("; ")
+            body = [setup, 'System.out.println("ok");', *(x + ";" for x in first), f"System.out.println({last});"]
+            yield f"throws: {line}", program(members, "\n".join(body)), ["ok", "!stops"]
+
+
+def values():
+    """The programs of cases/values.list, which print the expression of each line, and what Java prints for it."""
+    for name, members, setup, lines in parts(HERE / "cases" / "values.list"):
+        pairs = [line.split(" => ") for line in lines]
+        body = [setup, *(f"System.out.println({e});" for e, _ in pairs)]
+        yield f"values: {name}", program(members, "\n".join(body)), [v for _, v in pairs]
 
 
 def split_codes(want):

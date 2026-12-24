@@ -89,30 +89,59 @@ class Calls:
         if m.text is None:
             # The method of an interface such as Function, which the runtime has under the same name.
             return call(f"{first.at(POST)}.{m.name}", *vals[1:], calls=True)
-        nulls = bool(m.nulls) and e.sig_env[re.search(r"\{isNull:(\w+)\}", m.nulls)[1]].null
+        nulls = bool(m.nulls) and e.sig_env[(re.findall(r"\{isNull:(\w+)\}", m.nulls) or m.tparams)[0]].null
         form = m.nulls if nulls else m.text
-        uses = [int(p[1]) for p in PART.finditer(form) if p[1]]
-        uses += [int(p[5]) for p in PART.finditer(form) if p[5]]
-        for k, v in enumerate(vals):
-            if v and (uses.count(k) > 1 and (v.calls or len(v.text) > 30) or v.calls and uses != sorted(uses)):
-                vals[k] = self.keep(v)
+        for least in [int(f[-1]) for f in m.flags if f.startswith("least")]:
+            if not self.at_least(e.args[0], least):
+                self.add(f"checkCapacity({vals[1].text}, {least});")
+                vals[1] = None
+        self.keep_order(form, vals)
         out = "".join(self.fill_in(form, e, vals))
         self.f.inside -= generic
+        if not form:
+            return fixed("")
         pure = m.owner.name in PURE or m.name in QUIET
         parts = [v for v in vals if v]
         v = made(out, template_level(form, parts), *parts, safe=False, still=False, calls=not pure)
-        if m.owner.name == "Math" and "floor" not in m.name:
+        if m.owner.name == "Math" and "floor" not in m.name or m.name in ("size", "length", "isEmpty"):
             v.safe = all(p.safe for p in parts)
-        if m.text in ("{0}", "{1}") and len(parts) == 1:
+        if "yes" in m.flags and not getattr(e, "alone", False):
+            self.add(f"{v.text};")
+            return fixed("true")
+        if m.text in ("{0}", "{1}") and len(parts) == 1 and out == parts[0].text:
             v = parts[0]
         if "opt" in m.flags and not nulls:
             return self.from_option(v, e.q, make_q(m.ret, e.sig_env))
-        if m.ret and m.ret.name == "char":
+        if m.ret and m.ret.name in ("char", "Character"):
             has, wants = "code" in m.flags, "code" in e.q.k.flags
             return v if has == wants else call("charCode" if wants else "charText", v, calls=v.calls)
         if str(m.ret) == "char[]" and "code" in e.q.args[0].k.flags:
             return call("charCodes", v, calls=v.calls)
         return v
+
+    def keep_order(self, form, vals):
+        """Puts into variables what the text `form` would compute twice, never, or not in Java's order."""
+        uses = [int(p[1] or p[5]) for p in PART.finditer(form) if p[1] or p[5]]
+        in_lambda = [int(p[5]) for p in PART.finditer(form) if p[5]]
+        need = []
+        for k, v in enumerate(vals):
+            count = uses.count(k)
+            moved = v and v.calls and (uses != sorted(uses) or k in in_lambda)
+            if v and (moved or count == 0 and (v.calls or not v.safe) or count > 1 and (v.calls or len(v.text) > 30)):
+                need.append(k)
+        effects = [n for n in need if vals[n].calls]
+        for k, v in enumerate(vals):
+            if k in need or v and not v.still and (any(n > k for n in effects) or v.calls and any(n > k for n in need)):
+                vals[k] = self.keep(v)
+
+    def at_least(self, e, least):
+        """Whether a number is clearly not below `least`, which is 0 or 1."""
+        e, known = bare(e), self.t.const(e)
+        if known:
+            return known.value >= least
+        if e.k == "binary" and e.op in ("+", "*", "/"):
+            return least == 0 and self.at_least(e.l, 0) and self.at_least(e.r, 0)
+        return least == 0 and (hasattr(e, "sig") and e.name in ("size", "length") or getattr(e, "length", False))
 
     def lambda_arg(self, a):
         """An argument; a lambda inside two generic calls needs a variable with its type."""
@@ -182,7 +211,7 @@ class Calls:
         if word == "keys":
             return self.keys(q)
         if word == "zero":
-            zero = self.zero(q)
+            zero = fixed(self.null_text(q)) if self.optional(q) else self.zero(q)
             if not zero:
                 raise Unported("J0201", f"a new array of `{q.ty}` with empty places", self.line)
             return zero.text

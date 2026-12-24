@@ -380,19 +380,19 @@ class Types:
         return f"new {self.helpers[key]}()"
 
     def order(self, q):
-        """The natural order of a type, as a lambda for `Comparator`."""
-        name = self.plain(q)
+        """The natural order of a type, as a lambda for `Comparator`. It stops at a null, as Java does."""
+        name, a, b = self.plain(q), self.solid(V("a"), q), self.solid(V("b"), q)
         if q.ty == STR or (name == "char" and "code" not in q.k.flags):
-            return "(a, b) -> compareText(a, b)"
+            return f"(a, b) -> compareText({a.text}, {b.text})"
         if self.kind(q) == "enum":
-            return f"(a, b) -> {self.ordinal(V('a'), q).text} - {self.ordinal(V('b'), q).text}"
+            return f"(a, b) -> {self.ordinal(a, q.sure()).text} - {self.ordinal(b, q.sure()).text}"
         if prim(Ty(name)):
             word = {"long": "Longs", "double": "Doubles", "float": "Doubles"}.get(name, "Ints")
-            return f"(a, b) -> compare{word}(a, b)"
+            return f"(a, b) -> compare{word}({a.text}, {b.text})"
         m = self.has(q, "compareTo", 1)
         if not m:
             raise Unported("J0201", f"the natural order of `{q.ty}`", self.line)
-        return f"(a, b) -> a.{self.method_names[m.root()]}(b)"
+        return f"(a, b) -> {a.at(POST)}.{self.method_names[m.root()]}({b.text})"
 
     # Methods that every object has
 

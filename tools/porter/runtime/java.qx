@@ -176,6 +176,8 @@ String stripText(String s, boolean start, boolean end) {
     return s.substring(from, to);
 }
 
+boolean sameOrNull(String a, String? b) { return b != null && sameIgnoringCase(a, b!); }
+
 // `equalsIgnoreCase` looks at one character after the other, not at the whole text.
 boolean sameIgnoringCase(String a, String b) {
     if a == b { return true; }
@@ -425,10 +427,12 @@ String radixText(long n, int radix) {
     if n == 0L { return "0"; }
     String out = "";
     long rest = n;
+    // Java takes 10 for a radix that does not exist.
+    int base = pick(radix < 2 || radix > 36, 10, radix);
     while rest != 0L {
-        int digit = (int) (rest % radix);
+        int digit = (int) (rest % base);
         out = "0123456789abcdefghijklmnopqrstuvwxyz".charAt(pick(digit < 0, -digit, digit)) + out;
-        rest /= radix;
+        rest /= base;
     }
     return pick(n < 0L, "-" + out, out);
 }
@@ -454,7 +458,7 @@ long parseLongStrict(String s, int radix) {
     boolean negative = s.startsWith("-");
     String digits = s;
     if negative || s.startsWith("+") { digits = substringFrom(s, 1); }
-    if digits == "" { stop(numberFormat(s, radix)); }
+    if digits == "" || radix < 2 || radix > 36 { stop(numberFormat(s, radix)); }
     // Counts down, because the smallest number has no positive twin.
     long n = 0L;
     long limit = pick(negative, -9223372036854775808L, -9223372036854775807L);
@@ -791,6 +795,14 @@ int compareInts(int a, int b) {
     return out;
 }
 
+// A copy for a collection where Java throws for a null.
+<T> List<T> withoutNulls(List<T> from, Predicate<T> isNull) {
+    for x in from {
+        if isNull.test(x) { stop("java.lang.NullPointerException"); }
+    }
+    return copyList(from);
+}
+
 <T> boolean addAll(List<T> to, List<T> from) {
     // A list may be added to itself.
     T[] items = from.toArray();
@@ -968,7 +980,7 @@ int compareInts(int a, int b) {
 }
 
 <T> void copyArray(T[] from, int at, T[] to, int start, int count) {
-    if at < 0 || start < 0 || count < 0 || at + count > len(from) || start + count > len(to) {
+    if at < 0 || start < 0 || count < 0 || at > len(from) - count || start > len(to) - count {
         stop("java.lang.ArrayIndexOutOfBoundsException: arraycopy");
     }
     // The two may be the same array.
@@ -1392,9 +1404,15 @@ class HashMap<K, V> {
 
 // The power of two that `new HashMap<>(capacity)` starts with.
 int tableSize(int capacity) {
+    checkCapacity(capacity, 0);
     int n = 1;
-    while n < capacity { n *= 2; }
+    while n < capacity && n < 1073741824 { n *= 2; }
     return n;
+}
+
+// Java throws when the first capacity of a collection is too small.
+void checkCapacity(int capacity, int least) {
+    if capacity < least { stop("java.lang.IllegalArgumentException: Illegal Capacity: " + capacity); }
 }
 
 // The capacity with room for `n` keys: n / 0.75, rounded up. Before JDK 19 a copy got one more.

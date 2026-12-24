@@ -18,6 +18,9 @@
 #        order  the order is not fixed in Java either
 #        view   Java returns a live view, Qxide a copy
 #        firm   Java throws for an element that is null
+#        sure   the result is not null, also when the argument could be
+#        yes    Java returns true, Qxide nothing
+#        least0 the first argument is a capacity that Qxide does not need; below 0 (least1: 1) Java throws
 # A line can have more than one flag.
 # A call that is not listed here is reported and not ported.
 
@@ -59,13 +62,14 @@ String replace(String, String) = {0}.replace({1}, {2})
 String concat(String) = {0} + {1}
 String repeat(int) = {0}.repeat({1})
 String intern() = {0}
-boolean equalsIgnoreCase(String) = sameIgnoringCase({0}, {1})
+boolean equalsIgnoreCase(T) <T> = sameIgnoringCase({0}, {1}) | sameOrNull({0}, {1})
 int compareTo(String) = compareText({0}, {1})
 String[] split(String) [plain] = splitText({0}, {1})
 String[] split(String, int) [plain] = splitLimit({0}, {1}, {2})
 String[] splitSpaces() = splitSpaces({0})
 char[] toCharArray() = {0}.chars()
-static String join(String, List<String>) = {1}.join({2}.toArray())
+static String join(String, Collection<T>) <T> = {1}.join({2:items}.toArray()) | {1}.join(eachAs({2:items}, {text:T}).toArray())
+static String join(String, T...) <T> = {1}.join({2}) | {1}.join(eachAs(listOf({2}), {text:T}).toArray())
 static String valueOf(char[]) = "".join({1:text})
 static String valueOf(char[], int, int) = charsText({1:text}, {2}, {3})
 new(char[]) = "".join({1:text})
@@ -75,7 +79,7 @@ new(String) = {1}
 class StringBuilder : CharSequence
 new() = new StringBuilder(new List(), 0)
 new(String) = newStringBuilder({1})
-new(int) = new StringBuilder(new List(), 0)
+new(int) [least0] = new StringBuilder(new List(), 0)
 int length() = {0}.length()
 boolean isEmpty() = {0}.length() == 0
 char charAt(int) = {0}.charAt({1})
@@ -197,7 +201,7 @@ static Float valueOf(float) = {1}
 static String toString(float) = floatText({1})
 static int compare(float, float) = compareDoubles({1}, {2})
 static int floatToIntBits(float) = floatBits({1})
-static float intBitsToFloat(int) = math.intBitsToFloat({1})
+static float intBitsToFloat(int) = (float) math.intBitsToFloat({1})
 float floatValue() = {0}
 double doubleValue() = (double) {0}
 int compareTo(Float) = compareDoubles({0}, {1})
@@ -213,7 +217,7 @@ static int toUnsignedInt(byte) = {1} & 0xFF
 class Boolean : Object Comparable<Boolean>
 const boolean TRUE = true
 const boolean FALSE = false
-static boolean parseBoolean(String) = {1}.toLowerCase() == "true"
+static boolean parseBoolean(T) <T> = {1}.toLowerCase() == "true" | sameOrNull("true", {1})
 static Boolean valueOf(boolean) = {1}
 static String toString(boolean) = "" + {1}
 boolean booleanValue() = {0}
@@ -252,7 +256,7 @@ int size() = {0}.size()
 boolean isEmpty() = {0}.isEmpty()
 void clear() = {0}.clear()
 interface List<E> : Collection<E>
-boolean add(E) = {0}.add({1})
+boolean add(E) [yes] = {0}.add({1})
 void add(int, E) = {0}.insert({1}, {2})
 E get(int) = {0}.get({1})
 E getFirst() = {0}.get(0)
@@ -282,10 +286,10 @@ void sort(Comparator<E>) = sortList({0}, {1})
 void sort(null) = sortList({0}, {order:E})
 List<E> subList(int, int) [view] = sublist({0}, {1}, {2})
 static List<T> of(T...) <T> [firm] = listOf({1})
-static List<T> copyOf(Collection<T>) <T> = copyList({1:items})
+static List<T> copyOf(Collection<T>) <T> = copyList({1:items}) | withoutNulls({1:items}, {isNull:T})
 class ArrayList<E> : List<E>
 new() = new List<{E}>()
-new(int) = new List<{E}>()
+new(int) [least0] = new List<{E}>()
 new(Collection<E>) = copyList({1:items})
 void ensureCapacity(int) =
 void trimToSize() =
@@ -302,14 +306,14 @@ boolean retainAll(Collection<E>) = {0}.retainAll(setFrom({keys:E}, false, {1:ite
 boolean removeIf(Predicate<E>) = {0}.map.removeKeys({1})
 void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
 static Set<T> of(T...) <T> [order firm] = setOf({keys:T}, listOf({1}))
-static Set<T> copyOf(Collection<T>) <T> [order] = setFrom({keys:T}, true, {1:items})
+static Set<T> copyOf(Collection<T>) <T> [order] = setFrom({keys:T}, true, {1:items}) | setFrom({keys:T}, true, withoutNulls({1:items}, {isNull:T}))
 class HashSet<E> : Set<E>
 new() = new HashSet<{E}>(new HashMap({keys:E}, false, 0, 0, new List(), null, null))
 new(int) = new HashSet<{E}>(new HashMap({keys:E}, false, tableSize({1}), 0, new List(), null, null))
 new(Collection<E>) = setFrom({keys:E}, false, {1:items})
 class LinkedHashSet<E> : Set<E>
 new() = new HashSet<{E}>(new HashMap({keys:E}, true, 0, 0, new List(), null, null))
-new(int) = new HashSet<{E}>(new HashMap({keys:E}, true, 0, 0, new List(), null, null))
+new(int) [least0] = new HashSet<{E}>(new HashMap({keys:E}, true, 0, 0, new List(), null, null))
 new(Collection<E>) = setFrom({keys:E}, true, {1:items})
 
 # The methods that treat a null value like a missing key have a second text for values that can be null.
@@ -353,7 +357,7 @@ new(int) = new HashMap<{K}, {V}>({keys:K}, false, tableSize({1}), 0, new List(),
 new(Map<K, V>) = {1}.copy(false)
 class LinkedHashMap<K, V> : Map<K, V>
 new() = new HashMap<{K}, {V}>({keys:K}, true, 0, 0, new List(), null, null)
-new(int) = new HashMap<{K}, {V}>({keys:K}, true, 0, 0, new List(), null, null)
+new(int) [least0] = new HashMap<{K}, {V}>({keys:K}, true, 0, 0, new List(), null, null)
 new(Map<K, V>) = {1}.copy(true)
 interface Map.Entry<K, V> : Object
 K getKey() = {0}.key
@@ -373,7 +377,7 @@ E element() = unboxed({0}.peek())
 E remove() = unboxed({0}.poll())
 boolean remove(E) = {0}.removeOne({same:E:1})
 boolean contains(E) = indexWhere({0}.items(), {same:E:1}) >= 0
-boolean addAll(Collection<E>) = {0}.addAll({1:items})
+boolean addAll(Collection<E>) = {0}.addAll({1:items}) | {0}.addAll(withoutNulls({1:items}, {isNull:E}))
 boolean removeIf(Predicate<E>) = {0}.removeIf({1})
 void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
 interface Deque<E> : Queue<E>
@@ -394,14 +398,14 @@ E getLast() = unboxed({0}.peekLast())
 class ArrayDeque<E> : Deque<E>
 new() = new ArrayDeque<{E}>(new List(), new List(), 0)
 new(int) = new ArrayDeque<{E}>(new List(), new List(), 0)
-new(Collection<E>) = dequeOf({1:items})
+new(Collection<E>) = dequeOf({1:items}) | dequeOf(withoutNulls({1:items}, {isNull:E}))
 class PriorityQueue<E> : Queue<E>
 new() = new PriorityQueue<{E}>({order:E}, new List())
-new(int) = new PriorityQueue<{E}>({order:E}, new List())
+new(int) [least1] = new PriorityQueue<{E}>({order:E}, new List())
 new(Comparator<E>) = new PriorityQueue<{E}>({1}, new List())
-new(int, Comparator<E>) = new PriorityQueue<{E}>({2}, new List())
+new(int, Comparator<E>) [least1] = new PriorityQueue<{E}>({2}, new List())
 new(PriorityQueue<E>) = new PriorityQueue<{E}>({1}.order, {1}.items())
-new(Collection<E>) = heapOf({order:E}, {1:items})
+new(Collection<E>) = heapOf({order:E}, {1:items}) | heapOf({order:E}, withoutNulls({1:items}, {isNull:E}))
 
 class Collections
 static void sort(List<T>) <T> = sortList({1}, {order:T})
@@ -427,7 +431,7 @@ class System
 static void arraycopy(T[], int, T[], int, int) <T> = copyArray({1}, {2}, {3}, {4}, {5})
 
 class Objects
-static T requireNonNull(T) <T> = {1!}
+static T requireNonNull(T) <T> [sure] = {1!}
 
 interface Runnable : Object
 abstract void run()

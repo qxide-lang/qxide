@@ -234,6 +234,10 @@ class Calls:
             bind = self.infer(m.tparams, types, m.ret, args, want, e.line)
             env ={**env, **{k: Q(v) for k, v in bind.items()}}
         e.sig, e.sig_env = m, env
+        for t in re.findall(r"\{zero:(\w+)\}", m.text or ""):
+            # `Arrays.copyOf` fills the places at the end with null.
+            if env[t].n:
+                env[t].n.set()
         params = [make_q(p, env) for p in m.params]
         firm = "firm" in m.flags
         for p, q in zip(m.params, params):
@@ -247,7 +251,7 @@ class Calls:
             out.k = q.k
             out.n.set()
             return out
-        return q
+        return q.sure() if q and "sure" in m.flags else q
 
     def view(self, e):
         """The name of the call when `e` is a live view in Java and a copy in Qxide, else None."""

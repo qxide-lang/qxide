@@ -121,8 +121,10 @@ class Stmts:
                     return
             getattr(self, "x_" + e.k)(e, used=False)
         else:
+            e.alone = True
             v = self.x(e)
-            if v.calls or e.k == "new":
+            # `Integer.parseInt(s);` changes nothing, but it can throw.
+            if v.calls or not v.safe or e.k == "new":
                 self.add(f"{(v.raw or v).text};")
 
     def s_local(self, s):
