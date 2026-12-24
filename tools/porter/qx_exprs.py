@@ -34,7 +34,9 @@ class Exprs:
 
     def place(self, e, q=None):
         """The value of `e` for the place it is in."""
-        return self.fit(self.x(e), e.q, q or getattr(e, "to", None) or e.q, e)
+        v = self.fit(self.x(e), e.q, q or getattr(e, "to", None) or e.q, e)
+        # Java throws for a null before it reaches this place.
+        return self.fit(v, e.to, e.place) if hasattr(e, "place") else v
 
     def value(self, e):
         """The value of `e` where Java throws when it is null."""

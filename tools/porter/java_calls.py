@@ -202,14 +202,19 @@ class Calls:
                 raise Unported("J0202", f"the type parameter {v}", line)
         return bind
 
-    def pass_args(self, e, args, params, many):
-        """Lets the arguments flow into the parameters; with `many` the last ones become an array."""
+    def pass_args(self, e, args, params, many, firm=False):
+        """Lets the arguments flow into the parameters; with `many` the last ones become an array.
+
+        With `firm`, Java throws for an argument that is null, also when its place could hold one.
+        """
         e.many = len(params) - 1 if many else None
         e.params = params
         if many:
             params = params[:-1] + [params[-1].args[0]] * (len(args) - len(params) + 1)
         for a, p in zip(args, params):
-            self.to(a, p)
+            self.to(a, without_null(p) if firm else p)
+            if firm:
+                a.place = p
 
     def lib_call(self, e, methods, args, name, want=None):
         m, env, many = self.pick([m for m, _ in methods], args, e, name, [v for _, v in methods])
@@ -230,13 +235,12 @@ class Calls:
             env ={**env, **{k: Q(v) for k, v in bind.items()}}
         e.sig, e.sig_env = m, env
         params = [make_q(p, env) for p in m.params]
-        for n, (p, q) in enumerate(zip(m.params, params)):
+        firm = "firm" in m.flags
+        for p, q in zip(m.params, params):
             if q.n and not tvar(p):
                 q.n = Mark(firm=True)
-                q.args = [without_null(a) for a in q.args] if "firm" in m.flags else q.args
-            elif "firm" in m.flags:
-                params[n] = without_null(q)
-        self.pass_args(e, args, params, many)
+                q.args = [without_null(a) for a in q.args] if firm and not many else q.args
+        self.pass_args(e, args, params, many, firm)
         q = make_q(m.ret, env) if m.ret else None
         if q and "opt" in m.flags:
             out = Q(Ty(BOX.get(q.ty.name, q.ty.name), q.ty.args), q.args)

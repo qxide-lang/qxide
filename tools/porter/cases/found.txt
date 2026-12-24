@@ -1,3 +1,13 @@
+=== List.of beside a set that has a null
+main:
+Set<Integer> s = new HashSet<>();
+System.out.println(s.add(null) + " " + s.containsAll(List.of(3, 8)) + " " + s.addAll(List.of(3, 8)) + " " + s.containsAll(List.of(3, 8)) + s);
+List<String> l = new ArrayList<>(List.of("a", "b"));
+l.add(null);
+System.out.println(l + " " + l.equals(List.of("a", "b")) + " " + l.containsAll(Set.of("a")));
+---
+true false true true[null, 3, 8]
+[a, b, null] false true
 === the object of a compound assignment is computed once
 static class Cell {
     long w = 7; char c = 'a'; String s = "x"; Integer n = 1;
