@@ -12,6 +12,13 @@ READS = ("size", "isEmpty", "contains", "containsAll", "get", "indexOf", "lastIn
 MAP_VIEWS = ("keySet", "values", "entrySet")
 
 
+def without_null(q):
+    """The type `q` for a place where Java throws for a null."""
+    out = q.sure()
+    out.n = Mark(firm=True) if q.n else None
+    return out
+
+
 class Calls:
     """The part of the type checker (java_typer.py) that resolves calls."""
 
@@ -223,9 +230,12 @@ class Calls:
             env ={**env, **{k: Q(v) for k, v in bind.items()}}
         e.sig, e.sig_env = m, env
         params = [make_q(p, env) for p in m.params]
-        for p, q in zip(m.params, params):
+        for n, (p, q) in enumerate(zip(m.params, params)):
             if q.n and not tvar(p):
                 q.n = Mark(firm=True)
+                q.args = [without_null(a) for a in q.args] if "firm" in m.flags else q.args
+            elif "firm" in m.flags:
+                params[n] = without_null(q)
         self.pass_args(e, args, params, many)
         q = make_q(m.ret, env) if m.ret else None
         if q and "opt" in m.flags:

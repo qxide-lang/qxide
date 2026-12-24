@@ -200,6 +200,80 @@ false true true [1, 2]
 [x=1, y=2] false true
 !J0404
 !J0404
+=== a null in a deque
+main:
+Deque<String> d = new ArrayDeque<>();
+String none = null;
+d.add("a"); d.push("b");
+System.out.println(d + " " + d.contains(none));
+d.addLast(none);
+System.out.println(d);
+---
+[b, a] false
+!stops
+=== a null in a priority queue
+main:
+PriorityQueue<Integer> p = new PriorityQueue<>();
+Map<String, Integer> m = new HashMap<>();
+p.add(3); p.offer(1);
+System.out.println(p);
+p.offer(m.get("x"));
+System.out.println(p);
+---
+[1, 3]
+!stops
+=== a null in List.of
+static String word(boolean yes) { return yes ? "w" : null; }
+main:
+System.out.println(List.of("a", word(true)));
+System.out.println(List.of("a", word(false)));
+---
+[a, w]
+!stops
+=== two equal elements in Set.of
+main:
+int one = 1;
+System.out.println(Set.of(one).size() + " " + Set.copyOf(List.of(one, 1)).size());
+System.out.println(Set.of(one, 1).size());
+---
+1 1
+!stops
+!J0403
+=== a copy of an array that ends before it starts
+main:
+int[] a = {1, 2, 3};
+int two = 2;
+System.out.println(Arrays.toString(Arrays.copyOfRange(a, 2, 5)) + Arrays.copyOfRange(a, 3, 3).length + Arrays.copyOf(a, 0).length);
+System.out.println(Arrays.copyOfRange(a, two, 1).length);
+---
+[3, 0, 0]00
+!stops
+=== a copy of an array from behind its end
+main:
+int[] a = {1, 2, 3};
+System.out.println(a.length);
+System.out.println(Arrays.copyOfRange(a, 4, 5).length);
+---
+3
+!stops
+=== a copy of an array with a negative length
+main:
+int[] a = {1, 2, 3};
+int less = -1;
+System.out.println(a.length);
+System.out.println(Arrays.copyOf(a, less).length);
+---
+3
+!stops
+=== a text of a negative number of characters
+main:
+char[] cs = {'a', 'b'};
+int less = -1;
+System.out.println(new String(cs, 2, 0) + "|" + new String(cs, 1, 1));
+System.out.println(new String(cs, 0, less));
+---
+|b
+!stops
 === changes through a view
 main:
 List<Integer> l = new ArrayList<>(List.of(1, 2, 3, 4, 5));

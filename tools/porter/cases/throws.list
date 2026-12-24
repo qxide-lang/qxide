@@ -1,0 +1,76 @@
+List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+Deque<Integer> d = new ArrayDeque<>();
+Queue<Integer> q = new ArrayDeque<>();
+PriorityQueue<Integer> p = new PriorityQueue<>();
+Map<String, Integer> m = new HashMap<>();
+int[] a = {1, 2, 3};
+char[] cs = {'a', 'b'};
+String s = "abc", none = null;
+int minus = -1, zero = 0;
+---
+l.get(minus)
+l.get(3)
+l.set(3, 1)
+l.set(minus, 1)
+l.remove(minus)
+l.remove(3)
+l.add(4, 9); l.size()
+l.add(minus, 9); l.size()
+l.subList(2, 1).size()
+l.subList(minus, 1).size()
+l.subList(0, 4).size()
+a[minus]
+a[3]
+s.charAt(minus)
+s.charAt(3)
+s.substring(minus)
+s.substring(4)
+s.substring(0, 4)
+s.substring(minus, 2)
+s.repeat(minus)
+String.valueOf(cs, 1, 2)
+new String(cs, minus, 1)
+new String(cs, 0, minus)
+Arrays.copyOfRange(a, 2, 1).length
+Arrays.copyOfRange(a, 4, 5).length
+Arrays.copyOfRange(a, minus, minus).length
+Arrays.copyOf(a, minus).length
+new int[minus].length
+d.pop()
+d.removeFirst()
+d.removeLast()
+d.getFirst()
+d.getLast()
+d.remove()
+d.element()
+d.add(m.get("x"))
+d.push(m.get("x")); d.size()
+q.remove()
+q.element()
+q.offer(m.get("x"))
+p.remove()
+p.element()
+p.add(m.get("x"))
+Integer.parseInt("")
+Integer.parseInt("+")
+Integer.parseInt("1x")
+Integer.parseInt("9", 8)
+Integer.valueOf(none)
+Long.parseLong("9223372036854775808")
+5 / zero
+5 % zero
+5L / zero
+Math.floorMod(5, zero)
+Math.floorDiv(5, zero)
+none.length()
+none.equals("a")
+m.get("x") + 1
+s.compareTo(none)
+s.contains(none)
+List.of("a", none).size()
+Set.of(zero, 0).size()
+new Random(1).nextInt(zero)
+new Random(1).nextInt(5, 5)
+Objects.requireNonNull(none)
+Collections.swap(l, 0, 3); l.size()
+String.join(",", (List<String>) null)

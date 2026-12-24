@@ -21,15 +21,30 @@ ENGINES = os.environ.get("QXIDE_ENGINES", "ast,ir,jit").split(",")
 ONLY = os.environ.get("CASE", "")
 
 
+def program(members, body):
+    java = "import java.util.*;\nimport java.util.function.*;\n"
+    return java + f"public class Main {{\n{members}\npublic static void main(String[] args) {{\n{body}\n}}\n}}\n"
+
+
 def cases(files=None):
+    """The name, the Java program and the expected lines of each case."""
     texts = [p.read_text(encoding="utf-8") for p in files or sorted((HERE / "cases").glob("*.txt"))]
     for part in re.split(r"^=== ", "".join(texts), flags=re.M)[1:]:
         name, rest = part.split("\n", 1)
         source, want = rest.split("\n---\n")
         members, _, body = source.rpartition("main:\n")
-        java = "import java.util.*;\nimport java.util.function.*;\n"
-        java += f"public class Main {{\n{members}\npublic static void main(String[] args) {{\n{body}\n}}\n}}\n"
-        yield name, java, want.rstrip("\n").split("\n")
+        yield name, program(members, body), want.rstrip("\n").split("\n")
+    if not files:
+        yield from throwing()
+
+
+def throwing():
+    """The programs of cases/throws.list: Java prints `ok`, and then throws in the line it is about."""
+    setup, lines = (HERE / "cases" / "throws.list").read_text(encoding="utf-8").split("\n---\n")
+    for line in lines.strip().split("\n"):
+        *first, last = line.split("; ")
+        body = [setup, 'System.out.println("ok");', *(x + ";" for x in first), f"System.out.println({last});"]
+        yield f"throws: {line}", program("", "\n".join(body)), ["ok", "!stops"]
 
 
 def split_codes(want):

@@ -61,6 +61,9 @@ int[] charCodes(String[] chars) { return fill(len(chars), i -> charCode(chars[i]
 String[] charTexts(int[] codes) { return fill(len(codes), i -> charText(codes[i])); }
 
 String charsText(String[] chars, int start, int count) {
+    if start < 0 || count < 0 || start > len(chars) - count {
+        stop("java.lang.StringIndexOutOfBoundsException: offset " + start + ", count " + count + ", length " + len(chars));
+    }
     return "".join(fill(count, i -> chars[start + i]));
 }
 
@@ -974,6 +977,7 @@ int compareInts(int a, int b) {
 }
 
 <T> T[] arrayRange(T[] items, int from, int to, T zero) {
+    if from < 0 || from > len(items) || from > to { stop("java.lang.IllegalArgumentException: " + from + " > " + to); }
     return fill(to - from, i -> pick(from + i < len(items), items[pick(from + i < len(items), from + i, 0)], zero));
 }
 
@@ -1499,6 +1503,13 @@ class HashSet<T> {
     List<T> items() { return this.map.keySet(); }
 }
 
+// `Set.of(…)`, where Java throws for two equal elements
+<T> HashSet<T> setOf(Keys<T> keys, List<T> items) {
+    HashSet<T> out = setFrom(keys, true, items);
+    if out.size() < items.size() { stop("java.lang.IllegalArgumentException: duplicate element"); }
+    return out;
+}
+
 // `new HashSet<>(items)`, which starts with room for all of them.
 <T> HashSet<T> setFrom(Keys<T> keys, boolean linked, List<T> items) {
     int size = tableSize(capacityFor(pick(items.size() > 12, items.size(), 12)));
@@ -1754,7 +1765,9 @@ class StringBuilder {
 
     StringBuilder delete(int from, int to) {
         String all = this.toString();
-        return this.become(all.substring(0, from) + substringFrom(all, pick(to > all.length(), all.length(), to)));
+        int end = pick(to > all.length(), all.length(), to);
+        if from > end { stop("java.lang.StringIndexOutOfBoundsException: start " + from + ", end " + end + ", length " + all.length()); }
+        return this.become(all.substring(0, from) + substringFrom(all, end));
     }
 
     StringBuilder deleteCharAt(int at) {

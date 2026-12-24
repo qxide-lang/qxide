@@ -1,3 +1,82 @@
+=== a builder at its edges
+main:
+StringBuilder sb = new StringBuilder("abcdef");
+sb.delete(4, 100);
+System.out.println(sb + " " + sb.length());
+sb.delete(2, 2).delete(4, 9);
+System.out.println(sb);
+sb.setLength(6);
+System.out.println(sb.length() + " " + (int) sb.charAt(5) + " " + sb.toString().equals("abcd\0\0"));
+sb.setLength(2);
+sb.insert(2, "zz").insert(4, 'q').append("");
+System.out.println(sb);
+sb.insert(6, "no");
+---
+abcd 4
+abcd
+6 0 true
+abzzq
+!stops
+=== a builder that deletes from behind its end
+main:
+StringBuilder sb = new StringBuilder("abc");
+System.out.println(sb.delete(3, 5));
+sb.delete(4, 5);
+---
+abc
+!stops
+=== a builder that deletes backwards
+main:
+StringBuilder sb = new StringBuilder("abc");
+System.out.println(sb.length());
+sb.delete(2, 1);
+System.out.println(sb);
+---
+3
+!stops
+=== a builder that is cut to a negative length
+main:
+StringBuilder sb = new StringBuilder("abc");
+System.out.println(sb.length());
+sb.setLength(-1);
+System.out.println(sb);
+---
+3
+!stops
+=== a builder that sets a character after its end
+main:
+StringBuilder sb = new StringBuilder("abc");
+sb.setCharAt(2, 'x');
+System.out.println(sb);
+sb.setCharAt(3, 'y');
+System.out.println(sb);
+---
+abx
+!stops
+=== a builder without the character to delete
+main:
+StringBuilder sb = new StringBuilder();
+System.out.println(sb.length() + "|" + sb + "|" + sb.isEmpty() + sb.reverse());
+sb.deleteCharAt(0);
+System.out.println(sb);
+---
+0||true
+!stops
+=== a part of a text that ends before it starts
+main:
+String s = "hello";
+System.out.println(s.substring(5) + "|" + s.substring(2, 2) + "|" + s.substring(0, 5));
+System.out.println(s.substring(3, 2));
+---
+||hello
+!stops
+=== logic that binds less than a comparison
+main:
+boolean f = true, g = false;
+int a = 1, b = 2;
+System.out.println((f & a == b) + " " + (f | a == b) + " " + (f ^ a < b) + " " + (g | f & a + 1 == b) + " " + (a << 1 == b & f));
+---
+false true false true true
 === strip and trim
 main:
 String s = " \u0001a\u0001 ";

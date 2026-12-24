@@ -298,7 +298,7 @@ def read_library(path=Path(__file__).with_name("java_lib.txt")):
             now.consts[m[2]] = (one(m[1], ()), m[3])
             continue
         m = re.match(
-            rf"(static |abstract )?(?:({ty}) )?(\w+)\((.*?)\)(?: <([\w, ]+)>)?(?: \[(\w+)\])?(?: =\s?(.*))?$", line
+            rf"(static |abstract )?(?:({ty}) )?(\w+)\((.*?)\)(?: <([\w, ]+)>)?(?: \[([\w ]+)\])?(?: =\s?(.*))?$", line
         )
         assert m, line
         own = re.findall(r"\w+", m[5] or "")
@@ -307,7 +307,7 @@ def read_library(path=Path(__file__).with_name("java_lib.txt")):
         params = types(m[4].replace("...", "[]"), tvars)
         out = Method(m[3], params, one(m[2], tvars) if m[2] else None, now, static=m[1] == "static ", varargs=varargs)
         out.text, _, out.nulls = m[7].partition(" | ") if m[7] else (m[7], "", "")
-        out.flags, out.tparams = (m[6] or "",), own
+        out.flags, out.tparams = (m[6] or "").split(), own
         out.abstract = m[1] == "abstract "
         now.methods.setdefault(m[3], []).append(out)
     return classes

@@ -17,6 +17,8 @@
 #        ratio  the last digit of the result can differ from Java's
 #        order  the order is not fixed in Java either
 #        view   Java returns a live view, Qxide a copy
+#        firm   Java throws for an element that is null
+# A line can have more than one flag.
 # A call that is not listed here is reported and not ported.
 
 class Object
@@ -279,7 +281,7 @@ void forEach(Consumer<E>) = forEachItem({0}, {1})
 void sort(Comparator<E>) = sortList({0}, {1})
 void sort(null) = sortList({0}, {order:E})
 List<E> subList(int, int) [view] = sublist({0}, {1}, {2})
-static List<T> of(T...) <T> = listOf({1})
+static List<T> of(T...) <T> [firm] = listOf({1})
 static List<T> copyOf(Collection<T>) <T> = copyList({1:items})
 class ArrayList<E> : List<E>
 new() = new List<{E}>()
@@ -299,7 +301,7 @@ boolean retainAll(Set<E>) = {0}.retainAll({1})
 boolean retainAll(Collection<E>) = {0}.retainAll(setFrom({keys:E}, false, {1:items}))
 boolean removeIf(Predicate<E>) = {0}.map.removeKeys({1})
 void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
-static Set<T> of(T...) <T> [order] = setFrom({keys:T}, true, listOf({1}))
+static Set<T> of(T...) <T> [order firm] = setOf({keys:T}, listOf({1}))
 static Set<T> copyOf(Collection<T>) <T> [order] = setFrom({keys:T}, true, {1:items})
 class HashSet<E> : Set<E>
 new() = new HashSet<{E}>(new HashMap({keys:E}, false, 0, 0, new List(), null, null))
@@ -363,8 +365,8 @@ static Comparator<Map.Entry<K, V>> comparingByKey(Comparator<K>) <K, V> = compar
 static Comparator<Map.Entry<K, V>> comparingByValue(Comparator<V>) <K, V> = comparingBy({value:V}, {1})
 
 interface Queue<E> : Collection<E>
-boolean add(E) = {0}.add({1})
-boolean offer(E) = {0}.add({1})
+boolean add(E) [firm] = {0}.add({1})
+boolean offer(E) [firm] = {0}.add({1})
 E poll() [opt] = {0}.poll()
 E peek() [opt] = {0}.peek()
 E element() = unboxed({0}.peek())
@@ -375,9 +377,9 @@ boolean addAll(Collection<E>) = {0}.addAll({1:items})
 boolean removeIf(Predicate<E>) = {0}.removeIf({1})
 void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
 interface Deque<E> : Queue<E>
-void push(E) = {0}.addFirst({1})
-void addFirst(E) = {0}.addFirst({1})
-void addLast(E) = {0}.add({1})
+void push(E) [firm] = {0}.addFirst({1})
+void addFirst(E) [firm] = {0}.addFirst({1})
+void addLast(E) [firm] = {0}.add({1})
 E pop() = {0}.removeFirst()
 E removeFirst() = {0}.removeFirst()
 E removeLast() = {0}.removeLast()
@@ -385,8 +387,8 @@ E pollFirst() [opt] = {0}.poll()
 E pollLast() [opt] = {0}.pollLast()
 E peekFirst() [opt] = {0}.peek()
 E peekLast() [opt] = {0}.peekLast()
-boolean offerFirst(E) = {0}.addFirst({1})
-boolean offerLast(E) = {0}.add({1})
+boolean offerFirst(E) [firm] = {0}.addFirst({1})
+boolean offerLast(E) [firm] = {0}.add({1})
 E getFirst() = unboxed({0}.peek())
 E getLast() = unboxed({0}.peekLast())
 class ArrayDeque<E> : Deque<E>
