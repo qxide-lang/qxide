@@ -25,6 +25,17 @@ main:
 System.out.println("x");
 ---
 !J0410
+=== a sine
+main:
+System.out.println(String.format("%.10f %.6f", Math.sin(1.0), Math.pow(2.0, 0.5)));
+---
+0.8414709848 1.414214
+!J0402
+=== a text with an emoji
+main:
+System.out.println("a😀b".length());
+---
+!J0406
 === a change during a loop
 main:
 Map<String, Integer> m = new HashMap<>();

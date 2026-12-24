@@ -42,6 +42,22 @@ System.out.println("\u0390".equalsIgnoreCase("\u1fd3") + " " + "\u00df".equalsIg
 true false true true
 false true true true
 false true true
+=== numbers that are read from a text
+main:
+System.out.println(Integer.parseInt("+7") + Integer.parseInt("-0") + Integer.parseInt("007") + " " + Integer.parseInt("-2147483648") + " " + Integer.parseInt("zz", 36));
+System.out.println(Long.parseLong("-9223372036854775808") + " " + Boolean.parseBoolean("TRUE") + " " + Boolean.parseBoolean("yes"));
+System.out.println(Integer.parseInt(" 42 "));
+---
+14 -2147483648 1295
+-9223372036854775808 true false
+!stops
+=== a number that is too large
+main:
+System.out.println(Integer.parseInt("2147483647"));
+System.out.println(Integer.parseInt("2147483648"));
+---
+2147483647
+!stops
 === numbers of both widths in a format
 main:
 System.out.println(String.format("%.2f %.1f %.2f %.0f %.0f %.0f", 1.005f, 0.25f, 1.005, 0.5, 1.5, 2.5));

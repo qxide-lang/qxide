@@ -337,6 +337,7 @@ Map.Values<V> values() [view] = {0}.values()
 Map.Keys<Map.Entry<K, V>> entrySet() [view] = {0}.entrySet()
 # The views of a map are lists in Qxide. Kept as a Set, one becomes a HashSet with the same order.
 class Map.Values<E> : Collection<E>
+boolean removeIf(Predicate<E>) = removeIf({0}, {1})
 boolean contains(E) = indexWhere({0}, {same:E:1}) >= 0
 boolean containsAll(Collection<E>) = containsAll({0}, {1:items}, {same2:E})
 void forEach(Consumer<E>) = forEachItem({0}, {1})

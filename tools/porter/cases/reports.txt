@@ -40,6 +40,19 @@ var keys = m.keySet();
 keys.remove("a");
 ---
 !J0201
+=== a key without a hash code
+static class P { int x; }
+main:
+Map<P, Integer> m = new HashMap<>();
+m.put(new P(), 1);
+---
+!J0201
+=== a type that only Java's inference finds
+main:
+Set<Integer> s = new HashSet<>();
+System.out.println(s.equals(new HashSet<>(new ArrayDeque<>(List.of(1)))));
+---
+!J0202
 === a reflection call
 main:
 System.out.println("a".getClass().getName());
