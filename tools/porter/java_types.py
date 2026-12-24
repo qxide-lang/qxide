@@ -171,13 +171,24 @@ class Var:
         self.writes, self.captured, self.reads = 0, False, 0
         # Whether only an `instanceof` told that it is not null, which Qxide does not see.
         self.tested = False
+        # The constant it is (java_const.py), or None.
+        self.value = None
 
 
 class Field:
-    def __init__(self, name, q, static, node, owner):
-        self.name, self.q, self.static, self.node, self.owner = name, q, static, node, owner
+    def __init__(self, name, q, static, node, owner, final=False):
+        self.name, self.q, self.static, self.node, self.owner, self.final = name, q, static, node, owner, final
         self.init = copy.deepcopy(getattr(node, "init", None))
-        self.writes, self.constant = 0, False
+        self.writes = 0
+        # The constant it is, or None. Decls.value finds it when it is first needed.
+        self.value, self.valued = None, False
+        # Whether an object shows itself before Java sets this constant field of it.
+        self.early = False
+
+    @property
+    def constant(self):
+        """Whether it becomes a constant of the output, and not a part of `Statics`."""
+        return self.static and self.value is not None
 
 
 class Method:
@@ -215,10 +226,15 @@ class Cls:
 
 
 class Inst:
-    """A class of the program with concrete type arguments."""
+    """A class of the program with concrete type arguments.
+
+    The static members of a generic class are the same for all of these. They have an `Inst` of
+    their own, without arguments: the `home` of the others.
+    """
 
     def __init__(self, cls, ty):
-        self.cls, self.ty, self.kind = cls, ty, cls.kind
+        self.cls, self.ty, self.kind, self.home = cls, ty, cls.kind, self
+        self.shared = bool(cls.tparams) and not ty.args
         self.env = dict(zip(cls.tparams, ty.args))
         self.fields, self.methods, self.ctors, self.inits = {}, {}, [], []
         self.parent, self.ifaces, self.lib, self.generic = None, [], [], {}
@@ -240,6 +256,10 @@ class Inst:
                     if y not in out:
                         out.append(y)
         return out
+
+    def scope(self):
+        """The classes whose members a name in this class can mean."""
+        return [x for c in [self, *self.above()] for x in dict.fromkeys((c, c.home))]
 
 
 def read_library(path=Path(__file__).with_name("java_lib.txt")):

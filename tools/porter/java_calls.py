@@ -31,7 +31,7 @@ class Calls:
 
     def user_methods(self, i, name):
         out = []
-        for m in [m for c in [i, *i.above()] for m in c.methods.get(name, [])]:
+        for m in [m for c in i.scope() for m in c.methods.get(name, [])]:
             if not any([p.ty for p in m.params] == [p.ty for p in o.params] for o in out):
                 out.append(m)
         return out
@@ -285,7 +285,7 @@ class Calls:
         raise Unported("J0202", f"{e.name}()", e.line)
 
     def generics(self, i, name):
-        return [n for a in [i, *i.above()] for n in a.generic.get(name, [])]
+        return [n for a in i.scope() for n in a.generic.get(name, [])]
 
     def x_call(self, e, want):
         r = e.recv
@@ -320,16 +320,16 @@ class Calls:
         c = self.i.cls
         while c:
             own = c is self.i.cls
-            i = self.i if own else self.inst(Ty(c.name)) if not c.tparams else None
-            ms = self.user_methods(i, e.name) if i else []
+            i = self.i if own else self.inst(Ty(c.name))
+            ms = self.user_methods(i, e.name)
             if ms:
                 m, _, many = self.pick(ms, e.args, e, e.name)
                 if not m.static and (self.static or not own):
                     raise Unported("J0201", f"the method `{e.name}` of the outer object", e.line)
                 return self.user_call(e, m, many)
-            if i and self.generics(i, e.name):
+            if self.generics(i, e.name):
                 return self.generic_call(e, i, self.generics(i, e.name), want)
-            if i and i.kind == "enum" and e.name in ("values", "valueOf"):
+            if i.kind == "enum" and e.name in ("values", "valueOf"):
                 return self.static_call(e, c, want)
             c = c.outer
         if self.static:
@@ -408,9 +408,7 @@ class Calls:
     def static_call(self, e, c, want):
         name = f"{c.name}.{e.name}"
         if c.node is not None:
-            i = self.inst(Ty(c.name)) if not c.tparams else None
-            if i is None:
-                raise Unported("J0201", f"a static call on the generic class `{c.name}`", e.line)
+            i = self.inst(Ty(c.name))
             ms = [m for m in self.user_methods(i, e.name) if m.static]
             if ms:
                 m, _, many = self.pick(ms, e.args, e, name)

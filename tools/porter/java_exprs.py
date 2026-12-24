@@ -1,5 +1,6 @@
 """Expressions other than calls: their types, conversions, and the places nulls go to."""
 
+from java_const import evaluate, fits
 from java_front import PRIMS
 from java_types import (
     BOOL, BOX, INT, NULL, NUMBERS, STR, UNBOX, VOID, Q, Ty, Unported, flow, make_q, poly, prim, widens,
@@ -69,8 +70,8 @@ class Exprs:
         if self.view(e) and not getattr(e, "viewed", False):
             self.report("J0404", self.view(e), e.line)
         a, b = e.q.ty, q.ty
-        small = UNBOX.get(b.name, b.name) in SMALL
-        if small and a != b and (a == INT or a.name in SMALL) and self.const(e):
+        small = UNBOX.get(b.name, b.name)
+        if small in SMALL and a != b and (a == INT or a.name in SMALL) and self.can_be(e, small):
             e.narrow = True
         elif not self.fits(a, b):
             raise Unported("J0202", f"{a} to {b}", e.line)
@@ -87,26 +88,21 @@ class Exprs:
         return q
 
     def const(self, e):
-        """Whether Java computes the expression while it compiles."""
-        if e.k == "lit":
-            return e.value is not None
-        if e.k in ("paren", "unary", "cast"):
-            return self.const(e.expr)
-        if e.k == "binary":
-            return self.const(e.l) and self.const(e.r)
-        f = getattr(e, "field", None)
-        return hasattr(e, "lib_const") or bool(f and f.constant)
+        """The constant that Java computes for the expression while it compiles, or None."""
 
-    def small(self, e, t):
-        """Whether a constant of the type int fits the type `t`, as far as its text shows."""
-        sign = 1
-        while e.k in ("paren", "unary"):
-            sign *= -1 if e.k == "unary" and e.op == "-" else 1
-            e = e.expr
-        if e.k != "lit":
-            return True
-        low, high = {"byte": (-128, 127), "short": (-32768, 32767), "char": (0, 65535)}[t.name]
-        return low <= sign * e.value <= high
+        def name(e):
+            if e.k == "select":
+                # Java computes `Type.NAME`, and not the field of an object.
+                return self.named(self.i, e) if self.type_of(e.expr) else None
+            v = self.lookup(e.name)
+            return v.value if v else self.named(self.i, e)
+
+        return evaluate(e, name)
+
+    def can_be(self, e, small):
+        """Whether `e` is a constant that keeps its value in a smaller type."""
+        c = self.const(e)
+        return c is not None and fits(c, small)
 
     def x(self, e, want=None):
         """Finds and keeps the type of an expression; `want` is the type of its place, if known."""
@@ -141,7 +137,7 @@ class Exprs:
     # Names
 
     def field(self, i, name):
-        return next((c.fields[name] for c in [i, *i.above()] if name in c.fields), None)
+        return next((c.fields[name] for c in i.scope() if name in c.fields), None)
 
     def constant(self, i, e):
         """The number of an enum constant."""
@@ -163,32 +159,36 @@ class Exprs:
         c = self.i.cls
         while c:
             own = c is self.i.cls
-            if own or not c.tparams:
-                i = self.i if own else self.inst(Ty(c.name))
-                f = self.field(i, e.name)
-                if f:
-                    if not f.static and (self.static or not own):
-                        raise Unported("J0201", f"the field `{e.name}` of the outer object", e.line)
-                    e.field = f
-                    return f.q
-                if i.kind == "enum" and any(k.name == e.name for k in c.node.constants):
-                    e.constant = self.constant(i, e)
-                    return Q(i.ty)
+            i = self.i if own else self.inst(Ty(c.name))
+            f = self.field(i, e.name)
+            if f:
+                if not f.static and (self.static or not own):
+                    raise Unported("J0201", f"the field `{e.name}` of the outer object", e.line)
+                e.field = f
+                # A constant is never null, also in an object that is not ready.
+                return f.q if self.value(f) is None else f.q.sure()
+            if i.kind == "enum" and any(k.name == e.name for k in c.node.constants):
+                e.constant = self.constant(i, e)
+                return Q(i.ty)
             c = c.outer
         # All the classes of the program are known, so another one is of a library.
         raise Unported("J0301" if e.name[0].isupper() else "J0202", e.name, e.line)
 
-    def type_of(self, e):
-        """The class that `Name` or `a.b.Name` stands for, or None if it is a value."""
+    def type_of(self, e, i=None):
+        """The class that `Name` or `a.b.Name` stands for, or None if it is a value.
+
+        The names are those of the method that is being checked, or of the class `i` outside of any.
+        """
+        here = i or self.i
         if e.k == "type_name":
-            return self.find(e.type.name, self.i.cls) if e.type.name not in PRIMS and not e.type.dims else None
+            return self.find(e.type.name, here.cls) if e.type.name not in PRIMS and not e.type.dims else None
         parts, x = [], e
         while x.k == "select":
             parts.append(x.name)
             x = x.expr
-        if x.k != "name" or self.lookup(x.name) or self.field(self.i, x.name):
+        if x.k != "name" or i is None and self.lookup(x.name) or self.field(here, x.name):
             return None
-        return self.find(".".join([x.name, *reversed(parts)]), self.i.cls)
+        return self.find(".".join([x.name, *reversed(parts)]), here.cls)
 
     def x_select(self, e, want):
         c = self.type_of(e.expr)
@@ -365,7 +365,7 @@ class Exprs:
         p, r = Ty(UNBOX.get(x.name, x.name)), Ty(UNBOX.get(y.name, y.name))
         if prim(p) and prim(r) and BOOL not in (p, r):
             for s, t in ((p, r), (r, p)):
-                if t == INT and s.name in SMALL and all(self.const(e) and self.small(e, s) for e in results if e.q.ty == INT):
+                if t == INT and s.name in SMALL and all(self.can_be(e, s.name) for e in results if e.q.ty == INT):
                     return s
             if {p.name, r.name} == {"byte", "short"}:
                 return Ty("short")

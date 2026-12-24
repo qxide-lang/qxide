@@ -119,9 +119,23 @@ def all_fields(i):
     return out
 
 
+def ready(f):
+    """Whether an object can start with this constant field: nothing sees that Java sets it later."""
+    return not f.static and f.value is not None and not f.early
+
+
+def mark_early(all_steps):
+    """Marks the constant fields that Java sets when something can already see the object."""
+    made = False
+    for s in all_steps:
+        if s.kind == "init" and s.node.value is not None and made:
+            s.node.early = True
+        made = made or lets_go(s)
+
+
 def mark_nulls(all_steps, fields, escapes):
     """Marks the fields that something can see before they are set."""
-    known, made = set(), False
+    known, made = {f for f in fields if ready(f)}, False
     for s in all_steps:
         if not made and escapes(s):
             made = True
@@ -213,8 +227,8 @@ class Statics:
             if i in seen:
                 return
             seen.add(i)
-            if i.parent:
-                start(i.parent)
+            for other in [x for x in (i.parent, i.home) if x]:
+                start(other)
             for x in [x for x in i.inits if x.static and not (isinstance(x, Field) and x.constant)]:
                 s = step(i, x)
                 for other in list(reach(i, s, set())):
@@ -268,7 +282,7 @@ def warn(typer, statics):
         typer.report("J0405", f"{m.owner.ty}.{m.name}", m.node.line)
     for s in statics.early():
         typer.report("J0408", s.owner.ty, s.node.node.line if s.kind == "init" else s.node.line)
-    used = {ty.name for ty in typer.insts}
+    used = {ty.name for ty, i in typer.insts.items() if not i.shared}
     for c in typer.classes.values():
         if c.tparams and c.name not in used:
             typer.report("J0410", c.name, c.node.line)
@@ -280,12 +294,17 @@ def warn(typer, statics):
 
 def mark_all(typer, main):
     """Marks what can be null because of the order in which objects and statics are made."""
+    whole = []
     for i in list(typer.insts.values()):
         for m in [] if i.abstract or i.kind == "interface" else i.ctors:
             try:
-                mark_nulls(steps(i, m), all_fields(i), lets_go)
+                whole.append((steps(i, m), all_fields(i)))
             except Unported as e:
                 m.node.unported = e.diag
+    for all_steps, _ in whole:
+        mark_early(all_steps)
+    for all_steps, fields in whole:
+        mark_nulls(all_steps, fields, lets_go)
     statics = Statics(typer, main)
     mark_nulls(statics.steps, statics.fields, statics.escapes)
     warn(typer, statics)

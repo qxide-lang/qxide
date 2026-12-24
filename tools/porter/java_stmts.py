@@ -1,5 +1,6 @@
 """Statements: scopes, jumps, and which variables are known not to be null at each point."""
 
+from java_const import convert
 from java_front import walk
 from java_types import BOOL, STR, UNBOX, VOID, Field, Q, Ty, Unported, Var, flow, poly, prim, true_const
 
@@ -29,6 +30,7 @@ class Stmts:
             if not isinstance(f, Field):
                 self.block(f.body.stmts)
             elif f.init is not None:
+                self.value(f)
                 self.guard(lambda f=f: self.to(f.init, f.q), f.init)
         for c in i.cls.node.constants if i.kind == "enum" else []:
             self.enter(i, None, True)
@@ -124,6 +126,9 @@ class Stmts:
                 self.to(s.init, q)
             finally:
                 s.var = self.var(s.name, q, "local")
+            if s.final and (prim(q.ty) or q.ty == STR):
+                c = self.const(s.init)
+                s.var.value = convert(c, q.ty.name) if c else None
             self.note_value(s.var, s.init)
         else:
             s.var = self.var(s.name, q, "local")

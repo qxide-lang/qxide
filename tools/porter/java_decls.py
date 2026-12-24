@@ -2,8 +2,9 @@
 
 import copy
 
+from java_const import convert, evaluate, library_constant
 from java_front import PRIMS, N
-from java_types import SAME, STR, Cls, Field, Inst, Method, Q, Ty, Unported, Var, array, make_q, prim, same
+from java_types import SAME, STR, VOID, Cls, Field, Inst, Method, Q, Ty, Unported, Var, array, make_q, prim, same
 
 # Types the table lists as supertypes only. Qxide has no type for a value of "any class".
 HIDDEN = {"Object", "Number", "CharSequence", "Iterable", "Collection", "Iterator"}
@@ -72,6 +73,10 @@ class Decls:
         d = cls.node
         if d.kind == "annotation":
             return i
+        if i.shared:
+            return self.shared_members(i, d)
+        if cls.tparams:
+            i.home = self.inst(Ty(cls.name))
         if d.parent:
             p = self.ty(d.parent, cls, i.env)
             if p.name not in self.classes:
@@ -92,6 +97,21 @@ class Decls:
         if d.kind == "class" and not i.ctors:
             self.member(i, self.make_ctor(d, [], []))
         self.families(i)
+        self.todo.append(lambda: self.run_inits(i))
+        return i
+
+    def shared_members(self, i, d):
+        """The static members of a generic class. They cannot use its type parameters."""
+        above = [(t, self.find(t.name, i.cls)) for t in [d.parent, *d.ifaces] if t]
+        for t, c in above:
+            if c and c.node:
+                x = self.inst(Ty(c.name))
+                if t is d.parent:
+                    i.parent = x
+                else:
+                    i.ifaces.append(x)
+        for m in d.members:
+            self.guard(lambda m=m: self.member(i, m), m)
         self.todo.append(lambda: self.run_inits(i))
         return i
 
@@ -123,16 +143,12 @@ class Decls:
         return out
 
     def member(self, i, m):
+        static = getattr(m, "static", False) or "static" in getattr(m, "mods", ()) or m.k == "field" and i.kind == "interface"
+        if i.cls.tparams and static != i.shared:
+            return
         if m.k == "field":
-            shared = "static" in m.mods or i.kind == "interface"
-            f = i.fields[m.name] = Field(m.name, Q(self.ty(m.type, i.cls, i.env)), shared, m, i)
-            f.final = "final" in m.mods or i.kind == "interface"
-            f.constant = shared and f.final and (prim(f.q.ty) or f.q.ty == STR) and self.fixed(i, f.init)
-            if f.constant and f.q.ty == STR:
-                # Qxide 0.9 does not compute a text at the top level.
-                value = self.constant_text(i, f.init)
-                f.constant = value is not None
-                f.init = N("lit", f.init.line, type="String", value=value) if f.constant else f.init
+            final = "final" in m.mods or i.kind == "interface"
+            f = i.fields[m.name] = Field(m.name, Q(self.ty(m.type, i.cls, i.env)), static, m, i, final)
             i.inits.append(f)
         elif m.k == "init":
             i.inits.append(copy.deepcopy(m))
@@ -143,53 +159,32 @@ class Decls:
         elif m.k == "method":
             i.methods.setdefault(m.name, []).append(self.method(i, m, i.env))
 
-    def fixed(self, i, e):
-        """Whether an initializer is a constant expression that Qxide takes at the top level."""
-        if e is None:
-            return False
-        if e.k == "lit":
-            return e.value is not None
-        if e.k in ("paren", "unary"):
-            return self.fixed(i, e.expr)
-        if e.k == "binary":
-            return self.fixed(i, e.l) and self.fixed(i, e.r)
-        if e.k == "name":
-            f = i.fields.get(e.name)
-            return bool(f and f.constant)
-        if e.k == "select" and e.expr.k == "name":
-            c = self.find(e.expr.name, i.cls)
+    # Constants
+
+    def value(self, f):
+        """The constant that the field `f` is, or None."""
+        if not f.valued:
+            f.valued = True
+            if f.final and f.init is not None and (prim(f.q.ty) or f.q.ty == STR):
+                c = evaluate(f.init, lambda e: self.named(f.owner, e))
+                f.value = convert(c, f.q.ty.name) if c else None
+        return f.value
+
+    def named(self, i, e):
+        """The constant that a name in the class `i` stands for, outside of any method, or None."""
+        if e.k == "select":
+            c = self.type_of(e.expr, i)
             if c and c.node is None:
-                return e.name in c.consts
-            f = self.insts[Ty(c.name)].fields.get(e.name) if c and Ty(c.name) in self.insts else None
-            return bool(f and f.constant)
-        return False
-
-    def constant_text(self, i, e):
-        """The text of a constant expression, or None if it has numbers that are computed."""
-        if e.k == "paren":
-            return self.constant_text(i, e.expr)
-        if e.k == "lit":
-            if e.type == "char":
-                return chr(e.value)
-            return None if e.type in ("float", "double") else str(e.value).lower() if e.type == "boolean" else str(e.value)
-        if e.k == "binary" and e.op == "+":
-            # `1 + 2 + "a"` adds the numbers first.
-            parts = [self.constant_text(i, x) for x in (e.l, e.r)]
-            return "".join(parts) if None not in parts and any(self.is_text(i, x) for x in (e.l, e.r)) else None
-        f = self.constant_field(i, e)
-        return self.constant_text(f.owner, f.init) if f and f.constant else None
-
-    def is_text(self, i, e):
-        if e.k in ("paren", "binary"):
-            return any(self.is_text(i, x) for x in ([e.expr] if e.k == "paren" else [e.l, e.r]))
-        f = self.constant_field(i, e)
-        return f.q.ty == STR if f else e.k == "lit" and e.type == "String"
-
-    def constant_field(self, i, e):
-        if e.k == "name":
-            return i.fields.get(e.name)
-        c = self.find(e.expr.name, i.cls) if e.k == "select" and e.expr.k == "name" else None
-        return self.insts[Ty(c.name)].fields.get(e.name) if c and c.node and Ty(c.name) in self.insts else None
+                return library_constant(*c.consts.get(e.name, (VOID, "")))
+            f = self.field(self.inst(Ty(c.name)), e.name) if c else None
+            return self.value(f) if f else None
+        c = i.cls
+        while c:
+            f = self.field(i if c is i.cls else self.inst(Ty(c.name)), e.name)
+            if f:
+                return self.value(f)
+            c = c.outer
+        return None
 
     def method(self, i, node, env, targs=()):
         name, params = getattr(node, "name", "new"), []

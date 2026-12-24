@@ -113,6 +113,8 @@ class Exprs:
             return self.read(e.var, e)
         if hasattr(e, "constant"):
             return fixed(f"{self.class_names[e.q.ty]}.{e.name}")
+        if e.field in self.const_names:
+            return fixed(self.const_names[e.field])
         return self.field(None, e.field)
 
     def read(self, var, e=None):

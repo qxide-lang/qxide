@@ -470,20 +470,20 @@ class Parser:
         return out
 
     def local(self):
-        self.modifiers()
+        mods, _ = self.modifiers()
         line, ty = self.t.line, self.type()
         name = self.ident()
         if not self.at("=", ";", ",", ":", "["):
             raise JavaError("not a declaration", line)
-        return line, ty, name
+        return line, ty, name, "final" in mods
 
     def locals(self, first):
-        line, ty, name = first
+        line, ty, name, final = first
         out = []
         while True:
             t = self.dims(ty)
             init = self.initializer() if self.eat("=") else None
-            out.append(N("local", line, name=name, type=t, init=init))
+            out.append(N("local", line, name=name, type=t, init=init, final=final))
             if not self.eat(","):
                 return out
             line, name = self.t.line, self.ident()

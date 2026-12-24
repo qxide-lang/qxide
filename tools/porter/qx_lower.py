@@ -5,14 +5,20 @@ constructor lets go of `this` before its end, the object is made at that point a
 Static fields that are not constants live in one object, `g`, which is passed to what uses them.
 """
 
-from java_ctors import all_fields, lets_go, nested, steps
-from java_front import walk
-from java_types import UNBOX, VOID, Diag, Unported
+import math
+
+from java_const import REAL, decimal
+from java_ctors import all_fields, lets_go, nested, ready, steps
+from java_front import N, walk
+from java_types import STR, UNBOX, VOID, Diag, Unported
 from qx_calls import Calls
-from qx_code import FUNCTIONS, POST, TYPES, WORDS, Code, V, call, fixed, lower_first, made, quote, upper_first
+from qx_code import FUNCTIONS, MUL, POST, TYPES, WORDS, Code, V, call, fixed, lower_first, made, quote, upper_first
 from qx_exprs import Exprs
 from qx_stmts import Stmts
 from qx_types import Types, closed
+
+# What Qxide computes outside of functions exactly as Java does.
+COMPUTED = ("lit", "paren", "unary", "binary", "name", "select")
 
 
 class Fn:
@@ -30,7 +36,8 @@ class Maker:
     """The fields of an object that does not exist yet. The `loose` ones are local variables."""
 
     def __init__(self, low, fields, loose):
-        self.fields, self.values, self.made, self.loose, self.empty = fields, {}, False, {}, set()
+        self.fields, self.made, self.loose, self.empty = fields, False, {}, set()
+        self.values = {f: low.constant(f) for f in fields if ready(f)}
         for f in [f for f in fields if f in loose]:
             zero, kind = low.zero(f.q), low.type_text(f.q)
             name = self.loose[f] = low.fresh(f.name)
@@ -193,6 +200,8 @@ class Lower(Types, Exprs, Calls, Stmts):
                 else:
                     hidden = any(f.name in c.fields for c in list(i.chain())[1:])
                     self.field_names[f] = lower_first(long) if hidden else f.name + "_" * (f.name in WORDS or f.name in shown)
+                    if f.early:
+                        self.const_names[f] = self.top(lower_first(long))
             for m in i.ctors:
                 word = self.overload(m, i.ctors)
                 self.ctor_names[i, m] = self.top(f"new{self.class_names[i.ty]}{word}")
@@ -297,12 +306,36 @@ class Lower(Types, Exprs, Calls, Stmts):
     def values(self, maker):
         return ", ".join(maker.read(self, f).text for f in maker.fields)
 
+    def constant(self, f):
+        """The value of a constant field, as the program computes it if Qxide can do the same.
+
+        Qxide 0.9 computes numbers and conditions outside of functions, and no texts with numbers.
+        """
+        e, kind = f.init, f.value.type
+
+        def computed(n):
+            top = getattr(n, "field", None) in (None, *self.const_names)
+            return n.k in COMPUTED and top and not (hasattr(n, "q") and n.q.ty == STR)
+
+        plain = kind not in ("char", "String") and not hasattr(e, "unported") and all(map(computed, walk(e)))
+        if e.k != "lit" and not plain:
+            v = f.value.value
+            if kind in REAL:
+                if not math.isfinite(v):
+                    a, b = ("0.0", "0.0") if math.isnan(v) else ("1.0" if v > 0 else "-1.0", "0.0")
+                    return made(" / ".join(x + "f" * (kind == "float") for x in (a, b)), MUL)
+                v = decimal(v, kind).lower()
+            # Java has no literals of the smaller types.
+            e = N("lit", f.node.line, type="int" if kind in ("byte", "short") else kind, value=v)
+            e.q = f.q.sure()
+        return self.place(e, f.q)
+
     def step(self, s):
         """One step of a constructor or of the start of the static fields."""
         maker = self.f.maker
         if s.kind == "stmt":
             self.stmt(s.node)
-        elif s.kind == "init" and s.node.init is not None:
+        elif s.kind == "init" and s.node.init is not None and not ready(s.node):
             f = s.node
             self.line = f.node.line
             if hasattr(f.init, "unported"):
@@ -384,7 +417,7 @@ class Lower(Types, Exprs, Calls, Stmts):
             out = [Code(head, body, line=d.line)]
             self.bodies[i] = body
         whole = i.kind in ("class", "record", "interface") and i is self.main and not self.bodies[i]
-        self.decls += [] if whole else lead + out
+        self.decls += [] if whole or i.shared else lead + out
         for m in [m for ms in i.methods.values() for m in ms]:
             if m.static and self.function_names[m] != "main":
                 self.decls += self.method(m, self.function_names[m], None)
@@ -395,12 +428,13 @@ class Lower(Types, Exprs, Calls, Stmts):
         """The top-level items of the output, in order."""
         self.bodies, main = {}, None
         for i in self.insts:
-            for f in [f for f in i.fields.values() if f.constant]:
+            for f in [f for f in i.fields.values() if f in self.const_names]:
                 self.comments(f.node)
                 self.decls += self.f.out
                 self.f.out, self.line = [], f.node.line
-                v = self.place(f.init, f.q)
-                self.decls.append(Code(f"final {self.type_text(f.q)} {self.const_names[f]} = {v.text};", line=f.node.line))
+                v = self.constant(f)
+                kind = self.type_text(f.q, sure=True)
+                self.decls.append(Code(f"final {kind} {self.const_names[f]} = {v.text};", line=f.node.line))
         for i in self.insts:
             try:
                 self.class_code(i)
