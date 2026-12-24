@@ -215,7 +215,7 @@ class RuntimeTest(unittest.TestCase):
     def test_queues(self):
         setup = """
             ArrayDeque<int> q = new ArrayDeque(new List(), new List(), 0);
-            for i in 0..100 { q.addLast(i); }
+            for i in 0..100 { q.add(i); }
             q.addFirst(-1); q.addFirst(-2);
             int sum = 0;
             for i in 0..60 { sum += q.removeFirst(); }
@@ -227,7 +227,7 @@ class RuntimeTest(unittest.TestCase):
         # By hand: a binary heap ordered by length only.
         self.check(
             [
-                ('"" + sum + " " + q.size() + " " + q.removeLast() + " " + orElse(q.peekFirst(), 0)', "1650 42 99 58"),
+                ('"" + sum + " " + q.size() + " " + q.removeLast() + " " + orElse(q.peek(), 0)', "1650 42 99 58"),
                 ("listText(q.items(), i -> \"\" + i).substring(0, 12)", "[58, 59, 60,"),
                 ("trimText(out)", " ".join(heap_order("ccc bb aaa a dd b eee cc".split(), len))),
             ],

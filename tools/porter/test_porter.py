@@ -1,0 +1,104 @@
+"""Ports the programs of cases.txt and examples/, runs them, and compares with what Java prints.
+
+    QXIDE=PATH python -m unittest test_porter        (from tools/porter)
+
+Without QXIDE only the porter runs. QXIDE_ENGINES picks the engines, CASE a part of a name.
+"""
+
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import java_front
+import porter
+
+HERE = Path(__file__).parent
+EXE = os.environ.get("QXIDE")
+ENGINES = os.environ.get("QXIDE_ENGINES", "ast,ir,jit").split(",")
+ONLY = os.environ.get("CASE", "")
+
+
+def cases():
+    text = (HERE / "cases.txt").read_text(encoding="utf-8")
+    for part in re.split(r"^=== ", text, flags=re.M)[1:]:
+        name, rest = part.split("\n", 1)
+        source, want = rest.split("\n---\n")
+        members, _, body = source.rpartition("main:\n")
+        java = f"import java.util.*;\npublic class Main {{\n{members}\npublic static void main(String[] args) {{\n{body}\n}}\n}}\n"
+        yield name, java, want.rstrip("\n").split("\n")
+
+
+def run(source, engine):
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "t.qx"
+        path.write_text(source, encoding="utf-8", newline="\n")
+        cmd = [EXE, "run", str(path), "--edition", "2026", "--engine", engine]
+        done = subprocess.run(cmd, capture_output=True, timeout=120)
+    out = done.stdout.decode("utf-8").replace("\r\n", "\n")
+    return done.returncode, out, done.stderr.decode("utf-8", "replace")
+
+
+class CasesTest(unittest.TestCase):
+    maxDiff = None
+
+    def test_cases(self):
+        for name, java, want in cases():
+            if ONLY not in name:
+                continue
+            with self.subTest(name):
+                result = porter.port(java, "Main.java")
+                codes = [d.code for d in result.diags]
+                expected = [w[1:] for w in want if w.startswith("!J")]
+                for code in expected:
+                    self.assertIn(code, codes, result.text)
+                if expected:
+                    continue
+                self.assertEqual([str(d) for d in result.diags if d.level == "error"], [])
+                self.compare(result.text, want)
+
+    def compare(self, text, want):
+        stops = want[-1] == "!stops"
+        out = "".join(w + "\n" for w in (want[:-1] if stops else want))
+        for engine in ENGINES if EXE else []:
+            code, got, err = run(text, engine)
+            self.assertEqual((got, code != 0), (out, stops), f"[{engine}] {err[:700]}")
+
+    def test_examples(self):
+        for path in sorted((HERE / "examples").glob("*.java")):
+            if ONLY not in path.name:
+                continue
+            with self.subTest(path.name):
+                result = porter.port(path.read_text(encoding="utf-8"), path.name)
+                self.assertEqual([str(d) for d in result.diags if d.level == "error"], [])
+                self.compare(result.text, path.with_suffix(".expected").read_text(encoding="utf-8").rstrip("\n").split("\n"))
+
+
+class ParserTest(unittest.TestCase):
+    def expr(self, text):
+        return java_front.Parser(text).expr()
+
+    def test_shift_and_generics_share_characters(self):
+        unit = java_front.parse("class A { Map<String, List<Integer>> m; int x = 8 >> 1; }")
+        m, x = unit.types[0].members
+        self.assertEqual((m.type.name, m.type.args[1].name, x.init.op), ("Map", "List", ">>"))
+
+    def test_cast_or_parenthesis(self):
+        self.assertEqual(self.expr("(a) + 1").k, "binary")
+        self.assertEqual(self.expr("(int) +1").k, "cast")
+        self.assertEqual(self.expr("(A) b").k, "cast")
+
+    def test_numbers(self):
+        for text, want in [("017", 15), ("0xFFFFFFFF", -1), ("0b101", 5), ("1_000", 1000), ("-2147483648", -(2**31))]:
+            self.assertEqual(self.expr(text).value, want, text)
+        with self.assertRaises(java_front.JavaError):
+            self.expr("0x1FFFFFFFF")
+
+    def test_text_block(self):
+        self.assertEqual(self.expr('"""\n    a\n      b\\n\n    """').value, "a\n  b\n\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

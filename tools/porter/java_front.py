@@ -730,7 +730,7 @@ class Parser:
         if not self.at("?"):
             return cond
         line = self.next().line
-        a = self.lambda_() if self.at_lambda() else self.ternary()
+        a = self.expr()
         self.expect(":")
         b = self.lambda_() if self.at_lambda() else self.ternary()
         return N("ternary", line, cond=cond, a=a, b=b)
@@ -822,7 +822,7 @@ class Parser:
         t = self.t
         if t.kind == "num":
             self.next()
-            return N("lit", t.line, type=t.value[0], value=t.value[1])
+            return N("lit", t.line, type=t.value[0], value=t.value[1], raw=t.text)
         if t.kind in ("str", "char"):
             self.next()
             return N("lit", t.line, type="String" if t.kind == "str" else "char", value=t.value)

@@ -1127,7 +1127,7 @@ class ArrayDeque<T> {
 
     void addFirst(T item) { this.front.add(item); }
 
-    boolean addLast(T item) {
+    boolean add(T item) {
         this.back.add(item);
         return true;
     }
@@ -1138,7 +1138,7 @@ class ArrayDeque<T> {
         return this.back[this.start + i - n];
     }
 
-    Option<T> peekFirst() {
+    Option<T> peek() {
         if this.isEmpty() { return Option.None; }
         return Option.Some(this.at(0));
     }
@@ -1148,7 +1148,7 @@ class ArrayDeque<T> {
         return Option.Some(this.at(this.size() - 1));
     }
 
-    Option<T> pollFirst() {
+    Option<T> poll() {
         if this.isEmpty() { return Option.None; }
         return Option.Some(this.removeFirst());
     }
