@@ -13,7 +13,7 @@ from qx_code import ADD, CMP, POST, UNARY, Code, V, call, ends, fixed, made, quo
 NAMES = {
     "ArrayList": "List", "Set": "HashSet", "LinkedHashSet": "HashSet", "Map": "HashMap", "LinkedHashMap": "HashMap",
     "Map.Entry": "Entry", "Deque": "ArrayDeque", "Queue": "ArrayDeque", "Random": "JavaRandom",
-    "UnaryOperator": "Function", "BinaryOperator": "BiFunction",
+    "UnaryOperator": "Function", "BinaryOperator": "BiFunction", "Map.Keys": "List", "Map.Values": "List",
 }
 KEYS = {"String": "TextKeys", "int": "IntKeys", "long": "LongKeys", "double": "DoubleKeys", "boolean": "BooleanKeys"}
 HASHES = {"long": "longHash", "double": "doubleHash", "float": "floatBits", "boolean": "booleanHash"}
@@ -119,6 +119,8 @@ class Types:
             return v
         if a.ty == NULL:
             return fixed(self.null_text(b))
+        if a.ty.name == "Map.Keys" and b.ty.name == "Set":
+            return call("setFrom", fixed(self.keys(b.args[0])), fixed("true"), self.solid(v, a), calls=v.calls)
         x, y = self.plain(a), self.plain(b)
         if prim(Ty(x)) and prim(Ty(y)):
             if a.null and b.null and x == y:
@@ -158,9 +160,14 @@ class Types:
 
     # Functions for a type, written when they are first needed
 
+    def shape(self, q):
+        """What tells types apart that Qxide writes alike, such as the codes of characters and numbers."""
+        name = self.plain(q) if self.plain(q) in ("char", "Map.Keys") else ""
+        return name, *[self.shape(a) for a in q.args]
+
     def helper(self, kind, q, head, body):
         """The name of the function `kind` for a type. `head` and `body` say how to write it."""
-        key = (kind, self.type_text(q), q.ty.name in ("char", "Character"))
+        key = (kind, self.type_text(q), self.shape(q))
         if key not in self.helpers:
             name = self.helpers[key] = self.top(kind + self.word(q))
             args = head.format(T=self.type_text(q), name=name)
@@ -230,6 +237,11 @@ class Types:
             if not (q.null and self.optional(q)):
                 return self.compared("==", a, b)
         place = p if p.null else q
+        if "Map.Keys" in (p.ty.name, q.ty.name):
+            place = Q(Ty("Set", p.ty.args), p.args)
+            if p.null or q.null:
+                place.n.set()
+            a, b = self.fit(a, p, place), self.fit(b, q, place)
         if self.optional(p) or self.optional(q):
             place = p if self.optional(p) else q
             wide = Q(place.ty, place.args)
@@ -273,9 +285,16 @@ class Types:
                 return [*out, Code("return a == b;")]
             self.require(q, "equals")
             return [Code("return a.equals(b);")]
-        if self.type_text(q).startswith("List"):
-            item = self.same(V("x"), q.args[0], V("y"), q.args[0]).text
-            return [Code(f"return sameItems(a.toArray(), b.toArray(), (x, y) -> {item});")]
+        name = self.type_text(q).partition("<")[0]
+        if name == "HashSet":
+            return [Code("return a.size() == b.size() && a.containsAll(b.items());")]
+        if name == "Entry":
+            tests = [self.same(V(f"a.{f}"), x, V(f"b.{f}"), x).at(CMP) for f, x in zip(("key", "value"), q.args)]
+            return [Code(f"return {' && '.join(tests)};")]
+        if name in ("List", "HashMap") and q.ty.name != "Map.Values":
+            item = self.same(V("x"), q.args[-1], V("y"), q.args[-1]).text
+            args = "a, b" if name == "HashMap" else "a.toArray(), b.toArray()"
+            return [Code(f"return same{'Maps' if name == 'HashMap' else 'Items'}({args}, (x, y) -> {item});")]
         raise Unported("J0201", f"`equals` of `{q.ty}`", self.line)
 
     def is_null(self, v, q):
@@ -329,8 +348,17 @@ class Types:
                 some = Code("Some(x) =>", [Code(f"return {self.hashed(V('x'), sure).text};")])
                 return [Code("match v", [some, Code("None =>", [Code("return 0;")])])]
             return [Code("if v == null", [Code("return 0;")]), Code(f"return {self.hashed(V('v'), sure).text};")]
-        if self.type_text(q).startswith("List"):
-            return [Code(f"return itemsHash(v.toArray(), x -> {self.hashed(V('x'), q.args[0]).text});")]
+        name = self.type_text(q).partition("<")[0]
+        if name in ("Entry", "HashMap"):
+            of = "v" if name == "Entry" else "x"
+            key, value = (self.hashed(V(f"{of}.{f}"), a) for f, a in zip(("key", "value"), q.args))
+            both = f"({key.text}) ^ ({value.text})"
+            return [Code(f"return {both};" if name == "Entry" else f"return setHash(v.entrySet(), x -> {both});")]
+        if name in ("List", "HashSet") and q.ty.name != "Map.Values":
+            item = self.hashed(V("x"), q.args[0]).text
+            if q.ty.name == "Map.Keys" or name == "HashSet":
+                return [Code(f"return setHash({self.items('v', q)}, x -> {item});")]
+            return [Code(f"return itemsHash(v.toArray(), x -> {item});")]
         raise Unported("J0201", f"the hash code of `{q.ty}`", self.line)
 
     def keys(self, q):
@@ -338,8 +366,9 @@ class Types:
         name = self.type_text(q)
         if name in KEYS:
             return f"new {KEYS[name]}()"
-        if ("keys", name) not in self.helpers:
-            cls = self.helpers["keys", name] = self.top(self.word(q) + "Keys", upper=True)
+        key = ("keys", name, self.shape(q))
+        if key not in self.helpers:
+            cls = self.helpers[key] = self.top(self.word(q) + "Keys", upper=True)
 
             def write():
                 hashed = self.block_of(lambda: [Code(f"return {self.hashed(V('key'), q).text};")])
@@ -348,7 +377,7 @@ class Types:
                 self.functions.append(Code(f"class {cls} implements Keys<{name}>", body))
 
             self.nested_function(write)
-        return f"new {self.helpers['keys', name]}()"
+        return f"new {self.helpers[key]}()"
 
     def order(self, q):
         """The natural order of a type, as a lambda for `Comparator`."""

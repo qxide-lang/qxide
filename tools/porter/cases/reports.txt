@@ -21,6 +21,25 @@ l.set(0, 9);
 System.out.println(part.get(0));
 ---
 !J0404
+=== an Integer that is compared with a Long
+main:
+Integer a = 5;
+System.out.println(a.equals(5L));
+---
+!J0201
+=== objects of two number types that are compared
+main:
+int a = 5;
+System.out.println(Objects.equals(a, 5L));
+---
+!J0201
+=== the keys of a map that are kept and changed
+main:
+Map<String, Integer> m = new HashMap<>();
+var keys = m.keySet();
+keys.remove("a");
+---
+!J0201
 === a reflection call
 main:
 System.out.println("a".getClass().getName());

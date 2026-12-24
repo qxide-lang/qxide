@@ -372,7 +372,7 @@ class Exprs:
             return p if p == r else self.promote(p, r)
         if NULL in (x, y):
             other = y if x == NULL else x
-            return Ty(BOX.get(other.name, other.name))
+            return Ty(BOX.get(other.name, other.name), other.args)
         for s, t in ((x, y), (y, x)):
             if self.sub(s, t):
                 return t

@@ -7,11 +7,12 @@
 #
 # In TEXT, {0} is the receiver and {1}... the arguments; {1:text} is a character as a String;
 # {E} is the Qxide type of a type parameter; {keys:K}, {text:E}, {same:E}, {hash:E} and {order:E}
-# are the Java behavior of that type as an object or a lambda; {1:items} is a collection as a List.
+# are the Java behavior of that type as an object or a lambda; {1:items} is a collection as a List;
+# {key:K} and {value:V} are functions that read an entry of a map.
 # `V?` is a V that can be null. After ` | ` comes the text for a V that can always be null, with
 # {isNull:V} and {null:V}. A `Collection` parameter takes every collection, and is only read.
 # FLAGS: code   the result is the code of a character, not a String of one character
-#        plain  the last argument is a regular expression; only plain text is ported
+#        plain  the first argument is a regular expression; only plain text is ported
 #        opt    Qxide returns an Option; Java returns null when there is no value
 #        ratio  the last digit of the result can differ from Java's
 #        order  the order is not fixed in Java either
@@ -32,7 +33,7 @@ abstract Iterator<T> iterator()
 class String : CharSequence Comparable<String>
 int length() = {0}.length()
 boolean isEmpty() = {0} == ""
-boolean isBlank() = trimText({0}) == ""
+boolean isBlank() = stripText({0}, true, true) == ""
 char charAt(int) = {0}.charAt({1})
 String substring(int) = substringFrom({0}, {1})
 String substring(int, int) = {0}.substring({1}, {2})
@@ -48,15 +49,19 @@ boolean endsWith(String) = {0}.endsWith({1})
 String toUpperCase() = {0}.toUpperCase()
 String toLowerCase() = {0}.toLowerCase()
 String trim() = trimText({0})
-String strip() = trimText({0})
+String strip() = stripText({0}, true, true)
+String stripLeading() = stripText({0}, true, false)
+String stripTrailing() = stripText({0}, false, true)
 String replace(char, char) = {0}.replace({1:text}, {2:text})
 String replace(String, String) = {0}.replace({1}, {2})
 String concat(String) = {0} + {1}
 String repeat(int) = {0}.repeat({1})
 String intern() = {0}
-boolean equalsIgnoreCase(String) = {0}.toLowerCase() == {1}.toLowerCase()
+boolean equalsIgnoreCase(String) = sameIgnoringCase({0}, {1})
 int compareTo(String) = compareText({0}, {1})
 String[] split(String) [plain] = splitText({0}, {1})
+String[] split(String, int) [plain] = splitLimit({0}, {1}, {2})
+String[] splitSpaces() = splitSpaces({0})
 char[] toCharArray() = {0}.chars()
 static String join(String, List<String>) = {1}.join({2}.toArray())
 static String valueOf(char[]) = "".join({1:text})
@@ -327,9 +332,18 @@ V? compute(K, BiFunction<K, V?, V?>) = {0}.compute({1}, {2}) | computeOrNull({0}
 V merge(K, V, BiFunction<V, V, V>) = {0}.merge({1}, {2}, {3}) | mergeOrNull({0}, {1}, {2}, {3}, {isNull:V})
 void forEach(BiConsumer<K, V>) = {0}.forEach({1})
 void putAll(Map<K, V>) = {0}.putAll({1})
-List<K> keySet() [view] = {0}.keySet()
-List<V> values() [view] = {0}.values()
-List<Map.Entry<K, V>> entrySet() [view] = {0}.entrySet()
+Map.Keys<K> keySet() [view] = {0}.keySet()
+Map.Values<V> values() [view] = {0}.values()
+Map.Keys<Map.Entry<K, V>> entrySet() [view] = {0}.entrySet()
+# The views of a map are lists in Qxide. Kept as a Set, one becomes a HashSet with the same order.
+class Map.Values<E> : Collection<E>
+boolean contains(E) = indexWhere({0}, {same:E:1}) >= 0
+boolean containsAll(Collection<E>) = containsAll({0}, {1:items}, {same2:E})
+void forEach(Consumer<E>) = forEachItem({0}, {1})
+class Map.Keys<E> : Set<E>
+boolean contains(E) = indexWhere({0}, {same:E:1}) >= 0
+boolean containsAll(Collection<E>) = containsAll({0}, {1:items}, {same2:E})
+void forEach(Consumer<E>) = forEachItem({0}, {1})
 class HashMap<K, V> : Map<K, V>
 new() = new HashMap<{K}, {V}>({keys:K}, false, 0, 0, new List(), null, null)
 new(int) = new HashMap<{K}, {V}>({keys:K}, false, tableSize({1}), 0, new List(), null, null)
@@ -342,6 +356,10 @@ interface Map.Entry<K, V> : Object
 K getKey() = {0}.key
 V getValue() = {0}.value
 V setValue(V) = {0}.setValue({1})
+static Comparator<Map.Entry<K, V>> comparingByKey() <K, V> = comparingBy({key:K}, {order:K})
+static Comparator<Map.Entry<K, V>> comparingByValue() <K, V> = comparingBy({value:V}, {order:V})
+static Comparator<Map.Entry<K, V>> comparingByKey(Comparator<K>) <K, V> = comparingBy({key:K}, {1})
+static Comparator<Map.Entry<K, V>> comparingByValue(Comparator<V>) <K, V> = comparingBy({value:V}, {1})
 
 interface Queue<E> : Collection<E>
 boolean add(E) = {0}.add({1})

@@ -32,6 +32,11 @@ def cases(files=None):
         yield name, java, want.rstrip("\n").split("\n")
 
 
+def split_codes(want):
+    """The codes that a case expects, and the lines that its program prints; without lines it does not run."""
+    return [w[1:] for w in want if w.startswith("!J")], [w for w in want if not w.startswith("!J")]
+
+
 def run(source, engine):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "t.qx"
@@ -52,10 +57,10 @@ class CasesTest(unittest.TestCase):
             with self.subTest(name):
                 result = porter.port(java, "Main.java")
                 codes = [d.code for d in result.diags]
-                expected = [w[1:] for w in want if w.startswith("!J")]
+                expected, want = split_codes(want)
                 for code in expected:
                     self.assertIn(code, codes, result.text)
-                if expected:
+                if not want:
                     continue
                 self.assertEqual([str(d) for d in result.diags if d.level == "error"], [])
                 self.compare(result.text, want)

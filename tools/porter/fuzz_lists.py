@@ -4,14 +4,25 @@ The rules of the tables and heaps, which decide the order, are those in the sour
 """
 
 import random
+import re
+import struct
 from dataclasses import dataclass
 
-from fuzz_java import wrap
+from fuzz_java import show_real, wrap
+
+
+class Long(int):
+    """A `Long`, whose hash code is not that of an `Integer`."""
 
 
 def hash_of(k):
     if k is None:
         return 0
+    if isinstance(k, tuple):
+        return list_hash(k)
+    if isinstance(k, (Long, float)):
+        bits = k & (1 << 64) - 1 if isinstance(k, Long) else struct.unpack(">Q", struct.pack(">d", k))[0]
+        return wrap("int", bits ^ bits >> 32)
     if isinstance(k, int):
         return k
     h = 0
@@ -169,6 +180,8 @@ def text(v):
         return "{" + ", ".join(f"{text(k)}={text(v.of[k])}" for k in v.keys()) + "}"
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(map(text, v)) + "]"
+    if isinstance(v, float):
+        return show_real(v, False)
     return "null" if v is None else str(v).lower() if isinstance(v, bool) else str(v)
 
 
@@ -243,8 +256,52 @@ def list_hash(items):
     return h
 
 
+def hash_sum(hashes):
+    """`hashCode` of a set or map"""
+    return wrap("int", sum(hashes))
+
+
+TRIMMED = "".join(map(chr, range(33)))
+SPACES = "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \u1680\u2028\u2029\u205f\u3000" + "".join(chr(c) for c in range(0x2000, 0x200B) if c != 0x2007)
+LETTERS = "aab,, AB\t\n\x01\x1c\u3000\u00a0\u00e9\u00c9\uac00"
+
+
+def find(s, part, start):
+    """`indexOf` from a place, which can be outside the text."""
+    return s.find(part, min(max(start, 0), len(s)))
+
+
+def order(a, b):
+    """`compareTo` of two texts"""
+    return next((ord(x) - ord(y) for x, y in zip(a, b) if x != y), len(a) - len(b))
+
+
+def split(s, sep, limit=0):
+    """`split`; without a separator at the whitespace of a regular expression"""
+    if not s:
+        return [""]
+    out = re.split("[ \t\n\x0b\x0c\r]+", s) if sep is None else s.split(sep, max(limit - 1, -1)) if sep else list(s)
+    if limit == 1:
+        return [s]
+    while limit == 0 and out and not out[-1]:
+        out.pop()
+    return out
+
+
 def plussed(t, a, b):
-    return wrap("int", a + b) if t == "Integer" else a + b
+    return wrap("int", a + b) if t == "Integer" else Long(wrap("long", a + b)) if t == "Long" else a + b
+
+
+# The types of the elements, and the value for the number `#` of a loop: as Java writes it, and as Python.
+KINDS = {
+    "Integer": ("#", lambda i: i),
+    "String": ('"w" + #', lambda i: f"w{i}"),
+    "Character": ("(char) ('a' + # % 26)", lambda i: chr(97 + i % 26)),
+    "Long": ("# * 4294967297L", lambda i: Long(i * 4294967297)),
+    "Double": ("# / 4.0", lambda i: i / 4),
+    "List<Integer>": ("List.of(#, 1)", lambda i: (i, 1)),
+}
+SUMS = {"Integer": "Integer::sum", "String": "String::concat", "Long": "Long::sum", "Double": "Double::sum"}
 
 
 def present(table, k, make):
@@ -274,14 +331,26 @@ class ListMaker:
         if t == "Integer":
             v = self.r.choice([0, 1, 2, 3, 5, 8, -1, 17, 33, 100, 65536, -40, self.r.randrange(-300, 300)])
             return str(v), v
+        if t == "Character":
+            v = self.r.choice("abzAB 09~")
+            return f"'{v}'", v
+        if t == "Long":
+            v = self.r.choice([0, 1, -1, 17, 2**32, 5 - 2**33, 2**40 + 3, self.r.randrange(-300, 300)])
+            return f"{v}L", Long(v)
+        if t == "Double":
+            v = self.r.choice([0.0, 1.0, -1.5, 0.1, 100.25, 1e10, 3.0, self.r.randrange(-40, 40) / 8])
+            return str(v), v
+        if t == "List<Integer>":
+            v = tuple(self.r.randrange(4) for _ in range(self.r.randint(1, 2)))
+            return f"List.of({', '.join(map(str, v))})", v
         v = self.r.choice(["a", "b", "ab", "Aa", "BB", "zebra", "", "k1", "k2", "k17", "long text", "x" * self.r.randint(1, 4)])
         return f'"{v}"', v
 
-    def some(self, t):
+    def some(self, t, forms=("List.of({})", "List.of({})", "new HashSet<>(List.of({}))", "new ArrayDeque<>(List.of({}))")):
         """A few values as a collection that Java writes in one line."""
         pairs = list(dict([self.value(t) for _ in range(self.r.randint(1, 4))]).items())
         java, vs = ", ".join(a for a, _ in pairs), [v for _, v in pairs]
-        form = self.r.choice(["List.of({})", "List.of({})", "new HashSet<>(List.of({}))", "new ArrayDeque<>(List.of({}))"])
+        form = self.r.choice(forms)
         return form.format(java), set_from(vs).keys() if "Hash" in form else vs
 
     def list_ops(self, x, t):
@@ -289,7 +358,7 @@ class ListMaker:
         a, v = self.value(t)
         i, j = r.randint(0, 6), r.randint(0, 6)
         many, vs = self.some(t)
-        box = a if t == "String" else f"Integer.valueOf({a})"
+        box = f"{t}.valueOf({a})" if t in ("Integer", "Character", "Long", "Double") else a
         yield f"{x}.add({a})", lambda e: e[x].append(v), 0
         yield f"{x}.add({i}, {a})", lambda e: e[x].insert(at(e[x], i, 1), v), 0
         yield f"{x}.get({i})", lambda e: e[x][at(e[x], i)], 1
@@ -307,9 +376,10 @@ class ListMaker:
         yield f"{x}.containsAll({many})", lambda e: all(w in e[x] for w in vs), 1
         yield f"{x}.subList({min(i, j)}, {max(i, j)})", lambda e: e[x][min(i, j) : at(e[x], max(i, j), 1)], 1
         yield f"{x}.subList({min(i, j)}, {max(i, j)}).clear()", lambda e: e[x].__delitem__(slice(min(i, j), at(e[x], max(i, j), 1))), 0
-        yield f"Collections.sort({x})", lambda e: e[x].sort(), 0
-        yield f"{x}.sort(null)", lambda e: e[x].sort(), 0
-        yield f"{x}.sort(Comparator.reverseOrder())", lambda e: e[x].sort(reverse=True), 0
+        if t != "List<Integer>":
+            yield f"Collections.sort({x})", lambda e: e[x].sort(), 0
+            yield f"{x}.sort(null)", lambda e: e[x].sort(), 0
+            yield f"{x}.sort(Comparator.reverseOrder())", lambda e: e[x].sort(reverse=True), 0
         yield f"Collections.reverse({x})", lambda e: e[x].reverse(), 0
         yield f"Collections.swap({x}, {i}, {j})", lambda e: swapped(e[x], at(e[x], i), at(e[x], j)), 0
         yield f"{x}.equals(new ArrayList<>({x}))", lambda e: True, 1
@@ -318,7 +388,7 @@ class ListMaker:
         if t == "Integer":
             yield f"{x}.removeIf(v -> v % {i + 2} == 0)", lambda e: kept(e[x], lambda w: abs(w) % (i + 2) != 0), 1
             yield f"{x}.replaceAll(v -> v * 3 - {i})", lambda e: e[x].__setitem__(slice(None), [wrap("int", w * 3 - i) for w in e[x]]), 0
-        else:
+        if t == "String":
             yield f"String.join(\"-\", {x})", lambda e: "-".join(e[x]), 1
             yield f"{x}.sort(Comparator.comparing(String::length))", lambda e: e[x].sort(key=len), 0
         yield x, lambda e: list(e[x]), 1
@@ -329,8 +399,8 @@ class ListMaker:
         b, v = self.value(t, True)
         c, w = self.value(t)
         n, step = r.randint(5, 40), r.choice([1, 3, 16, 7919])
-        many = [(i * step if k == "Integer" else f"w{i * step}", i if t == "Integer" else f"v{i}") for i in range(n)]
-        name, value = f"i * {step}" if k == "Integer" else f'"w" + i * {step}', "i" if t == "Integer" else '"v" + i'
+        many = [(KINDS[k][1](i * step), KINDS[t][1](i)) for i in range(n)]
+        name, value = KINDS[k][0].replace("#", f"(i * {step})"), KINDS[t][0].replace("#", "i")
         loop = f"for (int i = 0; i < {n}; i++) {m}"
 
         def add(old):
@@ -349,13 +419,16 @@ class ListMaker:
         yield f"{m}.remove({a}, {b})", lambda e: e[m].drop_if(lambda q, o: q == key and o == v), 1
         yield f"{m}.putIfAbsent({a}, {b})", lambda e: e[m].of.get(key) if e[m].of.get(key) is not None else e[m].put(key, v), 1
         yield f"{m}.computeIfAbsent({a}, q -> {b})", lambda e: e[m].compute(key, lambda o: v if o is None else o, True), 1
-        yield f"{m}.computeIfPresent({a}, (q, o) -> o + {c})", lambda e: present(e[m], key, lambda o: plussed(t, o, w)), 1
+        if t in SUMS:
+            yield f"{m}.computeIfPresent({a}, (q, o) -> o + {c})", lambda e: present(e[m], key, lambda o: plussed(t, o, w)), 1
+            yield f"{m}.compute({a}, (q, o) -> {plus})", lambda e: e[m].compute(key, add), 1
+            yield f"{m}.replaceAll((q, o) -> {plus})", lambda e: e[m].of.update({q: add(o) for q, o in e[m].of.items()}), 0
+            yield f"{m}.merge({a}, {c}, {SUMS[t]})", lambda e: e[m].compute(key, add), 1
+            yield f"{loop}.merge({name}, {c}, {SUMS[t]})", lambda e: [e[m].compute(q, add) for q, _ in many], 0
         yield f"{m}.computeIfPresent({a}, (q, o) -> null)", lambda e: present(e[m], key, lambda o: None), 1
-        yield f"{m}.compute({a}, (q, o) -> {plus})", lambda e: e[m].compute(key, add), 1
         yield f"{m}.compute({a}, (q, o) -> o == null ? {c} : null)", lambda e: e[m].compute(key, lambda o: w if o is None else None), 1
         yield f"{m}.replace({a}, {b})", lambda e: e[m].put(key, v) if key in e[m].of else None, 1
         yield f"{m}.replace({a}, {b}, {c})", lambda e: key in e[m].of and e[m].of[key] == v and (e[m].put(key, w), True)[1], 1
-        yield f"{m}.replaceAll((q, o) -> {plus})", lambda e: e[m].of.update({q: add(o) for q, o in e[m].of.items()}), 0
         yield f"{m} = new HashMap<>({m})", lambda e: change(e, m, copied(e[m], False)), 0
         yield f"{m} = new LinkedHashMap<>({m})", lambda e: change(e, m, copied(e[m], True)), 0
         yield f"new HashMap<>({m})", lambda e: copied(e[m], False), 1
@@ -365,10 +438,11 @@ class ListMaker:
         yield f"{m}.values()", lambda e: [e[m].of[q] for q in e[m].keys()], 1
         yield f"{m}.keySet().removeIf(q -> Objects.equals(q, {a}))", lambda e: e[m].drop_if(lambda q, o: q == key), 1
         yield f"{m}.entrySet().removeIf(q -> Objects.equals(q.getValue(), {b}))", lambda e: e[m].drop_if(lambda q, o: o == v), 1
-        join = "Integer::sum" if t == "Integer" else "String::concat"
-        yield f"{m}.merge({a}, {c}, {join})", lambda e: e[m].compute(key, add), 1
-        yield f"{loop}.merge({name}, {c}, {join})", lambda e: [e[m].compute(q, add) for q, _ in many], 0
         yield f"{m}.merge({a}, {c}, (o, p) -> null)", lambda e: e[m].compute(key, lambda o: w if o is None else None), 1
+        yield f"{m}.hashCode()", lambda e: hash_sum(hash_of(q) ^ hash_of(o) for q, o in e[m].of.items()), 1
+        yield f"{m}.keySet().hashCode()", lambda e: hash_sum(map(hash_of, e[m].of)), 1
+        yield f"{m}.equals(new LinkedHashMap<>({m}))", lambda e: True, 1
+        yield f"{m}.keySet().equals(Set.of({KINDS[k][0].replace('#', '2')}))", lambda e: list(e[m].of) == [KINDS[k][1](2)], 1
         yield m, lambda e: e[m], 1
 
     def set_ops(self, s, t):
@@ -384,10 +458,13 @@ class ListMaker:
         yield f"{s}.retainAll({many})", lambda e: e[s].drop_if(lambda q, _: q not in vs), 1
         yield f"{s}.containsAll({many})", lambda e: all(q in e[s].of for q in vs), 1
         yield f"{s} = new HashSet<>({s})", lambda e: change(e, s, set_from(e[s].keys())), 0
-        if t == "Integer":
-            yield f"for (int i = 0; i < {n}; i++) {s}.add(i * i)", lambda e: filled(e[s], [(i * i, True) for i in range(n)]), 0
+        add, make = KINDS[t][0].replace("#", "(i * i)"), KINDS[t][1]
+        yield f"for (int i = 0; i < {n}; i++) {s}.add({add})", lambda e: filled(e[s], [(make(i * i), True) for i in range(n)]), 0
         yield f"{s}.removeIf(q -> Objects.equals(q, {a}))", lambda e: e[s].drop_if(lambda q, _: q == v), 1
         yield f"{s}.size()", lambda e: len(e[s].of), 1
+        yield f"{s}.hashCode()", lambda e: hash_sum(map(hash_of, e[s].of)), 1
+        same, ws = self.some(t, ["List.of({})"])
+        yield f"{s}.equals(new HashSet<>({same}))", lambda e: set(e[s].of) == set(ws), 1
         yield s, lambda e: e[s].keys(), 1
 
     def queue_ops(self, d, q):
@@ -417,6 +494,48 @@ class ListMaker:
         yield f"{q} = new PriorityQueue<>({many})", lambda e: change(e, q, heap_from(vs)), 0
         yield q, lambda e: list(e[q]), 1
 
+    def words(self):
+        """A text with spaces, separators and characters of several kinds, as Java writes it, and as Python."""
+        v = "".join(self.r.choice(LETTERS) for _ in range(self.r.randint(0, 6)))
+        return '"' + "".join(c if " " <= c < "\x7f" else f"\\u{ord(c):04x}" for c in v) + '"', v
+
+    def text_ops(self, x):
+        r = self.r
+        (a, v), (b, w) = self.words(), self.words()
+        i, j = sorted((r.randint(0, 8), r.randint(0, 8)))
+        sep = r.choice([",", ", ", "a", ""])
+        limit = r.choice([-1, 1, 2, 3])
+        yield f"{x} = {a}", lambda e: change(e, x, v), 0
+        yield f"{x} = {x} + {a}", lambda e: change(e, x, e[x] + v), 0
+        yield f"{x} += {a}", lambda e: change(e, x, e[x] + v), 0
+        yield f"{x} = {x}.trim()", lambda e: change(e, x, e[x].strip(TRIMMED)), 0
+        yield f"{x}.trim().length()", lambda e: len(e[x].strip(TRIMMED)), 1
+        yield f"{x}.strip().length()", lambda e: len(e[x].strip(SPACES)), 1
+        yield f"{x}.stripLeading().length()", lambda e: len(e[x].lstrip(SPACES)), 1
+        yield f"{x}.stripTrailing().length()", lambda e: len(e[x].rstrip(SPACES)), 1
+        yield f"{x}.isBlank()", lambda e: not e[x].strip(SPACES), 1
+        yield f"{x}.length() + {x}", lambda e: f"{len(e[x])}{e[x]}", 1
+        yield f"{x}.hashCode()", lambda e: hash_of(e[x]), 1
+        yield f"{x}.toUpperCase()", lambda e: e[x].upper(), 1
+        yield f"{x}.toLowerCase()", lambda e: e[x].lower(), 1
+        yield f"{x}.equalsIgnoreCase({x}.toLowerCase())", lambda e: True, 1
+        yield f"{x}.equalsIgnoreCase({a})", lambda e: e[x].lower() == v.lower(), 1
+        yield f"{x}.compareTo({a})", lambda e: order(e[x], v), 1
+        yield f"{x}.substring({i})", lambda e: e[x][at(e[x], i, 1) :], 1
+        yield f"{x}.substring({i}, {j})", lambda e: e[x][i : at(e[x], j, 1)], 1
+        yield f"{x}.indexOf({a})", lambda e: e[x].find(v), 1
+        yield f"{x}.indexOf({a}, {i - 2})", lambda e: find(e[x], v, i - 2), 1
+        yield f"{x}.indexOf('a', {i - 2})", lambda e: e[x].find("a", max(i - 2, 0)), 1
+        yield f"{x}.lastIndexOf({a})", lambda e: e[x].rfind(v), 1
+        yield f"{x}.replace({a}, {b})", lambda e: e[x].replace(v, w), 1
+        yield f"{x}.replace('a', 'b')", lambda e: e[x].replace("a", "b"), 1
+        yield f"{x}.startsWith({a}) + \" \" + {x}.endsWith({b})", lambda e: f"{text(e[x].startswith(v))} {text(e[x].endswith(w))}", 1
+        yield f"Arrays.toString({x}.split(\"{sep}\"))", lambda e: split(e[x], sep), 1
+        yield f"Arrays.toString({x}.split(\",\", {limit}))", lambda e: split(e[x], ",", limit), 1
+        yield f"Arrays.toString({x}.split(\"\\\\s+\"))", lambda e: split(e[x], None), 1
+        yield f"{x}.contains({a})", lambda e: v in e[x], 1
+        yield x, lambda e: e[x], 1
+
     def builder_ops(self, b):
         a, v = self.value(self.r.choice(["Integer", "String"]))
         i, j = sorted((self.r.randint(0, 9), self.r.randint(0, 9)))
@@ -440,18 +559,22 @@ class ListMaker:
         def let(java, name, make):
             lets.append(Op(java, lambda e: e.__setitem__(name, make()), False))
 
-        for x, t in (("li", "Integer"), ("ls", "String")):
+        # The types of a third list, map and set.
+        some, one, other, few = r.choices(list(KINDS), k=4)
+        for x, t in (("li", "Integer"), ("ls", "String"), ("la", some)):
             let(f"List<{t}> {x} = new ArrayList<>()", x, list)
-        for m, k, t in (("ms", "String", "Integer"), ("mi", "Integer", "String")):
+        for m, k, t in (("ms", "String", "Integer"), ("mi", "Integer", "String"), ("ma", one, other)):
             linked, first = r.random() < 0.25, r.choice([0, 0, 0, 1, 2, 16, 40])
             form = f"Map<{k}, {t}> {m} = new {'Linked' * linked}HashMap<>({first or ''})"
             let(form, m, lambda c=linked, n=first: Table(c, power(n) if n else 0))
-        for s, t in (("si", "Integer"), ("ss", "String")):
+        for s, t in (("si", "Integer"), ("ss", "String"), ("sa", few)):
             linked = r.random() < 0.25
             let(f"Set<{t}> {s} = new {'Linked' * linked}HashSet<>()", s, lambda linked=linked: Table(linked))
         let("Deque<Integer> dq = new ArrayDeque<>()", "dq", list)
         let("PriorityQueue<Integer> pq = new PriorityQueue<>()", "pq", Heap)
         let("StringBuilder sb = new StringBuilder()", "sb", str)
+        # The porter knows the codes of the characters that the program's text has.
+        let('String tx = "\\u00e9\\u00c9 a"', "tx", lambda: "\u00e9\u00c9 a")
         env = {}
         for o in lets:
             o.does(env)
@@ -460,7 +583,8 @@ class ListMaker:
                 lambda: self.list_ops("li", "Integer"), lambda: self.list_ops("ls", "String"),
                 lambda: self.map_ops("ms", "String", "Integer"), lambda: self.map_ops("mi", "Integer", "String"),
                 lambda: self.set_ops("si", "Integer"), lambda: self.set_ops("ss", "String"),
-                lambda: self.queue_ops("dq", "pq"), lambda: self.builder_ops("sb"),
+                lambda: self.queue_ops("dq", "pq"), lambda: self.builder_ops("sb"), lambda: self.text_ops("tx"),
+                lambda: self.list_ops("la", some), lambda: self.map_ops("ma", one, other), lambda: self.set_ops("sa", few),
             ])()  # fmt: skip
             line, does, shows = r.choice(list(ops))
             o = Op(line, does, bool(shows))
@@ -470,6 +594,7 @@ class ListMaker:
             except LookupError:
                 continue
             main.append(o)
-        names = {"li": list, "ls": list, "ms": None, "mi": None, "si": Table.keys, "ss": Table.keys, "dq": list, "pq": list, "sb": str}
+        names = {"li": list, "ls": list, "la": list, "ms": None, "mi": None, "ma": None, "dq": list, "pq": list, "sb": str}
+        names.update(si=Table.keys, ss=Table.keys, sa=Table.keys)
         main += [Op(n, lambda e, n=n, f=f: f(e[n]) if f else e[n], True) for n, f in names.items()]
         return ListProgram(lets, main)

@@ -75,32 +75,42 @@ String moreCharText(int code) {
     while true { }
 }
 
-boolean isDigit(int c) { return c >= 48 && c <= 57 || c > 127 && notAscii(c); }
+boolean isDigit(int c) { return c >= 48 && c <= 57 || notAscii(c); }
 
-boolean isUpperCase(int c) { return c >= 65 && c <= 90 || c > 127 && notAscii(c); }
+boolean isUpperCase(int c) { return c >= 65 && c <= 90 || notAscii(c); }
 
-boolean isLowerCase(int c) { return c >= 97 && c <= 122 || c > 127 && notAscii(c); }
+boolean isLowerCase(int c) { return c >= 97 && c <= 122 || notAscii(c); }
 
-boolean isLetter(int c) { return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c > 127 && notAscii(c); }
+boolean isLetter(int c) { return c >= 65 && c <= 90 || c >= 97 && c <= 122 || isEastAsian(c) || notAscii(c); }
 
 boolean isLetterOrDigit(int c) { return c < 128 && isDigit(c) || isLetter(c); }
 
-boolean isWhitespace(int c) { return c == 32 || c >= 9 && c <= 13 || c >= 28 && c <= 31 || c > 127 && notAscii(c); }
+// The whitespace of Java, which is not that of Unicode: U+0085, U+00A0, U+2007 and U+202F are not in it.
+boolean isWhitespace(int c) {
+    if c < 8192 { return c == 32 || c >= 9 && c <= 13 || c >= 28 && c <= 31 || c == 5760; }
+    return c <= 8202 && c != 8199 || c == 8232 || c == 8233 || c == 8287 || c == 12288;
+}
 
 int toUpperCase(int c) {
-    if c > 127 && notAscii(c) { return c; }
+    if notAscii(c) { return c; }
     if c >= 97 && c <= 122 { return c - 32; }
     return c;
 }
 
 int toLowerCase(int c) {
-    if c > 127 && notAscii(c) { return c; }
+    if notAscii(c) { return c; }
     if c >= 65 && c <= 90 { return c + 32; }
     return c;
 }
 
+// The Hangul syllables and the Chinese characters: letters that have no case.
+boolean isEastAsian(int c) { return c >= 44032 && c <= 55203 || c >= 19968 && c <= 40959; }
+
+// Stops for the characters whose class is not known here, and is false for the others.
 boolean notAscii(int c) {
-    stop("porter: character " + c + " is outside ASCII, and its class is not in the table");
+    if c > 127 && !isEastAsian(c) {
+        stop("porter: character " + c + " is outside ASCII, and its class is not in the table");
+    }
     return false;
 }
 
@@ -154,13 +164,72 @@ boolean isControlOrSpace(String c) {
     return at >= 0 && at <= 32;
 }
 
+// `strip()` removes whitespace, which control characters such as U+0001 are not.
+String stripText(String s, boolean start, boolean end) {
+    int from = 0;
+    int to = s.length();
+    while start && from < to && isWhitespace(charCode(s.charAt(from))) { from += 1; }
+    while end && to > from && isWhitespace(charCode(s.charAt(to - 1))) { to -= 1; }
+    return s.substring(from, to);
+}
+
+// `equalsIgnoreCase` looks at one character after the other, not at the whole text.
+boolean sameIgnoringCase(String a, String b) {
+    if a == b { return true; }
+    String[] x = a.replace("\u0130", "I").chars();
+    String[] y = b.replace("\u0130", "I").chars();
+    if len(x) != len(y) { return false; }
+    for i in 0..len(x) {
+        if x[i] != y[i] && x[i].toLowerCase() != y[i].toLowerCase() {
+            // Only an upper case of one character counts.
+            String upper = x[i].toUpperCase();
+            if upper.length() != 1 || upper != y[i].toUpperCase() { return false; }
+        }
+    }
+    return true;
+}
+
 // `split` with a separator that is plain text: empty pieces at the end are dropped.
 String[] splitText(String s, String separator) {
     if s == "" { return new String[]{""}; }
-    String[] all = s.split(separator);
+    if separator == "" { return s.chars(); }
+    return withoutEmptyEnd(s.split(separator));
+}
+
+String[] withoutEmptyEnd(String[] all) {
     int n = len(all);
     while n > 0 && all[n - 1] == "" { n -= 1; }
     return fill(n, i -> all[i]);
+}
+
+// `split` with a limit: at most that many pieces, or with a negative one all of them.
+String[] splitLimit(String s, String separator, int limit) {
+    if limit == 0 { return splitText(s, separator); }
+    String[] all = s.split(separator);
+    if limit < 0 || len(all) <= limit { return all; }
+    int start = 0;
+    for i in 0..limit - 1 { start += all[i].length() + separator.length(); }
+    String rest = substringFrom(s, start);
+    return fill(limit, i -> pick(i < limit - 1, all[i], rest));
+}
+
+// `split("\\s+")`
+String[] splitSpaces(String s) {
+    List<String> out = new List();
+    String word = "";
+    boolean space = false;
+    for c in s.chars() {
+        boolean now = " \t\n\u000b\u000c\r".contains(c);
+        if now && !space {
+            out.add(word);
+            word = "";
+        }
+        if !now { word = word + c; }
+        space = now;
+    }
+    if out.size() == 0 { return new String[]{s}; }
+    out.add(word);
+    return withoutEmptyEnd(out.toArray());
 }
 
 String textOrNull(String? s) {
@@ -580,11 +649,11 @@ class JavaRandom {
         if from >= to { stop("java.lang.IllegalArgumentException: bound must be greater than origin"); }
         int r = this.nextInt();
         int n = to - from;
-        if n <= 0 {
+        if (n & (n - 1)) == 0 { return (r & (n - 1)) + from; }
+        if n < 0 {
             while r < from || r >= to { r = this.nextInt(); }
             return r;
         }
-        if (n & (n - 1)) == 0 { return (r & (n - 1)) + from; }
         int bits = r >>> 1;
         int value = bits % n;
         while bits + (n - 1) - value < 0 {
@@ -926,6 +995,25 @@ int compareInts(int a, int b) {
     int h = 1;
     for x in items { h = 31 * h + hash.applyAsInt(x); }
     return h;
+}
+
+// `hashCode` of a set, for which the order does not count
+<T> int setHash(List<T> items, ToIntFunction<T> hash) {
+    int h = 0;
+    for x in items { h += hash.applyAsInt(x); }
+    return h;
+}
+
+// `equals` of two maps: the same keys with the same values
+<K, V> boolean sameMaps(HashMap<K, V> a, HashMap<K, V> b, BiPredicate<V, V> same) {
+    if a.size() != b.size() { return false; }
+    for e in a.entrySet() {
+        match b.get(e.key) {
+            Some(v) => { if !same.test(e.value, v) { return false; } }
+            None => { return false; }
+        }
+    }
+    return true;
 }
 
 // Maps and sets that go through their keys in Java's order

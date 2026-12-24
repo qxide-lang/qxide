@@ -159,6 +159,47 @@ true false false [1, 7, 2, 9, 8]
 true [1, 4, 2, 7]
 1 [2, 4, 7]
 true true 2 false [3, 9, 4, 1, 8, 2]
+=== sets and maps that are equal
+main:
+Set<Integer> a = new LinkedHashSet<>(List.of(1, 2, 3)), b = new HashSet<>(List.of(3, 2, 1));
+System.out.println(a.equals(b) + " " + a.hashCode() + " " + b.hashCode() + " " + a.equals(new HashSet<>(List.of(1, 2))));
+Map<String, Integer> m = new LinkedHashMap<>(), n = new HashMap<>();
+m.put("x", 1); m.put("y", 2); n.put("y", 2); n.put("x", 1);
+System.out.println(m.equals(n) + " " + m.hashCode() + " " + n.hashCode());
+Map<Set<Integer>, String> named = new HashMap<>();
+named.put(a, "abc");
+System.out.println(named.get(b) + " " + Objects.equals(a, b) + " " + List.of(a).equals(List.of(b)));
+n.put("x", null);
+System.out.println(m.equals(n) + " " + n.hashCode() + " " + n.equals(new HashMap<>(n)));
+---
+true 6 6 false
+true 244 244
+abc true true
+false 243 true
+=== the keys of a map are a set
+static Set<String> names(Map<String, Integer> m) { return m.keySet(); }
+main:
+Map<String, Integer> m = new LinkedHashMap<>(), n = new LinkedHashMap<>();
+m.put("x", 1); m.put("y", 2); n.put("y", 2); n.put("x", 1);
+System.out.println(m.keySet().equals(n.keySet()) + " " + m.entrySet().equals(n.entrySet()) + " " + m.keySet().hashCode() + " " + m.entrySet().hashCode());
+Set<String> k = m.keySet();
+System.out.println(k + " " + k.contains("x") + " " + k.size() + " " + names(n) + " " + k.equals(names(n)));
+System.out.println(m.keySet().contains("z") + " " + m.keySet().containsAll(n.keySet()) + " " + m.values().contains(2) + " " + new HashSet<>(m.values()));
+List<Map.Entry<String, Integer>> es = new ArrayList<>(m.entrySet());
+es.sort(Map.Entry.comparingByValue(Comparator.reverseOrder()));
+System.out.println(es);
+es.sort(Map.Entry.comparingByKey());
+System.out.print(es);
+for (Map.Entry<String, Integer> e : n.entrySet()) System.out.print(" " + es.get(0).equals(e));
+System.out.println();
+---
+true true 241 244
+[x, y] true 2 [y, x] true
+false true true [1, 2]
+[y=2, x=1]
+[x=1, y=2] false true
+!J0404
+!J0404
 === nulls in lists, sets and as keys
 main:
 List<String> a = new ArrayList<>();

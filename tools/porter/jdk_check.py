@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from test_porter import HERE, cases
+from test_porter import HERE, cases, split_codes
 
 OPTIONS = ["-Xmx512m", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"]
 
@@ -20,8 +20,9 @@ OPTIONS = ["-Xmx512m", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"]
 def programs():
     """Name, file name, source and expected lines of every program that prints something."""
     for name, java, want in cases():
-        if not any(w.startswith("!J") for w in want):
-            yield name, "Main.java", java, want
+        _, lines = split_codes(want)
+        if lines:
+            yield name, "Main.java", java, lines
     for path in sorted((HERE / "examples").glob("*.java")):
         want = path.with_suffix(".expected").read_text(encoding="utf-8").rstrip("\n").split("\n")
         yield path.stem, path.name, path.read_text(encoding="utf-8"), want

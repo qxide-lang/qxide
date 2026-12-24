@@ -76,6 +76,32 @@ for (int a = 0; a < 5; a++) {
 System.out.println("end");
 ---
 00 01 end
+=== types that look alike in Qxide
+main:
+List<Character> cs = new ArrayList<>(List.of('a', 'b'));
+List<Integer> is = new ArrayList<>(List.of(97, 98));
+int sum = 0;
+for (char c : cs) sum += c - 'a';
+System.out.println(is + " " + cs + " " + sum);
+Map<Integer, String> m = new LinkedHashMap<>();
+m.put(97, "x"); m.put(98, "y");
+System.out.println(is.hashCode() + " " + m.keySet().hashCode() + " " + m.keySet().equals(new HashSet<>(is)));
+Map<List<Character>, Integer> byList = new HashMap<>();
+byList.put(cs, 1);
+System.out.println(byList);
+---
+[97, 98] [a, b] 1
+4066 195 true
+{[a, b]=1}
+=== a list or null
+static List<Integer> maybe(boolean yes) { return yes ? List.of(1, 2) : null; }
+main:
+Map<Long, List<Integer>> m = new HashMap<>();
+System.out.println(m.compute(5L, (k, old) -> old == null ? List.of(2, 3) : null) + " " + maybe(true) + " " + maybe(false));
+System.out.println(m.compute(5L, (k, old) -> old == null ? List.of(2, 3) : null) + " " + m);
+---
+[2, 3] [1, 2] null
+null {}
 === an object that holds itself
 static class Ring { Ring next = this; int v = 4; }
 main:

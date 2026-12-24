@@ -147,6 +147,11 @@ class Calls:
                 yield v.text if alone else v.at(POST)
             elif p[3]:
                 q = e.sig_env[p[4]]
+                if p[3] in ("key", "value"):
+                    # Qxide does not find the types of `x -> x.key` in a call by itself.
+                    kind = f"Function<{self.type_text(e.q.args[0])}, {self.type_text(q)}>"
+                    yield self.typed(V(f"x -> x.{p[3]}"), kind).text
+                    continue
                 yield self.behavior(p[3], q, vals[int(p[5])] if p[5] else None)
             else:
                 yield self.type_text(e.sig_env[p[6]])

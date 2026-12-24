@@ -175,8 +175,7 @@ class Calls:
         if want is not None and ret is not None and ret.name == want.ty.name:
             # `List<Shape> l = List.of(new Square())`: the place decides before the arguments do.
             for x, y in zip(ret.args, want.ty.args):
-                if tvar(x):
-                    bind[tvar(x)] = y
+                self.unify(x, y, bind, line, raw=True)
         for t, a in zip(types, args):
             if not poly(a):
                 self.unify(t, a.q.ty, bind, line)
@@ -214,7 +213,7 @@ class Calls:
             # The library only reads or copies a collection that it asks for.
             a.viewed = p.name in self.lib
         if "plain" in m.flags:
-            self.plain(args[-1])
+            self.plain(args[0], empty=len(args) == 1)
         if m.tparams:
             types = [subst(p, {k: v.ty for k, v in env.items()}) for p in m.params]
             if many:
@@ -250,11 +249,12 @@ class Calls:
         if e.name == "removeIf" and name in MAP_VIEWS or e.name == "clear" and name == "subList":
             e.special = f"{e.name}_view"
         else:
-            raise Unported("J0201", f"`{e.name}` on the live view `{name}()`", e.line)
+            raise Unported("J0201", f"`{e.name}` on a live view, {name or 'the keys or values of a map'}", e.line)
 
-    def plain(self, e):
+    def plain(self, e, empty):
         """Turns a regular expression that is only text, such as `"\\\\|"`, into that text."""
-        out = re.sub(r"\\([^\w\s])", lambda m: chr(0xE000 + ord(m[1])), e.value) if e.k == "lit" and e.value else "("
+        known = e.k == "lit" and (e.value or empty)
+        out = re.sub(r"\\([^\w\s])", lambda m: chr(0xE000 + ord(m[1])), e.value) if known else "("
         if re.search(r"[\\^$.|?*+()\[\]{}]", out):
             raise Unported("J0201", "a regular expression", e.line)
         e.value = "".join(chr(ord(c) - 0xE000) if 0xE000 <= ord(c) < 0xE080 else c for c in out)
@@ -346,10 +346,7 @@ class Calls:
                 return q.sure()
             if e.name != "equals":
                 return Q(STR if e.name == "toString" else INT)
-            a = self.x(e.args[0])
-            if not (self.fits(a.ty, q.ty) or self.fits(q.ty, a.ty)):
-                raise Unported("J0201", f"`equals` between `{q.ty}` and `{a.ty}`", e.line)
-            q.k.join(a.k)
+            self.compare(q, self.x(e.args[0]), e.line)
             return Q(BOOL)
         if i and i.kind == "enum" and e.name in ("name", "ordinal", "compareTo"):
             e.special = f"enum_{e.name}"
@@ -364,12 +361,30 @@ class Calls:
                 self.to(e.args[0], Q(INT))
             e.special = e.name
             return q.sure()
+        if q.ty == STR and e.name == "split" and n == 1 and e.args[0].k == "lit" and e.args[0].value == r"\s+":
+            e.name, e.args = "splitSpaces", []
         ms = self.lib_methods(q, e.name)
         if not ms:
             raise Unported("J0301" if q.ty.name in self.lib else "J0202", f"{q.ty}.{e.name}()", e.line)
-        if self.view(e.recv) and e.name not in READS:
+        if (self.view(e.recv) or q.ty.name in ("Map.Keys", "Map.Values")) and e.name not in READS:
             self.change_view(e)
         return self.lib_call(e, ms, e.args, f"{q.ty.name}.{e.name}", want)
+
+    def compare(self, p, q, line):
+        """Checks an `equals` between two types; the elements of two collections then have the same nulls."""
+        a, b = (Ty(BOX.get(t.name, t.name), t.args) for t in (p.ty, q.ty))
+        if a.name in UNBOX and b.name in UNBOX:
+            # An `Integer` never equals a `Long`.
+            good = a == b
+        else:
+            ups = [(self.up(Q(a), n), self.up(Q(b), n)) for n in ("List", "Set", "Map")]
+            good = self.fits(a, b) or self.fits(b, a) or any(x and y and x.ty == y.ty for x, y in ups)
+        if not good:
+            raise Unported("J0201", f"`equals` between `{p.ty}` and `{q.ty}`", line)
+        p.k.join(q.k)
+        if a.args == b.args:
+            for x, y in zip(p.args, q.args):
+                same(x, y)
 
     def print_call(self, e):
         e.special = {"out": "print", "err": "print_err"}[e.recv.name]
@@ -428,6 +443,8 @@ class Calls:
                 self.to(a, Q(Ty(UNBOX[c.name])))
             else:
                 self.x(a)
+        if name == "Objects.equals":
+            self.compare(*[a.q for a in e.args], e.line)
         return Q(special)
 
     # Objects
