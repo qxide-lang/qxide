@@ -4,7 +4,7 @@ A `char` is the String of one character, or its code (an `int`) when the program
 A boxed number or an enum that can be null is an `Option`; other references that can be null get `?`.
 """
 
-from java_types import NULL, STR, UNBOX, VOID, Q, Ty, Unported, prim
+from java_types import NULL, STR, UNBOX, VOID, Q, Ty, Unported, prim, widens
 from qx_code import ADD, CMP, POST, UNARY, Code, V, call, ends, fixed, made, quote, text
 
 # Library classes whose Qxide type has another name.
@@ -112,7 +112,8 @@ class Types:
             v = self.solid(v, a)
             if y == "char" and x != "char":
                 v = self.char_of(v, node) if "code" not in b.k.flags else v
-            elif x != y and b.null:
+            elif x != y and (b.null or y in ("byte", "short") and not widens(Ty(x), Ty(y)) and not v.text.lstrip("-").isdigit()):
+                # Qxide turns only a literal into a smaller type by itself, Java any constant.
                 v = made(f"({y}) {v.at(UNARY)}", UNARY, v)
             return self.some(v) if b.null else v
         if self.optional(b) and b.null and not a.null:

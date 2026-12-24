@@ -310,24 +310,25 @@ class Exprs:
     def compound(self, e, t, parts, build, used):
         """`x op= y`, which also converts the result to the type of `x`."""
         base, q = self.seq(*parts), t.q
-        pre, v = self.sub(lambda: self.shown(self.x(e.value), e.value.q) if getattr(e, "concat", False) else self.value(e.value))
-        if pre or v.calls:
+        concat = getattr(e, "concat", False)
+        name = None if concat or e.work == BOOL else self.plain(q)
+        pre, v = self.sub(lambda: self.shown(self.x(e.value), e.value.q) if concat else self.value(e.value))
+        small = name in ("byte", "short") and e.op not in (">>>", ">>", "<<") and not concat and e.work.name in ("int", "long")
+        short = not q.null and (concat or name not in (None, "char") and (e.work.name == name or small or name == "int" and e.work.name == "long"))
+        # The place is in the text more than once if the value is used or needs a cast.
+        if pre or v.calls or (used or not short) and any(b.calls for b in base):
             base = [self.keep(b) for b in base]
         place = build(*base)
         now = self.now(t, place, base)
         if pre or v.calls and not (now.still and getattr(t, "var", None)):
             now = self.keep(now)
         self.f.out += pre
-        if getattr(e, "concat", False):
-            new, short = text(made(f"{self.shown(now, q).at(ADD)} + {v.at(ADD + 1)}", ADD, now, v)), not q.null
+        if concat:
+            new = text(made(f"{self.shown(now, q).at(ADD)} + {v.at(ADD + 1)}", ADD, now, v))
         elif e.work == BOOL:
-            new, short = self.both(e.op, self.solid(now, q), v), False
+            new = self.both(e.op, self.solid(now, q), v)
         else:
-            name = self.plain(q)
-            new = self.arithmetic(e.op, self.solid(now, q), v)
-            small = name in ("byte", "short") and e.op not in (">>>", ">>", "<<") and e.work.name in ("int", "long")
-            short = not q.null and name != "char" and (e.work.name == name or small or name == "int" and e.work.name == "long")
-            new = self.narrowed(new, e.work.name, q)
+            new = self.narrowed(self.arithmetic(e.op, self.solid(now, q), v), e.work.name, q)
         if short and now.text == place:
             self.add(f"{place} {e.op}= {v.text};")
             self.f.log.append(getattr(t, "var", None) or place)
@@ -359,13 +360,14 @@ class Exprs:
         t = bare(e.target)
         parts, build = self.target(t)
         base, q = self.seq(*parts), t.q
-        if used and base:
+        name = self.plain(q)
+        longer = name == "char" or q.null
+        if used or longer and any(b.calls for b in base):
             base = [self.keep(b) for b in base]
         place = build(*base)
         now = self.now(t, place, base)
         old = self.keep(now) if used and not e.prefix else now
-        name = self.plain(q)
-        if name == "char" or q.null or now.text != place:
+        if longer or now.text != place:
             work = "int" if name in ("char", "byte", "short") else name
             self.store(t, place, self.narrowed(self.arithmetic(e.op, self.solid(old, q), fixed("1")), work, q))
         else:
@@ -385,10 +387,18 @@ class Exprs:
         told = self.t.facts(e.cond, True) | self.t.facts(e.cond, False)
         needs = any(getattr(n, "var", None) in told for x in (e.a, e.b) for n in walk(x))
         if not (pa or pb or needs or e.q.null) and a.safe and b.safe and "null" not in (a.text, b.text):
+            a, b = self.alike(a, e.a, e.q), self.alike(b, e.b, e.q)
             out = made(f"pick({c.text}, {a.text}, {b.text})", POST, c, a, b)
             out.is_text = a.is_text and b.is_text
             return out
         return self.chosen(e, lambda sink: self.choose(e, sink, c))
+
+    def alike(self, v, e, q):
+        """The number `v` with exactly the type `q`, for a function that needs two of the same type."""
+        name = self.plain(q)
+        if not prim(q.ty) or name in ("char", "boolean") or self.plain(e.q) == name:
+            return v
+        return made(f"({name}) {v.at(UNARY)}", UNARY, v)
 
     def x_switch_expr(self, e):
         return self.chosen(e, lambda sink: self.switch(e, sink))

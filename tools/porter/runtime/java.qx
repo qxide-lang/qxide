@@ -238,7 +238,7 @@ String doubleText(double d) {
             _ => { }
         }
     }
-    return javaNumber("" + d, d >= 1e-3 && d < 1e7);
+    return javaNumber(evenDigits(decimalOf("" + d), d, 5L << 54), d >= 1e-3 && d < 1e7);
 }
 
 // `Float.toString` as of JDK 19.
@@ -258,11 +258,34 @@ String floatText(float f) {
         "4e-44" => { return "4.1E-44"; }
         _ => { }
     }
-    return javaNumber("" + f, f >= 1e-3f && f < 1e7f);
+    return javaNumber(evenDigits(decimalOf("" + f), (double) f, 5L << 25), f >= 1e-3f && f < 1e7f);
 }
 
-String javaNumber(String text, boolean plain) {
-    Decimal d = decimalOf(text);
+// A number can be exactly between two texts of the same length. Java then takes the even digit, Qxide the larger one.
+Decimal evenDigits(Decimal d, double v, long least) {
+    int n = d.digits.length();
+    int places = n - d.point + 1;
+    if n > 17 || places > 25 || places < -25 || "13579".indexOf(d.digits.charAt(n - 1)) < 0 { return d; }
+    // The number is m * 2^e, the middle between the texts middle * 10^-places. Both sides are compared as
+    // whole numbers modulo 2^64, which is enough because they are close to each other.
+    long middle = d.digits.parseLong() * 10L - 5L;
+    long bits = doubleBits(v);
+    int e = (int) (bits >>> 52);
+    long m = bits & 0xFFFFFFFFFFFFFL;
+    if e == 0 { e = 1; } else { m += 0x10000000000000L; }
+    // Below a power of two the numbers are twice as close, so the smaller text can belong to the next one.
+    if m == 0x10000000000000L && middle < least { return d; }
+    long a = middle;
+    for i in 0..places { m *= 5L; }
+    for i in 0..-places { a *= 5L; }
+    int shift = 1075 - e - places;
+    if shift >= 64 || shift <= -64 { return d; }
+    if shift >= 0 { a = a << shift; } else { m = m << -shift; }
+    if a != m { return d; }
+    return new Decimal("" + (middle / 10L), d.point);
+}
+
+String javaNumber(Decimal d, boolean plain) {
     int n = d.digits.length();
     if plain {
         if d.point <= 0 { return "0." + "0".repeat(-d.point) + d.digits; }

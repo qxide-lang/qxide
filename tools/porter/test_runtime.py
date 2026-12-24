@@ -101,6 +101,8 @@ class RuntimeTest(unittest.TestCase):
     def test_double_text(self):
         values = [1.0, 0.1, 100.0, 1e7, 9999999.0, 12345678.9, 0.001, 0.0009999, 1e10, 1e21, 1e-5, 1.5e300]
         values += [123456.789, 5e-310, 1.7976931348623157e308, 2.2250738585072014e-308, 1 / 3, 100 / 3, -2.5, 1e23]
+        # Exactly between two texts of the same length: the even digit wins.
+        values += [1 + 2**-17, 1 + 3 * 2**-17, 562949953421312.25, 562949953421312.75, -562949953421313.25, 2.0**70, 2.0**-24]
         pairs = [(f"doubleText({lit(v)})", java_double(v)) for v in values]
         pairs += [
             ("doubleText(4.9e-324)", "4.9E-324"),
@@ -121,6 +123,9 @@ class RuntimeTest(unittest.TestCase):
                 ("floatText(1.1f * 3)", "3.3000002"),
                 ("floatText(3.4028235e38f)", "3.4028235E38"),
                 ("floatText(1e-45f)", "1.4E-45"),
+                ("floatText(-2396745.25f)", "-2396745.2"),
+                ("floatText(2396745.75f)", "2396745.8"),
+                ("floatText(1.0f + 1.0f / 1024 / 128)", "1.0000076"),
             ]
         )
 

@@ -167,6 +167,10 @@ class Stmts:
             if to is outer:
                 self.add(f"boolean {flag} = false;")
                 after.append(Code(f"if {flag}", self.sub(lambda: self.leave(to, word))[0]))
+            elif (to, word) in outer.leaves:
+                # The loop outside already has a flag for this jump.
+                self.add(f"boolean {flag} = false;")
+                after.append(Code(f"if {flag}", [Code(f"{outer.leaves[to, word]} = true;"), Code("break;")]))
             else:
                 outer.leaves[to, word] = flag
                 after.append(Code(f"if {flag}", [Code("break;")]))
@@ -326,7 +330,7 @@ class Stmts:
             self.effect(s.expr)
             return
         self.into(s.expr, sink)
-        if self.f.frames and self.f.frames[-1].loop and self.f.frames[-1].node.k == "switch_expr":
+        if self.f.frames and self.f.frames[-1].loop and self.f.frames[-1].node.k == "switch_expr" and not ends(self.f.out):
             self.add("break;")
 
     def switch(self, s, sink):
@@ -340,8 +344,9 @@ class Stmts:
                 groups[-1][2], groups[-1][3] = c.body, c.completes
             else:
                 groups.append([list(c.labels), c.default, c.body, c.completes])
-        falls = not s.arrow and s.k == "switch" and any(g[3] and g[2] for g in groups[:-1])
-        bodies = [tail(g[2], s) for g in groups]
+        falls = not s.arrow and any(g[3] and g[2] for g in groups[:-1])
+        # Where the next case follows, a `break` has to skip more than the rest of its own case.
+        bodies = [g[2] if falls and g[3] and g is not groups[-1] else tail(g[2], s) for g in groups]
         frame = Frame(s, loop=any(jumps(x, s) and x.k != "yield" for b in bodies for x in b))
         old, self.f.out = self.f.out, []
         v = self.value(s.value)

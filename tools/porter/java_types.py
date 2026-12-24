@@ -316,15 +316,26 @@ def true_const(e):
     return e is None or (e.k == "lit" and e.value is True)
 
 
+def given(node):
+    """The values that the `switch` expression around `node` gets from it."""
+    for n in node.nodes():
+        if n.k == "yield":
+            yield n.expr
+        elif n.k != "switch_expr":
+            yield from given(n)
+
+
 def poly(e):
     """Whether the type of an expression depends on the place it is in."""
     if e.k == "paren":
         return poly(e.expr)
+    if e.k == "switch_expr":
+        return any(poly(x) for c in e.cases for x in given(c))
     if e.k == "ternary":
         return poly(e.a) or poly(e.b)
     if e.k == "call":
         # `comparingInt(x -> x.id)` or `List.of()`, which the checker could not type without its place.
         return hasattr(e, "waits")
-    return e.k in ("lambda", "method_ref", "switch_expr") or (
+    return e.k in ("lambda", "method_ref") or (
         e.k == "new" and any(a.name == "diamond" for a in e.type.args)
     )

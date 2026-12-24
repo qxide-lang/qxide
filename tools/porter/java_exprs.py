@@ -67,7 +67,7 @@ class Exprs:
             self.report("J0404", self.view(e), e.line)
         a, b = e.q.ty, q.ty
         small = UNBOX.get(b.name, b.name) in SMALL
-        if a == INT and small and self.const(e):
+        if small and a != b and (a == INT or a.name in SMALL) and self.const(e):
             e.narrow = True
         elif not self.fits(a, b):
             raise Unported("J0202", f"{a} to {b}", e.line)
@@ -93,6 +93,17 @@ class Exprs:
             return self.const(e.l) and self.const(e.r)
         f = getattr(e, "field", None)
         return hasattr(e, "lib_const") or bool(f and f.constant)
+
+    def small(self, e, t):
+        """Whether a constant of the type int fits the type `t`, as far as its text shows."""
+        sign = 1
+        while e.k in ("paren", "unary"):
+            sign *= -1 if e.k == "unary" and e.op == "-" else 1
+            e = e.expr
+        if e.k != "lit":
+            return True
+        low, high = {"byte": (-128, 127), "short": (-32768, 32767), "char": (0, 65535)}[t.name]
+        return low <= sign * e.value <= high
 
     def x(self, e, want=None):
         """Finds and keeps the type of an expression; `want` is the type of its place, if known."""
@@ -330,6 +341,7 @@ class Exprs:
     def x_ternary(self, e, want):
         self.to(e.cond, Q(BOOL))
         yes, no = self.facts(e.cond, True), self.facts(e.cond, False)
+        want = None if want and prim(want.ty) else want
         self.under(yes, lambda: self.x(e.a, want))
         self.under(no, lambda: self.x(e.b, want))
         return self.joined([e.a, e.b], want, e)
@@ -350,7 +362,7 @@ class Exprs:
         p, r = Ty(UNBOX.get(x.name, x.name)), Ty(UNBOX.get(y.name, y.name))
         if prim(p) and prim(r) and BOOL not in (p, r):
             for s, t in ((p, r), (r, p)):
-                if t == INT and s.name in SMALL and all(self.const(e) for e in results if e.q.ty == INT):
+                if t == INT and s.name in SMALL and all(self.const(e) and self.small(e, s) for e in results if e.q.ty == INT):
                     return s
             return p if p == r else self.promote(p, r)
         if NULL in (x, y):
@@ -375,13 +387,18 @@ class Exprs:
         for r in results:
             if poly(r):
                 self.x(r, want)
+        if want and want.ty.name in NUMBERS and all(r.q.ty.name in NUMBERS for r in results):
+            # Unlike `?:`, each value goes to the place on its own.
+            for r in results:
+                self.to(r, want)
+            return Q(want.ty)
         return self.joined(results, want, e)
 
     # Types in expressions
 
     def x_cast(self, e, want):
         t = Q(self.ty(e.type, self.i.cls, self.env()))
-        q = self.x(e.expr, t)
+        q = self.x(e.expr, None if prim(t.ty) else t)
         a, b = q.ty, t.ty
         if prim(b):
             self.number(e.expr)
