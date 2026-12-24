@@ -247,9 +247,15 @@ class Types:
             return [Code(f"return {self.ordinal(a, q).text} == {self.ordinal(b, q).text};")]
         if self.kind(q):
             if not self.has(q, "equals", 1) and self.kind(q) != "record":
-                if any(s.kind == "record" or "equals" in s.methods for s in self.below(q)):
-                    raise Unported("J0201", f"`equals` through `{q.ty}`, which does not declare it", self.line)
-                return [Code("return a == b;")]
+                # Qxide has no `equals` that every object has, so this asks for each class that does.
+                own = [s for s in self.below(q) if s.kind == "record" or "equals" in s.methods]
+                top = [s for s in own if not any(c in own for c in list(s.chain())[1:])]
+                out = []
+                for s in top:
+                    self.require(Q(s.ty), "equals")
+                    test = Code(f"return b instanceof {self.class_names[s.ty]} y && x.equals(y);")
+                    out.append(Code(f"if a instanceof {self.class_names[s.ty]} x", [test]))
+                return [*out, Code("return a == b;")]
             self.require(q, "equals")
             return [Code("return a.equals(b);")]
         if self.type_text(q).startswith("List"):

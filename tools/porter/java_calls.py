@@ -74,7 +74,21 @@ class Calls:
         if e.k == "new" and poly(e):
             c = self.find(e.type.name, self.i.cls)
             return ty.name[0] == "'" or (c is not None and ty.name in self.super_names(c))
+        if e.k == "call" and poly(e):
+            return ty.name in (e.waits, "'" + ty.name[1:])
         return poly(e) or self.matches(e.q.ty, ty, box)
+
+    def early(self, args):
+        """Finds the types of the arguments that do not need to know their place."""
+        for a in args:
+            if poly(a):
+                continue
+            try:
+                self.x(a)
+            except Unported as e:
+                if a.k != "call" or not hasattr(a, "result") or not e.diag.detail.startswith("the type parameter"):
+                    raise
+                a.waits = a.result
 
     def super_names(self, c):
         """The names of a class and its supertypes, for `new Name<>()`."""
@@ -103,9 +117,7 @@ class Calls:
 
     def pick(self, methods, args, node, name, envs=None):
         """Java's overload rules: the first phase in which a method fits, then the most specific one."""
-        for a in args:
-            if not poly(a):
-                self.x(a)
+        self.early(args)
         envs = envs or [{} for _ in methods]
         for phase in ("exact", "box", "many"):
             good = []
@@ -204,8 +216,9 @@ class Calls:
             types = [subst(p, {k: v.ty for k, v in env.items()}) for p in m.params]
             if many:
                 types = types[:-1] + [types[-1].args[0]] * (len(args) - len(types) + 1)
+            e.result = m.ret.name if m.ret else None
             bind = self.infer(m.tparams, types, m.ret, args, want, e.line)
-            env = {**env, **{k: Q(v) for k, v in bind.items()}}
+            env ={**env, **{k: Q(v) for k, v in bind.items()}}
         e.sig, e.sig_env = m, env
         self.pass_args(e, args, [make_q(p, env) for p in m.params], many)
         q = make_q(m.ret, env) if m.ret else None
@@ -248,9 +261,7 @@ class Calls:
         return m.ret or Q(VOID)
 
     def generic_call(self, e, i, nodes, want):
-        for a in e.args:
-            if not poly(a):
-                self.x(a)
+        self.early(e.args)
         for node in [n for n in nodes if len(n.params) == len(e.args)]:
             names = [t.name for t in node.tparams]
             env = {**i.env, **{v: Ty("'" + v) for v in names}}

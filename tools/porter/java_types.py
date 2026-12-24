@@ -322,6 +322,9 @@ def poly(e):
         return poly(e.expr)
     if e.k == "ternary":
         return poly(e.a) or poly(e.b)
+    if e.k == "call":
+        # `comparingInt(x -> x.id)` or `List.of()`, which the checker could not type without its place.
+        return hasattr(e, "waits")
     return e.k in ("lambda", "method_ref", "switch_expr") or (
         e.k == "new" and any(a.name == "diamond" for a in e.type.args)
     )

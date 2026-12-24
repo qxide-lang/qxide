@@ -1,0 +1,22 @@
+{
+  name: "Ann \"Ace\""
+  level: 7
+  bag: [{
+    id: "item1"
+    count: 1
+  }, {
+    id: "item2"
+    count: 4
+  }, {
+    id: "item3"
+    count: 9
+  }]
+  none: {}
+}
+true true false
+8 100 false
+14 15
+[1, -23, {
+  a: ["x\\y"]
+}, []]
+!stops
