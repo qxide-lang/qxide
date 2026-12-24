@@ -25,10 +25,10 @@ class N:
         return f"{self.k}@{self.line}{rest}"
 
     def nodes(self):
-        """The child nodes, in source order."""
-        for v in self.__dict__.values():
+        """The child nodes, in source order. `goal`, the statement a jump leaves, is not a child."""
+        for k, v in self.__dict__.items():
             for x in v if isinstance(v, list) else [v]:
-                if isinstance(x, N):
+                if isinstance(x, N) and k != "goal":
                     yield x
 
 

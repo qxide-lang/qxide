@@ -164,6 +164,12 @@ String padLeft(String s, int width, String with) {
     return with.repeat(width - s.length()) + s;
 }
 
+// `%05d`: the zeros go after the sign.
+String zeroPad(String s, int width) {
+    if s.startsWith("-") { return "-" + padLeft(substringFrom(s, 1), width - 1, "0"); }
+    return padLeft(s, width, "0");
+}
+
 String padRight(String s, int width) {
     if s.length() >= width { return s; }
     return s + " ".repeat(width - s.length());
@@ -812,6 +818,8 @@ int compareInts(int a, int b) {
 <T> T[] arrayRange(T[] items, int from, int to, T zero) {
     return fill(to - from, i -> pick(from + i < len(items), items[pick(from + i < len(items), from + i, 0)], zero));
 }
+
+<T> T[] cloneArray(T[] items) { return fill(len(items), i -> items[i]); }
 
 <T> void fillArray(T[] items, T value) {
     for i in 0..len(items) { items[i] = value; }

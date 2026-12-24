@@ -1,5 +1,7 @@
 """Declarations: which classes, fields and methods there are, and which method overrides which."""
 
+import copy
+
 from java_front import PRIMS, N
 from java_types import SAME, STR, Cls, Field, Inst, Method, Q, Ty, Unported, Var, array, make_q, prim, same
 
@@ -128,7 +130,7 @@ class Decls:
             f.constant = shared and f.final and (prim(f.q.ty) or f.q.ty == STR) and self.fixed(i, f.init)
             i.inits.append(f)
         elif m.k == "init":
-            i.inits.append(m)
+            i.inits.append(copy.deepcopy(m))
         elif m.k == "method" and m.tparams:
             i.generic.setdefault(m.name, []).append(m)
         elif m.k == "ctor" and m.params is not None:

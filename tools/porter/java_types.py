@@ -13,8 +13,6 @@ import re
 from collections import namedtuple
 from pathlib import Path
 
-from java_front import N, walk
-
 LEVELS = {
     "J0101": ("error", "Java syntax: {}"),
     "J0201": ("error", "not ported: {}"),
@@ -28,6 +26,8 @@ LEVELS = {
     "J0406": ("warning", "text with characters outside the first 65536: Java counts each as two"),
     "J0407": ("warning", "`{}` changes while a loop goes through it: Java throws, Qxide goes on"),
     "J0408": ("warning", "static fields start before `main`, not at the first use: {}"),
+    "J0409": ("warning", "Java shows an address for `{}`, which has no `toString`"),
+    "J0410": ("warning", "`{}` is generic and never used, so it is not in the output"),
 }
 
 
@@ -165,13 +165,14 @@ class Var:
     def __init__(self, name, q, kind, depth=0):
         self.name, self.q, self.kind, self.depth = name, q, kind, depth
         self.writes, self.captured, self.reads = 0, False, 0
-        self.out = None
+        # Whether only an `instanceof` told that it is not null, which Qxide does not see.
+        self.tested = False
 
 
 class Field:
     def __init__(self, name, q, static, node, owner):
         self.name, self.q, self.static, self.node, self.owner = name, q, static, node, owner
-        self.init = getattr(node, "init", None)
+        self.init = copy.deepcopy(getattr(node, "init", None))
         self.writes, self.constant = 0, False
 
 

@@ -1,6 +1,6 @@
 """Statements: scopes, jumps, and which variables are known not to be null at each point."""
 
-from java_front import N, walk
+from java_front import walk
 from java_types import BOOL, STR, UNBOX, VOID, Field, Q, Ty, Unported, Var, flow, poly, prim, true_const
 
 LOOPS = ("while", "do", "for", "foreach")
@@ -143,11 +143,13 @@ class Stmts:
                 if hasattr(n, "unported"):
                     raise Unported(n.unported.code, n.unported.detail, n.unported.line)
 
-    def loop(self, s, cond, body, update=()):
-        parts = [p for p in [cond, body, *update] if p]
-        jumps = [n for p in parts for n in walk(p) if n.k in ("assign", "incdec")]
-        written = {n.target.name for n in jumps if n.target.k == "name"}
+    def forget(self, *parts):
+        """Before a loop: what it assigns can be null again in the next round and after it."""
+        written = {n.target.name for p in parts for n in walk(p) if n.k == "assign" and n.target.k == "name"}
         self.nonnull = {v for v in self.nonnull if v.name not in written}
+
+    def loop(self, s, cond, body, update=()):
+        self.forget(*[p for p in [cond, body, *update] if p])
         s.breaks = s.continues = 0
         yes = set()
         if cond is not None and s.k != "do":
@@ -198,6 +200,7 @@ class Stmts:
             if n.k == "call" and base and n.recv is not None and n.recv.k == "name" and n.recv.name == base.name:
                 if n.name in CHANGES:
                     self.report("J0407", base.name, n.line)
+        self.forget(s.body)
         s.breaks = s.continues = 0
         self.jumps.append(s)
         self.under(set(), lambda: self.block([s.body]))
@@ -214,7 +217,7 @@ class Stmts:
     def jump(self, s, kinds):
         for t in reversed(self.jumps):
             if getattr(t, "label", None) == s.label if s.label else t.k in kinds:
-                s.target = t
+                s.goal = t
                 return t
         raise Unported("J0201", f"`{s.k}{' ' + s.label if s.label else ''}` here", s.line)
 
