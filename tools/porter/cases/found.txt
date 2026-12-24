@@ -76,6 +76,20 @@ for (int a = 0; a < 5; a++) {
 System.out.println("end");
 ---
 00 01 end
+=== a field that is used before a constructor sets it
+static class Part { int v = 3; }
+static class Whole {
+    Part part; Integer size;
+    int copy = log("copy", part == null ? 7 : part.v);
+    int bad = log("bad", part.v);
+    Whole() { part = new Part(); size = 1; }
+}
+static int log(String s, int v) { System.out.println(s + " " + v); return v; }
+main:
+System.out.println(new Whole().bad);
+---
+copy 7
+!stops
 === a switch as an argument
 static String type(int i) { return "int " + i; }
 static String type(double d) { return "double " + d; }

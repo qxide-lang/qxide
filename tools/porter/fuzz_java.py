@@ -626,13 +626,13 @@ class Program:
         return "\n".join([*rows, *["    " + m if m else "" for m in [*used, *members]], "}", ""])
 
     def output(self):
-        """What the program prints."""
+        """What the program prints, and whether it stops with an exception."""
         s = State()
         for x in self.statics:
             x.run(s)
         s.statics, s.vars = s.vars, {}
         run_all(self.main, s)
-        return "".join(s.out)
+        return "".join(s.out), False
 
 
 class State:

@@ -76,29 +76,47 @@ class Lower(Types, Exprs, Calls, Stmts):
     def ordered(self, insts):
         """The classes in an order that Qxide accepts.
 
-        Qxide takes the field `B? b;` only when it has already seen the class `B`. When two classes
-        need each other, one of the fields (a knot) has an empty interface as its type, which can
-        come later.
+        Qxide takes the field `B? b;` only when it has already seen the class `B`, or is looking at it.
+        A class that comes before its parents makes Qxide look at them too, so a parent can hold its
+        child. When two classes need each other in another way, one of the fields (a knot) has an
+        empty interface as its type, which can come later.
         """
-        out, state, names = [], {}, {}
+        out, state, names, members = [], {}, {}, set(insts)
 
-        def visit(i):
-            state[i] = "open"
+        def needs(i):
             for f in i.fields.values():
                 for q in [q for q in f.q.parts() if q.null]:
                     c = self.t.insts.get(q.ty)
                     if q.ty.name in self.t.lib:
                         self.early.add(self.type_text(q, sure=True).partition("<")[0])
-                    elif c and c.kind in ("class", "record") and c is not i and not f.static:
-                        if c not in state:
-                            visit(c)
-                        elif state[c] == "open" and q is f.q:
-                            names[c] = names.get(c) or self.top("Any" + self.class_names[c.ty], upper=True)
-                            self.knots[f] = names[c]
-                        elif state[c] == "open":
-                            f.node.unported = Diag("J0201", f.node.line, f"`{f.name}` and `{c.ty}` need each other")
-            state[i] = "done"
-            out.append(i)
+                    elif c and c.kind in ("class", "record") and not f.static:
+                        yield c, f, q
+
+        def visit(i):
+            for p in reversed([p for p in i.chain() if p in members and p is not i]):
+                if p not in state:
+                    visit(p)
+            if i in state:
+                return
+            line = [i]
+            for c, _, _ in needs(i):
+                more = [x for x in c.chain() if x in members and x not in state]
+                if len(more) > 1 and i in more and not any(n[0] in more[1:] for x in more for n in needs(x)):
+                    line = more
+                    break
+            state.update(dict.fromkeys(line, "open"))
+            for c, f, q in [n for x in line for n in needs(x)]:
+                if c is line[0] or state.get(c) == "done":
+                    continue
+                if not any(state.get(p) == "open" for p in c.chain()):
+                    visit(c)
+                elif q is f.q:
+                    names[c] = names.get(c) or self.top("Any" + self.class_names[c.ty], upper=True)
+                    self.knots[f] = names[c]
+                else:
+                    f.node.unported = Diag("J0201", f.node.line, f"`{f.name}` and `{c.ty}` need each other")
+            state.update(dict.fromkeys(line, "done"))
+            out.extend(line)
 
         for i in insts:
             if i not in state:

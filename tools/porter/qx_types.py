@@ -92,6 +92,11 @@ class Types:
         """A value where Java throws when it is null."""
         if not q.null:
             return v
+        if v.text in ("null", "Option.None"):
+            # A field that a constructor has not set yet. Qxide needs to know the type of the null.
+            name = self.fresh("none")
+            self.add(f"{self.type_text(q)} {name} = {v.text};")
+            v = fixed(name)
         if v.raw or self.optional(q):
             out = call("unboxed", v.raw or v)
         else:

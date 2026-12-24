@@ -22,6 +22,7 @@ from fuzz_java import (
     Arm, Assign, Binary, Bump, Call, Cast, Choice, Do, Each, Field, If, Index, Jump, Leave, Let, Lib, Lit, Loop, Method, Name,
     Pick, Print, Program, Switch, TooLong, Unary, convert, promote, show, widens,
 )
+from fuzz_objects import Block, Class, ObjectMaker, Send, Slot
 
 WHOLE = ["byte", "short", "char", "int", "long"]
 SAMPLES = {
@@ -454,7 +455,7 @@ def valid(p):
     for x, key, v in slots(p):
         if isinstance(v, Leave) and isinstance(x, list) and key < len(x) - 1:
             return False
-        if isinstance(x, Do) and not isinstance(v, (Assign, Bump, Call)):
+        if isinstance(x, Do) and not isinstance(v, (Assign, Bump, Call, Send)):
             return False
         if isinstance(v, Loop) and (constant(v.c) or not all(isinstance(e, (Assign, Bump)) for e in v.steps)):
             return False
@@ -465,7 +466,7 @@ def expected(p):
     """What the program prints, or None if it is no useful test."""
     try:
         return p.output() if valid(p) else None
-    except (TooLong, Jump, LookupError, TypeError, AttributeError, ArithmeticError):
+    except (TooLong, Jump, LookupError, TypeError, AttributeError, ArithmeticError, StopIteration, RuntimeError):
         return None
 
 
@@ -479,7 +480,9 @@ def failure(p, run):
     except Exception as e:
         where = traceback.extract_tb(e.__traceback__)[-1]
         return f"crash in {where.name}: {type(e).__name__}", traceback.format_exc(limit=-4)
-    return None if (kind, got) == ("", want) else (kind or "output", got)
+    text, stops = want
+    fine = kind.startswith("stop") and got.startswith(text) if stops else (kind, got) == ("", text)
+    return None if fine else (kind or "output", got)
 
 
 def through_porter(engine):
@@ -523,9 +526,9 @@ def put(x, key, v):
 
 def simpler(x, key, v):
     """Smaller things to try in place of `v`."""
-    if isinstance(x, list) and hasattr(v, "run") and not hasattr(v, "t") or isinstance(v, (Let, Method)):
+    if isinstance(x, list) and hasattr(v, "run") and not hasattr(v, "t") or isinstance(v, (Let, Method, Slot, Block, Class)):
         yield []
-        for name in () if isinstance(v, Method) else ("body", "yes", "no"):
+        for name in () if isinstance(v, (Method, Block)) else ("body", "yes", "no"):
             if getattr(v, name, None):
                 yield getattr(v, name)
     elif hasattr(v, "prec"):
@@ -570,6 +573,7 @@ def main():
     a.add_argument("--java", help="the java program, to check the model")
     a.add_argument("--engine", default="ast", choices=["ast", "ir", "jit"])
     a.add_argument("--seeds", default="0:100", help="FIRST:END")
+    a.add_argument("--objects", action="store_true", help="programs about classes instead of values and jumps")
     a.add_argument("--stop", type=int, default=3, help="stop after this many different failures")
     a.add_argument("--seconds", type=float, default=50, help="stop after this time, with a third of it for each failure")
     a = a.parse_args()
@@ -581,7 +585,7 @@ def main():
     for seed in range(first, last):
         if time.monotonic() > end:
             break
-        p = Maker(seed).program()
+        p = (ObjectMaker if a.objects else Maker)(seed).program()
         if expected(p) is None:
             continue
         ran += 1
@@ -591,7 +595,7 @@ def main():
         seen[found[0]] = seed
         shrink(p, run, found[0], a.seconds / 3)
         kind, got = failure(p, run)
-        print(f"=== seed {seed}: {kind}\n{p.java()}--- expected\n{p.output()}--- got\n{got}")
+        print(f"=== seed {seed}: {kind}\n{p.java()}--- expected\n{p.output()[0]}--- got\n{got}")
         if len(seen) >= a.stop:
             break
     print(f"{ran} programs from the seeds {first} to {seed}, {len(seen)} different failures")

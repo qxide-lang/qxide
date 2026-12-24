@@ -1,3 +1,23 @@
+=== parents and children that hold each other
+static class Entity {
+    Player owner; Zombie enemy; Room room; int id;
+    Entity(int id) { this.id = id; }
+    public String toString() { return "e" + id; }
+}
+static class Player extends Entity { int score = 5; Player(int id) { super(id); } }
+static class Zombie extends Entity { Zombie(int id, Player p) { super(id); owner = p; } }
+static class Room { Zombie guard; Player guest; Room(Zombie z) { guard = z; } }
+main:
+Player p = new Player(1);
+Zombie z = new Zombie(2, p);
+Room r = new Room(z);
+p.room = r;
+p.enemy = z;
+r.guest = p;
+Entity e = z;
+System.out.println(e.owner + " " + e.owner.score + " " + e.owner.enemy + " " + p.room.guard.owner.room.guest + " " + e.room + " " + e.enemy);
+---
+e1 5 e2 e1 null null
 === classes that hold each other
 static class World {
     Player player;
