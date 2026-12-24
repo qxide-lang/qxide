@@ -54,7 +54,7 @@ def nodes(s):
 def own_field(n):
     """The field of `this` that a node names."""
     f = getattr(n, "field", None)
-    return f if f and not f.static and (n.k == "name" or n.expr.k == "this") else None
+    return f if f and not f.static and (n.k == "name" or n.expr.k in ("this", "super")) else None
 
 
 def lets_go(s):

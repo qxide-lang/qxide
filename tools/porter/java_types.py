@@ -144,6 +144,10 @@ class Q:
         out.k = self.k
         return out
 
+    def parts(self):
+        """This type and those inside it."""
+        return [self, *(p for a in self.args for p in a.parts())]
+
 
 def flow(a, b):
     if a is not b:

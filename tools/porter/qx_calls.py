@@ -4,6 +4,7 @@ import re
 
 from java_types import Q, Unported
 from qx_code import ADD, BITAND, CMP, POST, UNARY, Code, V, call, fixed, made, quote, text
+from qx_exprs import bare
 
 PART = re.compile(r"\{(?:(\d)(:text|!)?|(\w+):(\w+)(?::(\d))?|(\w+))\}")
 FORMAT = re.compile(r"%(\d+\$)?([-#+ 0,(]*)(\d+)?(?:\.(\d+))?([a-zA-Z%])")
@@ -107,6 +108,8 @@ class Calls:
         if m.ret and m.ret.name == "char":
             has, wants = "code" in m.flags, "code" in e.q.k.flags
             return v if has == wants else call("charCode" if wants else "charText", v, calls=v.calls)
+        if str(m.ret) == "char[]" and "code" in e.q.args[0].k.flags:
+            return call("charCodes", v, calls=v.calls)
         return v
 
     def lambda_arg(self, a):
@@ -130,9 +133,11 @@ class Calls:
             alone = (p.start() == 0 or m.text[: p.start()].endswith(("(", ", "))) and m.text[at : at + 1] in ("", ",", ")")
             if p[1]:
                 v, node = vals[int(p[1])], e.args[int(p[1]) - 1] if p[1] != "0" and int(p[1]) <= len(e.args) else e.recv
-                param = m.params[int(p[1]) - 1].name if p[1] != "0" else e.recv.q.ty.name
+                param = str(m.params[int(p[1]) - 1] if p[1] != "0" else e.recv.q.ty)
                 if param in ("char", "Character"):
                     v = self.char_as(v, node, p[2] == ":text")
+                elif param == "char[]" and "code" in node.q.args[0].k.flags:
+                    v = call("charTexts", v)
                 if p[2] == "!":
                     v = self.solid(v, node.q)
                 yield v.text if alone else v.at(POST)
@@ -188,6 +193,19 @@ class Calls:
         out = call(name, v, calls=v.calls)
         out.raw = v
         return out
+
+    # Changes through a live view
+
+    def c_removeIf_view(self, e):
+        view = bare(e.recv)
+        name = {"entrySet": "removeWhere", "keySet": "removeKeys", "values": "removeValues"}[view.name]
+        m, gone = self.seq(lambda: self.value(view.recv), lambda: self.place(e.args[0]))
+        return call(f"{m.at(POST)}.{name}", gone, calls=True)
+
+    def c_clear_view(self, e):
+        view = bare(e.recv)
+        parts = self.seq(lambda: self.value(view.recv), *[lambda a=a: self.place(a) for a in view.args])
+        return call("removeRange", *parts, calls=True)
 
     # Methods of every object, enums, and texts
 
@@ -302,7 +320,7 @@ class Calls:
         whole = name in ("byte", "short", "int", "long")
         v = self.solid(v, q) if kind in "dxXfc" else v
         q = q.sure() if kind in "dxXfc" else q
-        if kind == "f" and name in ("float", "double") and not set(flags) - set("-"):
+        if kind == "f" and name in ("float", "double") and not set(flags) - set("-0"):
             v = text(call("fixedText", v, fixed(places or "6")))
         elif kind == "d" and whole and not set(flags) - set("-0,"):
             v = text(call("groupedText", v)) if "," in flags else self.as_text(v, q)

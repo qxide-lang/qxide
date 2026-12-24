@@ -27,7 +27,11 @@ class Exprs:
             elif x.ty.name in self.lib:
                 c = self.lib[x.ty.name]
                 env = dict(zip(c.tparams, x.args))
-                todo += [make_q(s, env) for s in c.supers]
+                above = [make_q(s, env) for s in c.supers]
+                for y in above:
+                    # A `Queue` must know that it holds a PriorityQueue.
+                    y.k = x.k
+                todo += above
         return None
 
     def sub(self, a, b):
@@ -59,6 +63,8 @@ class Exprs:
         """Checks the expression `e` for a place of type `q`, and lets its nulls flow there."""
         if not hasattr(e, "q") or poly(e):
             self.x(e, q)
+        if self.view(e) and not getattr(e, "viewed", False):
+            self.report("J0404", self.view(e), e.line)
         a, b = e.q.ty, q.ty
         small = UNBOX.get(b.name, b.name) in SMALL
         if a == INT and small and self.const(e):
@@ -111,6 +117,12 @@ class Exprs:
         if self.static:
             raise Unported("J0202", "this", e.line)
         return Q(self.i.ty)
+
+    def x_super(self, e, want):
+        """`super` in `super.field`; `super.method()` does not come here."""
+        if self.static or not self.i.parent:
+            raise Unported("J0202", "super", e.line)
+        return Q(self.i.parent.ty)
 
     # Names
 

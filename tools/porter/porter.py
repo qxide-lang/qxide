@@ -24,6 +24,7 @@ from qx_lower import Lower
 # `text` is the Qxide program, `diags` what to look at, `lines` pairs of a Qxide and a Java line.
 Result = namedtuple("Result", "text diags lines")
 RUNTIME = Path(__file__).parent / "runtime" / "java.qx"
+RUNTIME_NOTE = "The behavior of Java's library that this program uses, from tools/porter/runtime."
 
 
 def runtime_items():
@@ -51,6 +52,17 @@ def needed(text, items):
             out.add(n)
             todo.append(items[n])
     return [n for n in items if n in out]
+
+
+def held(names, items):
+    """The runtime classes that must come before the program, whose fields can hold them as null."""
+    out, todo = set(), list(names)
+    while todo:
+        n = todo.pop()
+        if n not in out and re.search(r"^class ", items.get(n, ""), flags=re.M):
+            out.add(n)
+            todo += re.findall(r"^    (\w+)(?:<.*>)?\? \w+;", items[n], flags=re.M)
+    return out
 
 
 def character_tables(unit):
@@ -81,21 +93,23 @@ def port(source, name="Main.java"):
     main = next((i for i in insts if any(m.static for m in i.methods.get("main", []))), insts[0] if insts else None)
     statics = java_ctors.mark_all(typer, main)
     items = {**runtime_items(), **character_tables(unit)}
-    codes = Lower(typer, statics, main, name, items).program()
+    lower = Lower(typer, statics, main, name, items)
     rows = []
-    for c in codes:
+    for c in lower.program():
         # Comments stay with the item below them.
         if rows and not (rows[-1][0].startswith("//") or c.body is None and c.text[:5] == "final" == rows[-1][0][:5]):
             rows.append(("", None))
         rows += render([c])
     text = "\n".join(r for r, _ in rows)
-    more = "\n\n".join(items[n] for n in needed(text, items))
-    imports = [f"import std.{m};\n" for m in ("io", "math") if re.search(rf"\b{m}\.\w", text + more)]
-    head = f"// Ported from {name} by tools/porter.\n\n" + "".join(imports) + "\n" * bool(imports)
+    early, used = held(lower.early, items), needed(text, items)
+    parts = ["\n\n".join(items[n] for n in used if (n in early) == front) for front in (True, False)]
+    front, more = (f"// {RUNTIME_NOTE}\n\n{part}\n\n" if part else "" for part in parts)
+    imports = [f"import std.{m};\n" for m in ("io", "math") if re.search(rf"\b{m}\.\w", front + text + more)]
+    head = f"// Ported from {name} by tools/porter.\n\n" + "".join(imports) + "\n" * bool(imports) + front
     first = head.count("\n") + 1
     lines = [(first + k, line) for k, (_, line) in enumerate(rows) if line]
-    tail = f"\n\n// The behavior of Java's library that this program uses, from tools/porter/runtime.\n\n{more}" if more else ""
-    return Result(head + text + tail + "\n", sorted(typer.diags, key=lambda d: (d.line, d.code)), lines)
+    out = (head + text + "\n\n" + more).rstrip("\n") + "\n"
+    return Result(out, sorted(typer.diags, key=lambda d: (d.line, d.code)), lines)
 
 
 def main():

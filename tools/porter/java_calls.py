@@ -7,7 +7,9 @@ from java_types import (
     BOOL, BOX, INT, NULL, STR, UNBOX, VOID, Q, Ty, Unported, array, make_q, open_vars, poly, prim, same, subst,
 )
 
-QUIET_VIEWS = ("keySet", "values", "entrySet", "asList")
+# What a program can do with a live view of a collection when Qxide has a copy.
+READS = ("size", "isEmpty", "contains", "get", "indexOf", "lastIndexOf", "getFirst", "getLast", "subList", "forEach")
+MAP_VIEWS = ("keySet", "values", "entrySet")
 
 
 class Calls:
@@ -157,13 +159,14 @@ class Calls:
     def infer(self, tparams, types, ret, args, want, line):
         """The type arguments of a generic call."""
         bind = {}
+        if want is not None and ret is not None and ret.name == want.ty.name:
+            # `List<Shape> l = List.of(new Square())`: the place decides before the arguments do.
+            for x, y in zip(ret.args, want.ty.args):
+                if x.name[0] == "'":
+                    bind[x.name[1:]] = y
         for t, a in zip(types, args):
             if not poly(a):
                 self.unify(t, a.q.ty, bind, line)
-        if want is not None and ret is not None and ret.name == want.ty.name:
-            for x, y in zip(ret.args, want.ty.args):
-                if x.name[0] == "'" and x.name[1:] not in bind:
-                    bind[x.name[1:]] = y
         for t, a in zip(types, args):
             if a.k in ("lambda", "method_ref") and t.name in self.lib and self.arity(t) is not None:
                 self.expand_ref(a, self.arity(t))
@@ -189,9 +192,12 @@ class Calls:
 
     def lib_call(self, e, methods, args, name, want=None):
         m, env, many = self.pick([m for m, _ in methods], args, e, name, [v for _, v in methods])
-        for flag, code in (("ratio", "J0402"), ("order", "J0403"), ("view", "J0404")):
-            if flag in m.flags and not (flag == "view" and m.name in QUIET_VIEWS):
+        for flag, code in (("ratio", "J0402"), ("order", "J0403")):
+            if flag in m.flags:
                 self.report(code, name, e.line)
+        for a, p in zip(args, m.params):
+            # The library only reads or copies a collection that it asks for.
+            a.viewed = p.name in self.lib
         if "plain" in m.flags:
             self.plain(args[-1])
         if m.tparams:
@@ -209,6 +215,22 @@ class Calls:
             out.n.set()
             return out
         return q
+
+    def view(self, e):
+        """The name of the call when `e` is a live view in Java and a copy in Qxide, else None."""
+        while e.k == "paren":
+            e = e.expr
+        m = getattr(e, "sig", None)
+        # `Arrays.asList(a, b)` makes a list of its own; `Arrays.asList(array)` is a view.
+        return m.name if m and "view" in m.flags and (m.name != "asList" or e.many is None) else None
+
+    def change_view(self, e):
+        """A call that changes the collection behind a view."""
+        name = self.view(e.recv)
+        if e.name == "removeIf" and name in MAP_VIEWS or e.name == "clear" and name == "subList":
+            e.special = f"{e.name}_view"
+        else:
+            raise Unported("J0201", f"`{e.name}` on the live view `{name}()`", e.line)
 
     def plain(self, e):
         """Turns a regular expression that is only text, such as `"\\\\|"`, into that text."""
@@ -327,6 +349,8 @@ class Calls:
         ms = self.lib_methods(q, e.name)
         if not ms:
             raise Unported("J0301" if q.ty.name in self.lib else "J0202", f"{q.ty}.{e.name}()", e.line)
+        if self.view(e.recv) and e.name not in READS:
+            self.change_view(e)
         return self.lib_call(e, ms, e.args, f"{q.ty.name}.{e.name}", want)
 
     def print_call(self, e):

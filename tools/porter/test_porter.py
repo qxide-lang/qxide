@@ -1,4 +1,4 @@
-"""Ports the programs of cases.txt and examples/, runs them, and compares with what Java prints.
+"""Ports the programs of cases/ and examples/, runs them, and compares with what Java prints.
 
     QXIDE=PATH python -m unittest test_porter        (from tools/porter)
 
@@ -21,9 +21,9 @@ ENGINES = os.environ.get("QXIDE_ENGINES", "ast,ir,jit").split(",")
 ONLY = os.environ.get("CASE", "")
 
 
-def cases():
-    text = (HERE / "cases.txt").read_text(encoding="utf-8")
-    for part in re.split(r"^=== ", text, flags=re.M)[1:]:
+def cases(files=None):
+    texts = [p.read_text(encoding="utf-8") for p in files or sorted((HERE / "cases").glob("*.txt"))]
+    for part in re.split(r"^=== ", "".join(texts), flags=re.M)[1:]:
         name, rest = part.split("\n", 1)
         source, want = rest.split("\n---\n")
         members, _, body = source.rpartition("main:\n")

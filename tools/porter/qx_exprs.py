@@ -13,6 +13,7 @@ LEVEL = {"+": ADD, "-": ADD, "*": MUL, "/": MUL, "%": MUL, "<<": SHIFT, ">>": SH
 LEVEL.update({"&": BITAND, "^": XOR, "|": BITOR})
 BITS = ("&", "|", "^", "<<", ">>", ">>>")
 REAL = ("float", "double")
+OWN = ("this", "super")
 
 
 def bare(e):
@@ -116,6 +117,9 @@ class Exprs:
 
     def read(self, var, e=None):
         """The value of a local variable."""
+        if var not in self.f.names and var not in self.f.alias:
+            # Its declaration was not ported, and has a marker in the output.
+            self.declare(var)
         if var in self.f.alias:
             v = self.f.alias[var]
         else:
@@ -140,11 +144,11 @@ class Exprs:
             owner = self.f.g if f.static else self.f.this
             if self.kind_of(f) == "enum" and not f.static:
                 return call(self.enum_field(f), fixed(owner))
-            return V(f"{owner}.{self.field_names[f]}", safe=True)
+            return self.untied(V(f"{owner}.{self.field_names[f]}", safe=True), f)
         b = self.value(base)
         if self.kind_of(f) == "enum":
             return call(self.enum_field(f), b)
-        return V(f"{b.at(POST)}.{self.field_names[f]}", vars=b.vars, safe=b.safe, calls=b.calls)
+        return self.untied(V(f"{b.at(POST)}.{self.field_names[f]}", vars=b.vars, safe=b.safe, calls=b.calls), f)
 
     def kind_of(self, f):
         return f.owner.kind
@@ -157,7 +161,7 @@ class Exprs:
         if getattr(e, "length", False):
             v = self.value(e.expr)
             return made(f"len({v.text})", POST, v, still=False)
-        return self.field(None if e.field.static or e.expr.k == "this" else e.expr, e.field)
+        return self.field(None if e.field.static or e.expr.k in OWN else e.expr, e.field)
 
     def x_index(self, e):
         b, i = self.seq(lambda: self.value(e.base), lambda: self.place(e.index))
@@ -269,19 +273,25 @@ class Exprs:
         t = bare(t)
         if t.k == "index":
             return [lambda: self.value(t.base), lambda: self.place(t.index)], lambda b, i: f"{b.at(POST)}[{i.text}]"
-        if t.k == "select" and not t.field.static and t.expr.k != "this":
+        if t.k == "select" and not t.field.static and t.expr.k not in OWN:
             return [lambda: self.value(t.expr)], lambda b: f"{b.at(POST)}.{self.field_names[t.field]}"
         if getattr(t, "var", None):
             return [], lambda: self.f.names[t.var]
         owner = self.f.g if t.field.static else self.f.this
         return [], lambda: f"{owner}.{self.field_names[t.field]}"
 
+    def held(self, t):
+        """The field that `t` names when its object is not made yet, so that the maker has its value."""
+        f, maker = getattr(t, "field", None), self.f.maker
+        own = f and (f.static or t.k == "name" or t.expr.k in OWN)
+        return f if own and maker and not maker.made and f in maker.fields else None
+
     def store(self, t, place, v):
         """Assigns the value to the target `t`, whose text is `place`."""
-        t, maker = bare(t), self.f.maker
-        f = getattr(t, "field", None)
-        if f and maker and not maker.made and f in maker.fields and not (t.k == "select" and t.expr.k != "this" and not f.static):
-            maker.store(self, f, v)
+        t = bare(t)
+        f = self.held(t)
+        if f:
+            self.f.maker.store(self, f, v)
             return
         self.add(f"{place} = {v.text};")
         self.f.log.append(t.var if getattr(t, "var", None) else place)
@@ -304,9 +314,7 @@ class Exprs:
         if pre or v.calls:
             base = [self.keep(b) for b in base]
         place = build(*base)
-        maker = self.f.maker
-        held = getattr(t, "field", None) if maker and not maker.made else None
-        now = maker.read(self, held) if held in (maker.fields if maker else ()) else V(place, vars=[getattr(t, "var", None) or place], still=not base)
+        now = self.now(t, place, base)
         if pre or v.calls and not (now.still and getattr(t, "var", None)):
             now = self.keep(now)
         self.f.out += pre
@@ -329,6 +337,13 @@ class Exprs:
             return new
         return V(place, vars=[getattr(t, "var", None) or place], still=bool(getattr(t, "var", None)))
 
+    def now(self, t, place, base):
+        """The value that the target of `op=` or `++` has before the change."""
+        f = self.held(t)
+        if f:
+            return self.f.maker.read(self, f)
+        return V(place, vars=[getattr(t, "var", None) or place], still=not base)
+
     def narrowed(self, v, name, q):
         """A number of the type `name` in a place of the type `q`."""
         to = self.plain(q)
@@ -346,9 +361,8 @@ class Exprs:
         base, q = self.seq(*parts), t.q
         if used and base:
             base = [self.keep(b) for b in base]
-        place, maker = build(*base), self.f.maker
-        held = getattr(t, "field", None) if maker and not maker.made else None
-        now = maker.read(self, held) if held in (maker.fields if maker else ()) else V(place, vars=[getattr(t, "var", None) or place], still=not base)
+        place = build(*base)
+        now = self.now(t, place, base)
         old = self.keep(now) if used and not e.prefix else now
         name = self.plain(q)
         if name == "char" or q.null or now.text != place:
@@ -367,7 +381,10 @@ class Exprs:
         c = self.place(e.cond)
         pa, a = self.sub(lambda: self.place(e.a))
         pb, b = self.sub(lambda: self.place(e.b))
-        if not pa and not pb and a.safe and b.safe and not e.q.null and "null" not in (a.text, b.text):
+        # `pick` computes both values, so neither can need what the condition tells.
+        told = self.t.facts(e.cond, True) | self.t.facts(e.cond, False)
+        needs = any(getattr(n, "var", None) in told for x in (e.a, e.b) for n in walk(x))
+        if not (pa or pb or needs or e.q.null) and a.safe and b.safe and "null" not in (a.text, b.text):
             out = made(f"pick({c.text}, {a.text}, {b.text})", POST, c, a, b)
             out.is_text = a.is_text and b.is_text
             return out

@@ -55,6 +55,15 @@ String charText(int code) {
     return moreCharText(code);
 }
 
+// A `char[]` holds codes when the program computes with its elements, else texts.
+int[] charCodes(String[] chars) { return fill(len(chars), i -> charCode(chars[i])); }
+
+String[] charTexts(int[] codes) { return fill(len(codes), i -> charText(codes[i])); }
+
+String charsText(String[] chars, int start, int count) {
+    return "".join(fill(count, i -> chars[start + i]));
+}
+
 // The porter replaces these two when the program's text has characters outside ASCII.
 int moreCharCode(String c) {
     stop("porter: the code of the character `" + c + "` is not in the table");
@@ -728,6 +737,21 @@ int compareInts(int a, int b) {
     return kept < size;
 }
 
+// `list.subList(from, to).clear()`
+<T> void removeRange(List<T> list, int from, int to) {
+    int size = list.size();
+    if from < 0 || to > size || from > to {
+        stop("java.lang.IndexOutOfBoundsException: subList(" + from + ", " + to + ") of " + size);
+        return;
+    }
+    for i in to..size { list.set(i - (to - from), list[i]); }
+    while list.size() > size - (to - from) { list.removeAt(list.size() - 1); }
+}
+
+<T> void forEachItem(List<T> items, Consumer<T> action) {
+    for x in items { action.accept(x); }
+}
+
 // `list.set(i, x)`, which returns the element it replaces.
 <T> T replaceAt(List<T> list, int i, T value) {
     T old = list.get(i);
@@ -880,6 +904,12 @@ class Entry<K, V> {
     // The neighbors in insertion order, for a `LinkedHashMap`.
     Entry<K, V>? before;
     Entry<K, V>? after;
+
+    V setValue(V value) {
+        V old = this.value;
+        this.value = value;
+        return old;
+    }
 }
 
 // `HashMap`, and `LinkedHashMap` when `linked`: the same table sizes and the same order within a bucket.
@@ -1007,6 +1037,31 @@ class HashMap<K, V> {
         }
         this.count -= 1;
         return Option.Some(found.value);
+    }
+
+    // `removeIf` on `entrySet()`, `keySet()` and `values()`, which are live views in Java.
+    boolean removeWhere(Predicate<Entry<K, V>> gone) {
+        int before = this.count;
+        for e in this.entrySet() {
+            if gone.test(e) { this.remove(e.key); }
+        }
+        return this.count < before;
+    }
+
+    boolean removeKeys(Predicate<K> gone) {
+        int before = this.count;
+        for e in this.entrySet() {
+            if gone.test(e.key) { this.remove(e.key); }
+        }
+        return this.count < before;
+    }
+
+    boolean removeValues(Predicate<V> gone) {
+        int before = this.count;
+        for e in this.entrySet() {
+            if gone.test(e.value) { this.remove(e.key); }
+        }
+        return this.count < before;
     }
 
     void clear() {

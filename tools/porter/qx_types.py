@@ -366,7 +366,7 @@ class Types:
     def require(self, q, name):
         """Gives the class or interface a `toString`, `equals` or `hashCode` that can be called."""
         i = self.t.insts[q.ty]
-        if self.has(q, name, name == "equals") or any((c, name) in self.extra for c in [i, *i.above()]):
+        if self.has(q, name, name == "equals") or any((c, name) in self.extra for c in i.chain()):
             return
         self.extra.append((i, name))
         if name == "toString" and i.kind == "class":

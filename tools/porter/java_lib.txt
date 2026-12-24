@@ -57,7 +57,11 @@ int compareTo(String) = compareText({0}, {1})
 String[] split(String) [plain] = splitText({0}, {1})
 char[] toCharArray() = {0}.chars()
 static String join(String, List<String>) = {1}.join({2}.toArray())
-static String valueOf(char[]) = "".join({1})
+static String valueOf(char[]) = "".join({1:text})
+static String valueOf(char[], int, int) = charsText({1:text}, {2}, {3})
+new(char[]) = "".join({1:text})
+new(char[], int, int) = charsText({1:text}, {2}, {3})
+new(String) = {1}
 
 class StringBuilder : CharSequence
 new() = new StringBuilder(new List(), 0)
@@ -254,6 +258,7 @@ int lastIndexOf(E) = lastIndexWhere({0}, {same:E:1})
 boolean addAll(List<E>) = addAll({0}, {1})
 boolean addAll(Set<E>) = addAll({0}, {1}.items())
 boolean removeIf(Predicate<E>) = removeIf({0}, {1})
+void forEach(Consumer<E>) = forEachItem({0}, {1})
 void sort(Comparator<E>) = sortList({0}, {1})
 List<E> subList(int, int) [view] = sublist({0}, {1}, {2})
 static List<T> of(T...) <T> = listOf({1})
@@ -273,6 +278,7 @@ boolean contains(E) = {0}.contains({1})
 boolean remove(E) = {0}.remove({1})
 boolean addAll(List<E>) = {0}.addAll({1})
 boolean addAll(Set<E>) = {0}.addAll({1}.items())
+void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
 class HashSet<E> : Set<E>
 new() = new HashSet<{E}>(new HashMap({keys:E}, false, 16, 0, new List(), null, null))
 new(int) = new HashSet<{E}>(new HashMap({keys:E}, false, tableSize({1}), 0, new List(), null, null))
@@ -303,6 +309,7 @@ new() = new HashMap<{K}, {V}>({keys:K}, true, 16, 0, new List(), null, null)
 interface Map.Entry<K, V> : Object
 K getKey() = {0}.key
 V getValue() = {0}.value
+V setValue(V) = {0}.setValue({1})
 
 interface Queue<E> : Collection<E>
 boolean add(E) = {0}.add({1})
@@ -335,7 +342,7 @@ static void reverse(List<T>) <T> = reverseList({1})
 static void swap(List<T>, int, int) <T> = swapItems({1}, {2}, {3})
 static void shuffle(List<T>, Random) <T> = shuffleList({1}, {2})
 static Comparator<T> reverseOrder() <T> = reversed({order:T})
-static List<T> unmodifiableList(List<T>) <T> [view] = {1}
+static List<T> unmodifiableList(List<T>) <T> = {1}
 
 class Arrays
 static void fill(T[], T) <T> = fillArray({1}, {2})

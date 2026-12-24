@@ -1,0 +1,139 @@
+=== equality through a list
+static class Item {
+    final String name; final int count;
+    Item(String name, int count) { this.name = name; this.count = count; }
+    @Override public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof Item)) return false;
+        Item other = (Item) o;
+        return count == other.count && name.equals(other.name);
+    }
+    @Override public int hashCode() { return 31 * name.hashCode() + count; }
+    @Override public String toString() { return name + "x" + count; }
+}
+main:
+List<Item> l = new ArrayList<>();
+l.add(new Item("a", 1));
+l.add(new Item("b", 2));
+System.out.println(l.contains(new Item("b", 2)) + " " + l.indexOf(new Item("c", 3)) + " " + l);
+Map<Item, String> m = new HashMap<>();
+m.put(new Item("a", 1), "first");
+m.put(new Item("a", 1), "second");
+System.out.println(m + " " + m.size() + " " + m.get(l.get(0)));
+System.out.println(l.get(0).equals(null) + " " + Objects.equals(l.get(0), l.get(1)) + " " + l.get(0).hashCode());
+l.remove(new Item("a", 1));
+System.out.println(l);
+---
+true -1 [ax1, bx2]
+{ax1=second} 1 second
+false false 3008
+[bx2]
+=== a class without equals
+static class P { int v; P(int v) { this.v = v; } }
+main:
+P a = new P(1), b = new P(1), c = a;
+System.out.println((a == b) + " " + a.equals(b) + " " + a.equals(c) + " " + (a == c));
+List<P> l = new ArrayList<>(List.of(a, b));
+System.out.println(l.indexOf(b) + " " + l.remove(b) + " " + l.size());
+---
+false false true true
+1 true 1
+=== comparable objects
+static class Score implements Comparable<Score> {
+    final String who; final int points;
+    Score(String who, int points) { this.who = who; this.points = points; }
+    @Override public int compareTo(Score o) { int c = Integer.compare(o.points, points); return c != 0 ? c : who.compareTo(o.who); }
+}
+main:
+List<Score> s = new ArrayList<>();
+s.add(new Score("ann", 5)); s.add(new Score("bob", 9)); s.add(new Score("cat", 5)); s.add(new Score("dan", 7));
+Collections.sort(s);
+for (Score x : s) System.out.print(x.who + " ");
+System.out.println();
+PriorityQueue<Score> q = new PriorityQueue<>(s);
+PriorityQueue<Integer> n = new PriorityQueue<>((a, b) -> b - a);
+for (int i : new int[]{4, 9, 1, 7}) n.add(i);
+System.out.print(n.poll() + " " + n.poll() + " " + n.size() + " ");
+System.out.println(n.peek());
+s.sort(Comparator.comparingInt((Score x) -> x.points).thenComparing(Comparator.reverseOrder()));
+---
+!J0301
+=== a queue of comparable objects
+static class Job implements Comparable<Job> {
+    final int cost; final String name;
+    Job(int cost, String name) { this.cost = cost; this.name = name; }
+    public int compareTo(Job o) { return cost - o.cost; }
+}
+main:
+Queue<Job> q = new PriorityQueue<>();
+q.add(new Job(5, "five")); q.offer(new Job(2, "two")); q.add(new Job(9, "nine")); q.add(new Job(1, "one"));
+StringBuilder sb = new StringBuilder();
+while (!q.isEmpty()) sb.append(q.poll().name).append(' ');
+System.out.println(sb.toString() + (q.poll() == null));
+Queue<String> plain = new ArrayDeque<>();
+plain.add("x"); plain.add("y");
+System.out.println(plain.poll() + plain.size() + plain.peek());
+---
+one two five nine true
+x1y
+=== an enum in a switch and a map
+enum Op {
+    ADD("+", 1), MUL("*", 2);
+    private final String sign; private final int level;
+    Op(String sign, int level) { this.sign = sign; this.level = level; }
+    String sign() { return sign; }
+    int apply(int a, int b) { switch (this) { case ADD: return a + b; default: return a * b; } }
+    static Op of(char c) { for (Op o : values()) if (o.sign.charAt(0) == c) return o; return null; }
+    boolean tighter(Op o) { return level > o.level; }
+}
+main:
+Op a = Op.of('*'), b = Op.of('+'), none = Op.of('?');
+System.out.println(a + b.sign() + a.apply(6, 7) + b.apply(6, 7) + a.tighter(b) + (none == null) + none);
+System.out.println(a.compareTo(b) + " " + a.equals(Op.MUL) + " " + a.name().length() + " " + Op.valueOf("ADD").ordinal());
+Op[] many = new Op[2];
+many[1] = Op.ADD;
+System.out.println((many[0] == null) + " " + many[1] + " " + Arrays.toString(many));
+System.out.println(Op.valueOf("DIV"));
+---
+MUL+4213truetruenull
+1 true 3 0
+true ADD [null, ADD]
+!stops
+=== hidden fields and static names
+static int size = 3;
+static int size() { return size * 2; }
+static class Box { int size = 7; static int made; int size() { return size + Main.size + Main.size(); } Box grow() { this.size++; size += 2; made++; return this; } }
+static class Wide extends Box { int size = 100; int both() { return size + super.size + ((Box) this).size; } }
+main:
+Wide w = new Wide();
+w.grow().grow();
+System.out.println(w.both() + " " + w.size() + " " + w.size + " " + Box.made + " " + size);
+Box b = w;
+System.out.println(b.size);
+int size = 1;
+size += Main.size;
+System.out.println(size + size());
+---
+126 22 100 2 3
+13
+10
+=== names that Qxide keeps for itself
+static int h(int x) { return x + 1; }
+static int measure(int let) { int fn = let * 2, impl = fn + 1; return impl; }
+static class Task { String match = "m"; int in = 4; int loop() { return in; } }
+static class List2 { int print = 1; }
+main:
+int struct = 5, use = 2, mod = struct % use;
+String fn = "f";
+System.out.println(h(struct) + measure(use) + mod + fn);
+Task t = new Task();
+System.out.println(t.match + t.loop() + new List2().print);
+int len = 3, fill = 4, pick = 5, stop = 6;
+System.out.println(len + fill + pick + stop);
+int PI = 3;
+System.out.println(PI + Math.PI);
+---
+12f
+m41
+18
+6.141592653589793

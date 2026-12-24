@@ -7,9 +7,9 @@ Static fields that are not constants live in one object, `g`, which is passed to
 
 from java_ctors import all_fields, lets_go, nested, steps
 from java_front import walk
-from java_types import UNBOX, VOID, Unported
+from java_types import UNBOX, VOID, Diag, Unported
 from qx_calls import Calls
-from qx_code import FUNCTIONS, POST, TYPES, WORDS, Code, V, fixed, lower_first, made, quote, upper_first
+from qx_code import FUNCTIONS, POST, TYPES, WORDS, Code, V, call, fixed, lower_first, made, quote, upper_first
 from qx_exprs import Exprs
 from qx_stmts import Stmts
 from qx_types import Types, closed
@@ -65,6 +65,53 @@ class Lower(Types, Exprs, Calls, Stmts):
         self.f = Fn(None, self.g)
         self.insts = list(typer.insts.values())
         self.name_all()
+        self.knots, self.early = {}, set()
+        self.insts = self.ordered(self.insts)
+
+    # Order
+
+    def ordered(self, insts):
+        """The classes in an order that Qxide accepts.
+
+        Qxide takes the field `B? b;` only when it has already seen the class `B`. When two classes
+        need each other, one of the fields (a knot) has an empty interface as its type, which can
+        come later.
+        """
+        out, state, names = [], {}, {}
+
+        def visit(i):
+            state[i] = "open"
+            for f in i.fields.values():
+                for q in [q for q in f.q.parts() if q.null]:
+                    c = self.t.insts.get(q.ty)
+                    if q.ty.name in self.t.lib:
+                        self.early.add(self.type_text(q, sure=True).partition("<")[0])
+                    elif c and c.kind in ("class", "record") and c is not i and not f.static:
+                        if c not in state:
+                            visit(c)
+                        elif state[c] == "open" and q is f.q:
+                            names[c] = names.get(c) or self.top("Any" + self.class_names[c.ty], upper=True)
+                            self.knots[f] = names[c]
+                        elif state[c] == "open":
+                            f.node.unported = Diag("J0201", f.node.line, f"`{f.name}` and `{c.ty}` need each other")
+            state[i] = "done"
+            out.append(i)
+
+        for i in insts:
+            if i not in state:
+                visit(i)
+        self.knot_names = names
+        return out
+
+    def untied(self, v, f):
+        """The value of a field; one that is a knot gets its real class back."""
+        if f not in self.knots:
+            return v
+        body = [Code("if v == null", [Code("return null;")]), Code(f"return ({self.type_text(f.q, sure=True)}) v;")]
+        name = self.helper("as", f.q, "{T} {name}(" + self.knots[f] + "? v)", lambda: body)
+        out = call(name, v, calls=v.calls)
+        out.vars, out.safe = v.vars, v.safe
+        return out
 
     # Names
 
@@ -291,13 +338,20 @@ class Lower(Types, Exprs, Calls, Stmts):
         else:
             ifaces = [self.class_names[a.ty] for a in i.above() if a.kind == "interface"]
             ifaces += [self.type_text(q, sure=True) for q in i.lib if q.ty.name != "Comparable"]
+            if i in self.knot_names:
+                ifaces.append(self.knot_names[i])
+                lead.insert(0, Code(f"interface {self.knot_names[i]}", []))
             parent = f" extends {self.class_names[i.parent.ty]}" if i.parent else ""
             head = f"{i.kind if i.kind == 'interface' else 'class'} {name}{parent}"
             head += f" implements {', '.join(ifaces)}" if ifaces and i.kind != "interface" else ""
             body = []
             for f in [f for f in i.fields.values() if not f.static]:
                 self.comments(f.node)
-                body += self.f.out + [Code(f"{self.type_text(f.q)} {self.field_names[f]};", line=f.node.line)]
+                if hasattr(f.node, "unported"):
+                    d = f.node.unported
+                    raise Unported(d.code, d.detail, d.line)
+                kind = f"{self.knots[f]}?" if f in self.knots else self.type_text(f.q)
+                body += self.f.out + [Code(f"{kind} {self.field_names[f]};", line=f.node.line)]
                 self.f.out = []
             shown = [i, *(a for a in i.above() if i.kind == "interface")]
             for m in [m for c in shown for ms in c.methods.values() for m in ms if not m.static]:
