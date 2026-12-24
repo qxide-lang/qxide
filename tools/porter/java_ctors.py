@@ -226,6 +226,58 @@ class Statics:
         return out
 
 
+    def early(self):
+        """The first step of each class that can notice that it runs before `main` and not later."""
+        out = {}
+        for s in self.steps:
+            if s.owner is not self.main and s.owner not in out and any(self.notices(s, s.owner, set())):
+                out[s.owner] = s
+        return out.values()
+
+    def notices(self, s, owner, done):
+        """Whether a step prints or uses the static fields of another class, also through calls."""
+        for n in nodes(s) if isinstance(s, Step) else self.parts(s):
+            m = getattr(n, "method", None)
+            yield getattr(n, "special", "").startswith("print") or self.is_static(n) and n.field.owner is not owner
+            if m and m not in done:
+                done.add(m)
+                yield from self.notices(m, owner, done)
+
+
+def recursive(methods):
+    """The methods that can call themselves, directly or through others."""
+    members, calls = {}, {}
+    for m in methods:
+        members.setdefault(m.root(), []).append(m)
+        inits = m.owner.init_calls if m.ret is None else ()
+        calls.setdefault(m.root(), set()).update(c.root() for c in {*m.calls, *inits})
+    for root in calls:
+        seen, todo = set(), list(calls[root])
+        while todo:
+            c = todo.pop()
+            if c not in seen:
+                seen.add(c)
+                todo += calls.get(c, ())
+        if root in seen:
+            yield from [m for m in members[root] if any(c.root() in seen for c in m.calls)]
+
+
+def warn(typer, statics):
+    """Reports what the whole program shows and no single statement does."""
+    for m in recursive(statics.methods + statics.ctors):
+        typer.report("J0405", f"{m.owner.ty}.{m.name}", m.node.line)
+    for s in statics.early():
+        typer.report("J0408", s.owner.ty, s.node.node.line if s.kind == "init" else s.node.line)
+    used = {ty.name for ty in typer.insts}
+    for c in typer.classes.values():
+        if c.tparams and c.name not in used:
+            typer.report("J0410", c.name, c.node.line)
+    done = {key[0] for key in typer.minsts}
+    for i in typer.insts.values():
+        for n in [n for ns in i.generic.values() for n in ns if id(n) not in done]:
+            typer.report("J0410", f"{i.ty}.{n.name}", n.line)
+
+
 def mark_all(typer, main):
     """Marks what can be null because of the order in which objects and statics are made."""
     for i in list(typer.insts.values()):
@@ -236,4 +288,5 @@ def mark_all(typer, main):
                 m.node.unported = e.diag
     statics = Statics(typer, main)
     mark_nulls(statics.steps, statics.fields, statics.escapes)
+    warn(typer, statics)
     return statics

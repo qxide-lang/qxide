@@ -195,10 +195,11 @@ class Stmts:
             raise Unported("J0202", f"{item.ty} to {own.ty}", s.line)
         s.var, s.item = self.var(s.name, own, "local"), item
         flow(item, own)
-        base = getattr(s.iter, "var", None)
+        base = getattr(s.iter.recv if self.view(s.iter) and s.iter.k == "call" else s.iter, "var", None)
         for n in walk(s.body):
             if n.k == "call" and base and n.recv is not None and n.recv.k == "name" and n.recv.name == base.name:
-                if n.name in CHANGES:
+                # Java allows `put` for a key that the map has.
+                if n.name in CHANGES and n.name != "put":
                     self.report("J0407", base.name, n.line)
         self.forget(s.body)
         s.breaks = s.continues = 0

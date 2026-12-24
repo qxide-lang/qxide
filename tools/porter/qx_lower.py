@@ -68,6 +68,9 @@ class Lower(Types, Exprs, Calls, Stmts):
         self.knots, self.early = {}, set()
         self.insts = self.ordered(self.insts)
 
+    def report(self, code, detail):
+        self.t.report(code, detail, self.line)
+
     # Order
 
     def ordered(self, insts):
