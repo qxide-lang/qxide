@@ -176,6 +176,9 @@ class Lower(Types, Exprs, Calls, Stmts):
                 root = m.root()
                 word = "".join(self.ty_word(p.ty) for p in root.params) if root in crowded else ""
                 word = word or "".join(map(self.ty_word, m.targs))
+                if root in crowded and "private" in root.node.mods:
+                    # Qxide would override it with the method of the same name in a subclass.
+                    word += "In" + self.class_names[root.owner.ty]
                 self.method_names[root] = m.name + word + ("_" if m.name + word in WORDS else "")
         shown = {self.method_names[m.root()] for _, _, m in methods if m.root() in self.method_names and (not m.accessor or self.is_method(m))}
         statics = set()

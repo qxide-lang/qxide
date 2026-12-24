@@ -128,6 +128,11 @@ class Decls:
             f = i.fields[m.name] = Field(m.name, Q(self.ty(m.type, i.cls, i.env)), shared, m, i)
             f.final = "final" in m.mods or i.kind == "interface"
             f.constant = shared and f.final and (prim(f.q.ty) or f.q.ty == STR) and self.fixed(i, f.init)
+            if f.constant and f.q.ty == STR:
+                # Qxide 0.9 does not compute a text at the top level.
+                value = self.constant_text(i, f.init)
+                f.constant = value is not None
+                f.init = N("lit", f.init.line, type="String", value=value) if f.constant else f.init
             i.inits.append(f)
         elif m.k == "init":
             i.inits.append(copy.deepcopy(m))
@@ -158,6 +163,33 @@ class Decls:
             f = self.insts[Ty(c.name)].fields.get(e.name) if c and Ty(c.name) in self.insts else None
             return bool(f and f.constant)
         return False
+
+    def constant_text(self, i, e):
+        """The text of a constant expression, or None if it has numbers that are computed."""
+        if e.k == "paren":
+            return self.constant_text(i, e.expr)
+        if e.k == "lit":
+            if e.type == "char":
+                return chr(e.value)
+            return None if e.type in ("float", "double") else str(e.value).lower() if e.type == "boolean" else str(e.value)
+        if e.k == "binary" and e.op == "+":
+            # `1 + 2 + "a"` adds the numbers first.
+            parts = [self.constant_text(i, x) for x in (e.l, e.r)]
+            return "".join(parts) if None not in parts and any(self.is_text(i, x) for x in (e.l, e.r)) else None
+        f = self.constant_field(i, e)
+        return self.constant_text(f.owner, f.init) if f and f.constant else None
+
+    def is_text(self, i, e):
+        if e.k in ("paren", "binary"):
+            return any(self.is_text(i, x) for x in ([e.expr] if e.k == "paren" else [e.l, e.r]))
+        f = self.constant_field(i, e)
+        return f.q.ty == STR if f else e.k == "lit" and e.type == "String"
+
+    def constant_field(self, i, e):
+        if e.k == "name":
+            return i.fields.get(e.name)
+        c = self.find(e.expr.name, i.cls) if e.k == "select" and e.expr.k == "name" else None
+        return self.insts[Ty(c.name)].fields.get(e.name) if c and c.node and Ty(c.name) in self.insts else None
 
     def method(self, i, node, env, targs=()):
         name, params = getattr(node, "name", "new"), []

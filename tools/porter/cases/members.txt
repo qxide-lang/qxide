@@ -1,0 +1,95 @@
+=== private methods are not overridden
+static class A { private String f() { return "A"; } String g() { return f() + h(); } static String h() { return "a"; } String k = "ka"; String key() { return k; } }
+static class B extends A { String f() { return "B"; } static String h() { return "b"; } String k = "kb"; }
+main:
+B b = new B();
+A a = b;
+System.out.println(b.g() + " " + b.f() + " " + a.k + b.k + a.key() + ((A) b).k);
+---
+Aa B kakbkaka
+=== private methods of the same name in three classes
+static class A { private int f(int x) { return x + 1; } int all(int x) { return f(x); } }
+static class B extends A { private int f(int x) { return x + 10; } int more(int x) { return f(x) + all(x); } }
+static class C extends B { int f(int x) { return x + 100; } int f() { return 7; } }
+main:
+C c = new C();
+System.out.println(c.all(1) + " " + c.more(1) + " " + c.f(1) + " " + c.f());
+---
+2 13 101 7
+=== initializers in the order of the text
+static class A { int a = 1; { a += 2; b = 7; } int b = a; int c; { c = b * 10; } A() { c++; } A(int x) { this(); c += x; } }
+static class S { static int n = 2; static int m = twice(); static { m += n; } static int twice() { return n * 2; } }
+main:
+A x = new A(5);
+System.out.println(x.a + " " + x.b + " " + x.c + " " + S.m);
+---
+3 3 36 6
+=== patterns
+interface Shape { default String name() { return "shape"; } }
+static class Ball implements Shape { int r = 3; public String name() { return "ball"; } }
+static class Box implements Shape { int w = 4; }
+static String tell(Shape s) {
+    if (s instanceof Ball b && b.r > 2) return "ball" + b.r;
+    if (!(s instanceof Box b)) return "other";
+    return "box" + b.w;
+}
+main:
+System.out.println(tell(new Ball()) + " " + tell(new Box()) + " " + tell(null) + " " + new Ball().name() + " " + new Box().name());
+---
+ball3 box4 other ball shape
+=== constants of an interface
+interface Sizes { int SMALL = 3; int BIG = SMALL * 100; String NAME = "n" + SMALL; String LONG = NAME + '-' + BIG + true; }
+static class Use implements Sizes { static final String OWN = "a" + "b"; int both() { return SMALL + BIG; } }
+main:
+System.out.println(new Use().both() + Sizes.NAME + Use.BIG + Use.OWN + Sizes.LONG);
+---
+303n3300abn3-300true
+=== numbers in a switch over characters
+static int kind(char c) {
+    switch (c) {
+        case 'a': case 'e': return 1;
+        case 48: return 2;
+        default: return c > 'm' ? 3 : 4;
+    }
+}
+main:
+System.out.println(kind('a') + "" + kind('e') + kind('0') + kind('z') + kind('b'));
+byte b = (byte) 200;
+short s = (short) 70000;
+System.out.println(b + " " + s + " " + (b & 0xff) + " " + (char) (b & 0x7f) + " " + (b >>> 4) + " " + (byte) (b >> 1));
+---
+11234
+-56 4464 200 H 268435452 -28
+=== a value that is assigned in branches
+static int pick(int n) {
+    final int x;
+    int y;
+    if (n > 3) { x = 1; y = n; } else if (n > 1) { x = 2; y = -n; } else { x = 3; y = 0; }
+    int z = y++ + ++y;
+    return x * 100 + z;
+}
+main:
+System.out.println(pick(5) + " " + pick(2) + " " + pick(0));
+---
+112 198 302
+=== an array that changes during its loop
+main:
+int[] a = {1, 2, 3};
+for (int x : a) { a[2] = 9; System.out.print(x + " "); }
+for (int x : a) { a = new int[]{7, 7, 7}; System.out.print(x + " "); }
+List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+for (int x : l) { l.set(2, 8); System.out.print(x + " "); }
+System.out.println(a[0]);
+---
+1 2 9 1 2 9 1 2 8 7
+=== text in loops and conditions
+main:
+String s = "";
+for (char c = 'a'; c <= 'e'; c += 2) s += c;
+for (int i = 0; i < 3; i++) s += i + 1;
+s += 'x' + 1;
+s += (char) ('x' + 1);
+s = 1 + 2 + s + 1 + 2;
+System.out.println(s + 1.0f + 2.5 + null + true + 'c' + 10L);
+---
+3ace123121y121.02.5nulltruec10
