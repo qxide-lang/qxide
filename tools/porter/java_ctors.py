@@ -59,10 +59,10 @@ def own_field(n):
 
 def lets_go(s):
     """Whether a step uses `this` for more than its fields, so that the object must exist."""
+    fields = {id(c) for n in nodes(s) if n.k == "select" and getattr(n, "field", None) for c in n.nodes()}
     for n in nodes(s):
-        for c in n.nodes():
-            if c.k == "this" and not (n.k == "select" and getattr(n, "field", None)):
-                return True
+        if n.k == "this" and id(n) not in fields:
+            return True
         if n.k == "return":
             return True
         m = getattr(n, "method", None)

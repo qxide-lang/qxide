@@ -76,6 +76,13 @@ for (int a = 0; a < 5; a++) {
 System.out.println("end");
 ---
 00 01 end
+=== an object that holds itself
+static class Ring { Ring next = this; int v = 4; }
+main:
+Ring r = new Ring();
+System.out.println(r.next.next.v + " " + (r.next == r));
+---
+4 true
 === a field that is used before a constructor sets it
 static class Part { int v = 3; }
 static class Whole {
