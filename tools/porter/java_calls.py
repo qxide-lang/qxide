@@ -4,11 +4,11 @@ import re
 
 from java_front import N
 from java_types import (
-    BOOL, BOX, INT, NULL, STR, UNBOX, VOID, Q, Ty, Unported, array, make_q, open_vars, poly, prim, same, subst,
+    BOOL, BOX, INT, NULL, STR, UNBOX, VOID, Mark, Q, Ty, Unported, array, make_q, open_vars, poly, prim, same, subst, tvar,
 )
 
 # What a program can do with a live view of a collection when Qxide has a copy.
-READS = ("size", "isEmpty", "contains", "get", "indexOf", "lastIndexOf", "getFirst", "getLast", "subList", "forEach")
+READS = ("size", "isEmpty", "contains", "containsAll", "get", "indexOf", "lastIndexOf", "getFirst", "getLast", "subList", "forEach")
 MAP_VIEWS = ("keySet", "values", "entrySet")
 
 
@@ -70,12 +70,13 @@ class Calls:
         if e.k == "lambda":
             return self.arity(ty) == len(e.names)
         if e.k == "method_ref":
-            return self.arity(ty) is not None
+            n, forms = self.arity(ty), self.ref_forms(e)
+            return n is not None and (not forms or n in [k for k, _ in forms])
         if e.k == "new" and poly(e):
             c = self.find(e.type.name, self.i.cls)
             return ty.name[0] == "'" or (c is not None and ty.name in self.super_names(c))
         if e.k == "call" and poly(e):
-            return ty.name in (e.waits, "'" + ty.name[1:])
+            return bool(tvar(ty)) or e.waits in self.lib and ty.name in self.super_names(self.lib[e.waits])
         return poly(e) or self.matches(e.q.ty, ty, box)
 
     def early(self, args):
@@ -155,9 +156,9 @@ class Calls:
         if p.name[0] == "'":
             if prim(a) and not raw:
                 a = Ty(BOX[a.name])
-            old = bind.get(p.name[1:])
+            old = bind.get(tvar(p))
             if old is None or (old != a and self.sub(old, a)):
-                bind[p.name[1:]] = a
+                bind[tvar(p)] = a
             elif old != a and not self.sub(a, old):
                 raise Unported("J0202", f"{old} and {a} for one type parameter", line)
         elif p.name == "[]" and a.name == "[]":
@@ -174,16 +175,18 @@ class Calls:
         if want is not None and ret is not None and ret.name == want.ty.name:
             # `List<Shape> l = List.of(new Square())`: the place decides before the arguments do.
             for x, y in zip(ret.args, want.ty.args):
-                if x.name[0] == "'":
-                    bind[x.name[1:]] = y
+                if tvar(x):
+                    bind[tvar(x)] = y
         for t, a in zip(types, args):
             if not poly(a):
                 self.unify(t, a.q.ty, bind, line)
         for t, a in zip(types, args):
             if a.k in ("lambda", "method_ref") and t.name in self.lib and self.arity(t) is not None:
-                self.expand_ref(a, self.arity(t))
                 c = self.lib[t.name]
                 sig, env = self.lib_abstract(c), dict(zip(c.tparams, t.args))
+                for p, known in zip(sig.params, self.known_params(a, len(sig.params))):
+                    self.unify(subst(p, env), known, bind, line)
+                self.expand_ref(a, self.arity(t))
                 params = [subst(subst(p, env), bind) for p in sig.params]
                 result = subst(sig.ret, env)
                 if open_vars(subst(result, bind)) and not any(open_vars(p) for p in params):
@@ -220,7 +223,11 @@ class Calls:
             bind = self.infer(m.tparams, types, m.ret, args, want, e.line)
             env ={**env, **{k: Q(v) for k, v in bind.items()}}
         e.sig, e.sig_env = m, env
-        self.pass_args(e, args, [make_q(p, env) for p in m.params], many)
+        params = [make_q(p, env) for p in m.params]
+        for p, q in zip(m.params, params):
+            if q.n and not tvar(p):
+                q.n = Mark(firm=True)
+        self.pass_args(e, args, params, many)
         q = make_q(m.ret, env) if m.ret else None
         if q and "opt" in m.flags:
             out = Q(Ty(BOX.get(q.ty.name, q.ty.name), q.ty.args), q.args)
@@ -464,6 +471,15 @@ class Calls:
         for a in e.args:
             if not poly(a):
                 self.x(a)
+        for m in c.methods.get("new", []) if c.node is None else []:
+            # `new HashMap<>(other)`
+            if len(m.params) == len(e.args) and not any(poly(a) for a in e.args):
+                bind = {}
+                for p, a in zip(m.params, e.args):
+                    if self.matches(a.q.ty, p, False):
+                        self.unify(p, a.q.ty, bind, e.line)
+                if set(bind) == set(c.tparams):
+                    return Ty(ty.name, [bind[v] for v in c.tparams])
         if c.node is not None:
             env = {v: Ty("'" + v) for v in c.tparams}
             for m in c.node.members:
@@ -487,6 +503,23 @@ class Calls:
         return want.sure()
 
     x_method_ref = x_lambda
+
+    def known_params(self, e, count):
+        """The types that `(Score x) -> …` or `Score::points` says its parameters have."""
+        if e.k == "lambda":
+            return [self.ty(t, self.i.cls, self.env()) for t in getattr(e, "types", None) or []]
+        c = self.type_of(e.expr) if e.expr.k in ("name", "select", "type_name") else None
+        if c and c.node and not c.tparams and (count, "object") in self.ref_forms(e):
+            return [Ty(c.name)]
+        return []
+
+    def ref_forms(self, e):
+        """How many arguments `A::b` can take, and what the first one is: the `object`, or an `argument`."""
+        c = self.type_of(e.expr) if e.expr.k in ("name", "select", "type_name") else None
+        if e.name == "new" or c is None or c.node is None:
+            return None
+        own = [m for m in c.node.members if m.k == "method" and m.name == e.name]
+        return {(len(m.params) + (o == "object"), o) for m in own for o in ["argument" if "static" in m.mods else "object"]}
 
     def expand_ref(self, e, count):
         """Turns `A::b` into the lambda it stands for."""

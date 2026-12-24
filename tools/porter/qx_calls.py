@@ -2,11 +2,11 @@
 
 import re
 
-from java_types import Q, Unported
+from java_types import Q, Unported, make_q
 from qx_code import ADD, BITAND, CMP, POST, UNARY, Code, V, call, fixed, made, quote, text
 from qx_exprs import bare
 
-PART = re.compile(r"\{(?:(\d)(:text|!)?|(\w+):(\w+)(?::(\d))?|(\w+))\}")
+PART = re.compile(r"\{(?:(\d)(:text|:items|!)?|(\w+):(\w+)(?::(\d))?|(\w+))\}")
 FORMAT = re.compile(r"%(\d+\$)?([-#+ 0,(]*)(\d+)?(?:\.(\d+))?([a-zA-Z%])")
 # Library classes and methods that only compute.
 PURE = ("Math", "Integer", "Long", "Double", "Float", "Short", "Byte", "Boolean", "Character", "String")
@@ -89,22 +89,24 @@ class Calls:
         if m.text is None:
             # The method of an interface such as Function, which the runtime has under the same name.
             return call(f"{first.at(POST)}.{m.name}", *vals[1:], calls=True)
-        uses = [int(p[1]) for p in PART.finditer(m.text) if p[1]]
-        uses += [int(p[5]) for p in PART.finditer(m.text) if p[5]]
+        nulls = bool(m.nulls) and e.sig_env[re.search(r"\{isNull:(\w+)\}", m.nulls)[1]].null
+        form = m.nulls if nulls else m.text
+        uses = [int(p[1]) for p in PART.finditer(form) if p[1]]
+        uses += [int(p[5]) for p in PART.finditer(form) if p[5]]
         for k, v in enumerate(vals):
             if v and (uses.count(k) > 1 and (v.calls or len(v.text) > 30) or v.calls and uses != sorted(uses)):
                 vals[k] = self.keep(v)
-        out = "".join(self.fill_in(m, e, vals))
+        out = "".join(self.fill_in(form, e, vals))
         self.f.inside -= generic
         pure = m.owner.name in PURE or m.name in QUIET
         parts = [v for v in vals if v]
-        v = made(out, template_level(m.text, parts), *parts, safe=False, still=False, calls=not pure)
+        v = made(out, template_level(form, parts), *parts, safe=False, still=False, calls=not pure)
         if m.owner.name == "Math" and "floor" not in m.name:
             v.safe = all(p.safe for p in parts)
         if m.text in ("{0}", "{1}") and len(parts) == 1:
             v = parts[0]
-        if "opt" in m.flags:
-            return self.from_option(v, e.q)
+        if "opt" in m.flags and not nulls:
+            return self.from_option(v, e.q, make_q(m.ret, e.sig_env))
         if m.ret and m.ret.name == "char":
             has, wants = "code" in m.flags, "code" in e.q.k.flags
             return v if has == wants else call("charCode" if wants else "charText", v, calls=v.calls)
@@ -124,13 +126,13 @@ class Calls:
         self.add(f"{kind} {name} = {v.text};")
         return fixed(name)
 
-    def fill_in(self, m, e, vals):
+    def fill_in(self, form, e, vals):
         """The pieces of the Qxide text of a library call."""
-        at = 0
-        for p in PART.finditer(m.text):
-            yield m.text[at : p.start()]
+        m, at = e.sig, 0
+        for p in PART.finditer(form):
+            yield form[at : p.start()]
             at = p.end()
-            alone = (p.start() == 0 or m.text[: p.start()].endswith(("(", ", "))) and m.text[at : at + 1] in ("", ",", ")")
+            alone = (p.start() == 0 or form[: p.start()].endswith(("(", ", "))) and form[at : at + 1] in ("", ",", ")")
             if p[1]:
                 v, node = vals[int(p[1])], e.args[int(p[1]) - 1] if p[1] != "0" and int(p[1]) <= len(e.args) else e.recv
                 param = str(m.params[int(p[1]) - 1] if p[1] != "0" else e.recv.q.ty)
@@ -140,13 +142,24 @@ class Calls:
                     v = call("charTexts", v)
                 if p[2] == "!":
                     v = self.solid(v, node.q)
+                if p[2] == ":items":
+                    v = self.listed(v, node.q, node.to)
                 yield v.text if alone else v.at(POST)
             elif p[3]:
                 q = e.sig_env[p[4]]
                 yield self.behavior(p[3], q, vals[int(p[5])] if p[5] else None)
             else:
                 yield self.type_text(e.sig_env[p[6]])
-        yield m.text[at:]
+        yield form[at:]
+
+    def listed(self, v, q, to):
+        """A collection as a List whose elements have the type that the library method wants."""
+        v = fixed(self.items(v.at(POST), q)) if self.items("", q) else v
+        a, b = q.args[0], to.args[0]
+        if self.type_text(a) == self.type_text(b):
+            return v
+        kind = f"Function<{self.type_text(a)}, {self.type_text(b)}>"
+        return call("eachAs", v, self.typed(V(f"x -> {self.fit(V('x'), a, b).text}"), kind))
 
     def char_as(self, v, node, as_text):
         """A character as a String or as its code."""
@@ -168,6 +181,10 @@ class Calls:
             if not zero:
                 raise Unported("J0201", f"a new array of `{q.ty}` with empty places", self.line)
             return zero.text
+        if word == "null":
+            return self.null_text(q)
+        if word == "isNull":
+            return self.function_value(f"x -> {self.is_null(x, q).text}", "Predicate", q)
         if word == "order":
             return self.function_value(self.order(q), "Comparator", q)
         if word == "text":
@@ -184,8 +201,10 @@ class Calls:
         names = [a if isinstance(a, str) else self.type_text(a) for a in args]
         return self.typed(fixed(code), f"{kind}<{', '.join(names)}>").text
 
-    def from_option(self, v, q):
-        """The result of a Qxide method that returns an `Option`, as the reference Java returns."""
+    def from_option(self, v, q, item):
+        """The result of a Qxide method that returns an `Option` of an `item`, as the reference Java returns."""
+        if item.null:
+            return call("orElse", v, fixed(self.null_text(item, sure=False)), calls=v.calls)
         inner = q.sure()
         if self.optional(q):
             return v

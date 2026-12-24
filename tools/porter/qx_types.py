@@ -4,6 +4,8 @@ A `char` is the String of one character, or its code (an `int`) when the program
 A boxed number or an enum that can be null is an `Option`; other references that can be null get `?`.
 """
 
+import re
+
 from java_types import NULL, STR, UNBOX, VOID, Q, Ty, Unported, prim, widens
 from qx_code import ADD, CMP, POST, UNARY, Code, V, call, ends, fixed, made, quote, text
 
@@ -88,11 +90,18 @@ class Types:
     def some(self, v):
         return made(f"Option.Some({v.text})", POST, v)
 
+    def null_text(self, q, sure=None):
+        """Java's null; in a generic call Qxide does not find the type of `Option.None` by itself."""
+        if not self.optional(q):
+            return "null"
+        sure = not self.f.inside if sure is None else sure
+        return "Option.None" if sure else f"Option<{self.type_text(q, sure=True)}>.None"
+
     def solid(self, v, q):
         """A value where Java throws when it is null."""
         if not q.null:
             return v
-        if v.text in ("null", "Option.None"):
+        if v.text == "null" or re.fullmatch(r"Option(<.*>)?\.None", v.text):
             # A field that a constructor has not set yet. Qxide needs to know the type of the null.
             name = self.fresh("none")
             self.add(f"{self.type_text(q)} {name} = {v.text};")
@@ -109,7 +118,7 @@ class Types:
         if a is b or VOID in (a.ty, b.ty):
             return v
         if a.ty == NULL:
-            return fixed("Option.None" if self.optional(b) else "null")
+            return fixed(self.null_text(b))
         x, y = self.plain(a), self.plain(b)
         if prim(Ty(x)) and prim(Ty(y)):
             if a.null and b.null and x == y:
@@ -326,7 +335,7 @@ class Types:
 
     def keys(self, q):
         """The object that gives a map the hash codes and the equality of its keys."""
-        name = "String" if q.ty == STR else self.type_text(q)
+        name = self.type_text(q)
         if name in KEYS:
             return f"new {KEYS[name]}()"
         if ("keys", name) not in self.helpers:

@@ -706,7 +706,7 @@ class Parser:
         return lhs
 
     def lambda_(self):
-        line, names = self.t.line, []
+        line, names, types = self.t.line, [], []
         if self.t.kind == "id":
             names.append(self.ident())
         else:
@@ -716,14 +716,15 @@ class Parser:
                 if self.t.kind == "id" and self.peek(1).text in (",", ")"):
                     names.append(self.ident())
                 else:
-                    self.type()
+                    types.append(self.type())
                     names.append(self.ident())
                 if not self.eat(","):
                     break
             self.expect(")")
         self.expect("->")
         body = self.block() if self.at("{") else self.expr()
-        return N("lambda", line, names=names, body=body)
+        types = types if types and types[0].name != "var" else []
+        return N("lambda", line, names=names, types=types, body=body)
 
     def ternary(self):
         cond = self.binary(0)

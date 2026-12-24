@@ -45,6 +45,9 @@ class Exprs:
         if a.name in self.classes and b.name in self.classes:
             return any(x.ty == b for x in self.inst(a).above())
         x = self.up(Q(a), b.name) if "[]" not in (a.name, b.name) else None
+        if x and b.name == "Collection":
+            # The library only reads these: `Collection<? extends E>` in Java.
+            return self.sub(x.ty.args[0], b.args[0])
         return x is not None and x.ty == b
 
     def fits(self, a, b, box=True):

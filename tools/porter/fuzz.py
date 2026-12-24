@@ -22,6 +22,7 @@ from fuzz_java import (
     Arm, Assign, Binary, Bump, Call, Cast, Choice, Do, Each, Field, If, Index, Jump, Leave, Let, Lib, Lit, Loop, Method, Name,
     Pick, Print, Program, Switch, TooLong, Unary, convert, promote, show, widens,
 )
+from fuzz_lists import ListMaker, Op
 from fuzz_objects import Block, Class, ObjectMaker, Send, Slot
 
 WHOLE = ["byte", "short", "char", "int", "long"]
@@ -538,7 +539,7 @@ def simpler(x, key, v):
                     yield e
         if not isinstance(v, (Lit, Name)) and v.t in SAMPLES:
             yield Lit(v.t, SAMPLES[v.t][1])
-    elif isinstance(v, Arm):
+    elif isinstance(v, (Arm, Op)):
         yield []
 
 
@@ -573,7 +574,7 @@ def main():
     a.add_argument("--java", help="the java program, to check the model")
     a.add_argument("--engine", default="ast", choices=["ast", "ir", "jit"])
     a.add_argument("--seeds", default="0:100", help="FIRST:END")
-    a.add_argument("--objects", action="store_true", help="programs about classes instead of values and jumps")
+    a.add_argument("--kind", default="values", choices=["values", "objects", "lists"], help="what the programs are about")
     a.add_argument("--stop", type=int, default=3, help="stop after this many different failures")
     a.add_argument("--seconds", type=float, default=50, help="stop after this time, with a third of it for each failure")
     a = a.parse_args()
@@ -585,7 +586,7 @@ def main():
     for seed in range(first, last):
         if time.monotonic() > end:
             break
-        p = (ObjectMaker if a.objects else Maker)(seed).program()
+        p = {"values": Maker, "objects": ObjectMaker, "lists": ListMaker}[a.kind](seed).program()
         if expected(p) is None:
             continue
         ran += 1

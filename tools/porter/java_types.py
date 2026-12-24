@@ -87,16 +87,16 @@ def widens(a, b):
 
 
 class Mark:
-    """Whether a null can be here; `out` are the places it goes on to."""
+    """Whether a null can be here; `out` are the places it goes on to. Java throws for a null in a `firm` place."""
 
-    def __init__(self):
-        self.null, self.out = False, []
+    def __init__(self, firm=False):
+        self.null, self.out, self.firm = False, [], firm
 
     def set(self):
         todo = [self]
         while todo:
             m = todo.pop()
-            if not m.null:
+            if not m.null and not m.firm:
                 m.null = True
                 todo += m.out
 
@@ -188,7 +188,7 @@ class Method:
         self.static, self.varargs, self.vars = static, varargs, []
         self.body = copy.deepcopy(node.body) if node is not None and node.body else None
         self.calls, self.uses_statics, self.targs, self.family = set(), False, (), None
-        self.text, self.flags, self.tparams, self.copied = None, (), (), False
+        self.text, self.nulls, self.flags, self.tparams, self.copied = None, "", (), (), False
 
     def root(self):
         m = self
@@ -244,7 +244,7 @@ class Inst:
 
 def read_library(path=Path(__file__).with_name("java_lib.txt")):
     classes, now = {}, None
-    ty = r"[\w.]+(?:<[^()]*?>)?(?:\[\])*"
+    ty = r"[\w.]+\??(?:<[^()]*?>)?(?:\[\])*"
 
     def types(text, tvars):
         out, depth, part = [], 0, ""
@@ -262,7 +262,7 @@ def read_library(path=Path(__file__).with_name("java_lib.txt")):
         if text.endswith("[]"):
             return array(one(text[:-2], tvars))
         name, _, args = text.partition("<")
-        return Ty("'" + name if name in tvars else name, types(args[:-1], tvars) if args else ())
+        return Ty("'" + name if name.rstrip("?") in tvars else name, types(args[:-1], tvars) if args else ())
 
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line or line.startswith("#"):
@@ -286,15 +286,21 @@ def read_library(path=Path(__file__).with_name("java_lib.txt")):
         varargs = m[4].endswith("...")
         params = types(m[4].replace("...", "[]"), tvars)
         out = Method(m[3], params, one(m[2], tvars) if m[2] else None, now, static=m[1] == "static ", varargs=varargs)
-        out.text, out.flags, out.tparams = m[7], (m[6] or "",), own
+        out.text, _, out.nulls = m[7].partition(" | ") if m[7] else (m[7], "", "")
+        out.flags, out.tparams = (m[6] or "",), own
         out.abstract = m[1] == "abstract "
         now.methods.setdefault(m[3], []).append(out)
     return classes
 
 
+def tvar(ty):
+    """The type variable that a type is, without the `?` of a variable that can be null, or None."""
+    return ty.name[1:].rstrip("?") if ty.name[0] == "'" else None
+
+
 def subst(ty, env):
     if ty.name[0] == "'":
-        return env.get(ty.name[1:], ty)
+        return env.get(tvar(ty), ty)
     return Ty(ty.name, [subst(a, env) for a in ty.args]) if ty.args else ty
 
 
@@ -305,7 +311,17 @@ def open_vars(ty):
 def make_q(ty, env):
     """The marks of a library type, sharing those of the type arguments in `env`."""
     if ty.name[0] == "'":
-        return env[ty.name[1:]]
+        q = env[tvar(ty)]
+        if ty.name[-1] != "?":
+            return q
+        if q.ty.name not in UNBOX:
+            q.n.set()
+            return q
+        # A number that can be missing here does not make those in the map an `Option`.
+        out = Q(q.ty, q.args)
+        out.k = q.k
+        out.n.set()
+        return out
     args = [make_q(a, env) for a in ty.args]
     return Q(Ty(ty.name, [a.ty for a in args]), args)
 

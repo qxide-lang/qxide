@@ -42,6 +42,8 @@ false false true true
 static class Score implements Comparable<Score> {
     final String who; final int points;
     Score(String who, int points) { this.who = who; this.points = points; }
+    int points() { return points; }
+    String who() { return who; }
     @Override public int compareTo(Score o) { int c = Integer.compare(o.points, points); return c != 0 ? c : who.compareTo(o.who); }
 }
 main:
@@ -49,15 +51,25 @@ List<Score> s = new ArrayList<>();
 s.add(new Score("ann", 5)); s.add(new Score("bob", 9)); s.add(new Score("cat", 5)); s.add(new Score("dan", 7));
 Collections.sort(s);
 for (Score x : s) System.out.print(x.who + " ");
-System.out.println();
+System.out.println(".");
 PriorityQueue<Score> q = new PriorityQueue<>(s);
 PriorityQueue<Integer> n = new PriorityQueue<>((a, b) -> b - a);
 for (int i : new int[]{4, 9, 1, 7}) n.add(i);
 System.out.print(n.poll() + " " + n.poll() + " " + n.size() + " ");
 System.out.println(n.peek());
+System.out.println(q.size() + " " + q.poll().who + " " + q.poll().who);
 s.sort(Comparator.comparingInt((Score x) -> x.points).thenComparing(Comparator.reverseOrder()));
+for (Score x : s) System.out.print(x.who + " ");
+s.sort(Comparator.comparing(Score::points).reversed().thenComparing(Score::who));
+for (Score x : s) System.out.print(x.who + " ");
+s.sort(Comparator.comparing((Score x) -> x.who.charAt(1)).thenComparing(x -> x.points, Comparator.reverseOrder()));
+for (Score x : s) System.out.print(x.who + " ");
+System.out.println(".");
 ---
-!J0301
+bob dan ann cat .
+9 7 2 4
+4 bob dan
+cat ann dan bob bob dan ann cat dan cat ann bob .
 === a queue of comparable objects
 static class Job implements Comparable<Job> {
     final int cost; final String name;

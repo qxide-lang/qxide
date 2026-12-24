@@ -7,7 +7,9 @@
 #
 # In TEXT, {0} is the receiver and {1}... the arguments; {1:text} is a character as a String;
 # {E} is the Qxide type of a type parameter; {keys:K}, {text:E}, {same:E}, {hash:E} and {order:E}
-# are the Java behavior of that type as an object or a lambda.
+# are the Java behavior of that type as an object or a lambda; {1:items} is a collection as a List.
+# `V?` is a V that can be null. After ` | ` comes the text for a V that can always be null, with
+# {isNull:V} and {null:V}. A `Collection` parameter takes every collection, and is only read.
 # FLAGS: code   the result is the code of a character, not a String of one character
 #        plain  the last argument is a regular expression; only plain text is ported
 #        opt    Qxide returns an Option; Java returns null when there is no value
@@ -255,20 +257,29 @@ boolean remove(E) = removeFirstWhere({0}, {same:E:1})
 boolean contains(E) = indexWhere({0}, {same:E:1}) >= 0
 int indexOf(E) = indexWhere({0}, {same:E:1})
 int lastIndexOf(E) = lastIndexWhere({0}, {same:E:1})
-boolean addAll(List<E>) = addAll({0}, {1})
-boolean addAll(Set<E>) = addAll({0}, {1}.items())
+boolean addAll(Collection<E>) = addAll({0}, {1:items})
+boolean addAll(int, Collection<E>) = insertAll({0}, {1}, {2:items})
+void addFirst(E) = {0}.insert(0, {1})
+void addLast(E) = {0}.add({1})
+E removeFirst() = {0}.removeAt(0)
+boolean containsAll(Set<E>) = hasAll({1}, {0})
+boolean containsAll(Collection<E>) = containsAll({0}, {1:items}, {same2:E})
+boolean removeAll(Set<E>) = removeFound({0}, {1}, true)
+boolean removeAll(Collection<E>) = removeListed({0}, {1:items}, {same2:E}, true)
+boolean retainAll(Set<E>) = removeFound({0}, {1}, false)
+boolean retainAll(Collection<E>) = removeListed({0}, {1:items}, {same2:E}, false)
 boolean removeIf(Predicate<E>) = removeIf({0}, {1})
+void replaceAll(UnaryOperator<E>) = replaceEach({0}, {1})
 void forEach(Consumer<E>) = forEachItem({0}, {1})
 void sort(Comparator<E>) = sortList({0}, {1})
+void sort(null) = sortList({0}, {order:E})
 List<E> subList(int, int) [view] = sublist({0}, {1}, {2})
 static List<T> of(T...) <T> = listOf({1})
-static List<T> copyOf(List<T>) <T> = copyList({1})
+static List<T> copyOf(Collection<T>) <T> = copyList({1:items})
 class ArrayList<E> : List<E>
 new() = new List<{E}>()
 new(int) = new List<{E}>()
-new(List<E>) = copyList({1})
-new(Set<E>) = {1}.items()
-new(Deque<E>) = {1}.items()
+new(Collection<E>) = copyList({1:items})
 void ensureCapacity(int) =
 void trimToSize() =
 
@@ -276,15 +287,25 @@ interface Set<E> : Collection<E>
 boolean add(E) = {0}.add({1})
 boolean contains(E) = {0}.contains({1})
 boolean remove(E) = {0}.remove({1})
-boolean addAll(List<E>) = {0}.addAll({1})
-boolean addAll(Set<E>) = {0}.addAll({1}.items())
+boolean addAll(Collection<E>) = {0}.addAll({1:items})
+boolean containsAll(Collection<E>) = {0}.containsAll({1:items})
+boolean removeAll(Collection<E>) = {0}.removeAll({1:items})
+boolean retainAll(Set<E>) = {0}.retainAll({1})
+boolean retainAll(Collection<E>) = {0}.retainAll(setFrom({keys:E}, false, {1:items}))
+boolean removeIf(Predicate<E>) = {0}.map.removeKeys({1})
 void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
+static Set<T> of(T...) <T> [order] = setFrom({keys:T}, true, listOf({1}))
+static Set<T> copyOf(Collection<T>) <T> [order] = setFrom({keys:T}, true, {1:items})
 class HashSet<E> : Set<E>
-new() = new HashSet<{E}>(new HashMap({keys:E}, false, 16, 0, new List(), null, null))
+new() = new HashSet<{E}>(new HashMap({keys:E}, false, 0, 0, new List(), null, null))
 new(int) = new HashSet<{E}>(new HashMap({keys:E}, false, tableSize({1}), 0, new List(), null, null))
+new(Collection<E>) = setFrom({keys:E}, false, {1:items})
 class LinkedHashSet<E> : Set<E>
-new() = new HashSet<{E}>(new HashMap({keys:E}, true, 16, 0, new List(), null, null))
+new() = new HashSet<{E}>(new HashMap({keys:E}, true, 0, 0, new List(), null, null))
+new(int) = new HashSet<{E}>(new HashMap({keys:E}, true, 0, 0, new List(), null, null))
+new(Collection<E>) = setFrom({keys:E}, true, {1:items})
 
+# The methods that treat a null value like a missing key have a second text for values that can be null.
 interface Map<K, V> : Object
 int size() = {0}.size()
 boolean isEmpty() = {0}.isEmpty()
@@ -293,19 +314,30 @@ V get(K) [opt] = {0}.get({1})
 V getOrDefault(K, V) = {0}.getOrDefault({1}, {2})
 V put(K, V) [opt] = {0}.put({1}, {2})
 V remove(K) [opt] = {0}.remove({1})
+boolean remove(K, V) = {0}.removeEqual({1}, {same:V:2})
 boolean containsKey(K) = {0}.containsKey({1})
-V computeIfAbsent(K, Function<K, V>) = {0}.computeIfAbsent({1}, {2})
-V merge(K, V, BinaryOperator<V>) = {0}.merge({1}, {2}, {3})
+boolean containsValue(V) = indexWhere({0}.values(), {same:V:1}) >= 0
+V replace(K, V) [opt] = {0}.replace({1}, {2})
+boolean replace(K, V, V) = {0}.replaceEqual({1}, {same:V:2}, {3})
+void replaceAll(BiFunction<K, V, V>) = {0}.replaceAll({1})
+V putIfAbsent(K, V) [opt] = {0}.putIfAbsent({1}, {2}) | putIfNull({0}, {1}, {2}, {null:V}, {isNull:V})
+V computeIfAbsent(K, Function<K, V>) = {0}.computeIfAbsent({1}, {2}) | computeIfNull({0}, {1}, {2}, {isNull:V})
+V? computeIfPresent(K, BiFunction<K, V, V?>) = {0}.computeIfPresent({1}, {2}) | computeUnlessNull({0}, {1}, {2}, {null:V}, {isNull:V})
+V? compute(K, BiFunction<K, V?, V?>) = {0}.compute({1}, {2}) | computeOrNull({0}, {1}, {2}, {null:V}, {isNull:V})
+V merge(K, V, BiFunction<V, V, V>) = {0}.merge({1}, {2}, {3}) | mergeOrNull({0}, {1}, {2}, {3}, {isNull:V})
 void forEach(BiConsumer<K, V>) = {0}.forEach({1})
 void putAll(Map<K, V>) = {0}.putAll({1})
 List<K> keySet() [view] = {0}.keySet()
 List<V> values() [view] = {0}.values()
 List<Map.Entry<K, V>> entrySet() [view] = {0}.entrySet()
 class HashMap<K, V> : Map<K, V>
-new() = new HashMap<{K}, {V}>({keys:K}, false, 16, 0, new List(), null, null)
+new() = new HashMap<{K}, {V}>({keys:K}, false, 0, 0, new List(), null, null)
 new(int) = new HashMap<{K}, {V}>({keys:K}, false, tableSize({1}), 0, new List(), null, null)
+new(Map<K, V>) = {1}.copy(false)
 class LinkedHashMap<K, V> : Map<K, V>
-new() = new HashMap<{K}, {V}>({keys:K}, true, 16, 0, new List(), null, null)
+new() = new HashMap<{K}, {V}>({keys:K}, true, 0, 0, new List(), null, null)
+new(int) = new HashMap<{K}, {V}>({keys:K}, true, 0, 0, new List(), null, null)
+new(Map<K, V>) = {1}.copy(true)
 interface Map.Entry<K, V> : Object
 K getKey() = {0}.key
 V getValue() = {0}.value
@@ -316,7 +348,13 @@ boolean add(E) = {0}.add({1})
 boolean offer(E) = {0}.add({1})
 E poll() [opt] = {0}.poll()
 E peek() [opt] = {0}.peek()
+E element() = unboxed({0}.peek())
 E remove() = unboxed({0}.poll())
+boolean remove(E) = {0}.removeOne({same:E:1})
+boolean contains(E) = indexWhere({0}.items(), {same:E:1}) >= 0
+boolean addAll(Collection<E>) = {0}.addAll({1:items})
+boolean removeIf(Predicate<E>) = {0}.removeIf({1})
+void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
 interface Deque<E> : Queue<E>
 void push(E) = {0}.addFirst({1})
 void addFirst(E) = {0}.addFirst({1})
@@ -328,12 +366,21 @@ E pollFirst() [opt] = {0}.poll()
 E pollLast() [opt] = {0}.pollLast()
 E peekFirst() [opt] = {0}.peek()
 E peekLast() [opt] = {0}.peekLast()
+boolean offerFirst(E) = {0}.addFirst({1})
+boolean offerLast(E) = {0}.add({1})
+E getFirst() = unboxed({0}.peek())
+E getLast() = unboxed({0}.peekLast())
 class ArrayDeque<E> : Deque<E>
 new() = new ArrayDeque<{E}>(new List(), new List(), 0)
 new(int) = new ArrayDeque<{E}>(new List(), new List(), 0)
+new(Collection<E>) = dequeOf({1:items})
 class PriorityQueue<E> : Queue<E>
 new() = new PriorityQueue<{E}>({order:E}, new List())
+new(int) = new PriorityQueue<{E}>({order:E}, new List())
 new(Comparator<E>) = new PriorityQueue<{E}>({1}, new List())
+new(int, Comparator<E>) = new PriorityQueue<{E}>({2}, new List())
+new(PriorityQueue<E>) = new PriorityQueue<{E}>({1}.order, {1}.items())
+new(Collection<E>) = heapOf({order:E}, {1:items})
 
 class Collections
 static void sort(List<T>) <T> = sortList({1}, {order:T})
@@ -414,5 +461,10 @@ static Comparator<T> comparing(Function<T, U>) <T, U> = comparingBy({1}, {order:
 static Comparator<T> naturalOrder() <T> = {order:T}
 static Comparator<T> reverseOrder() <T> = reversed({order:T})
 Comparator<T> reversed() = reversed({0})
+static Comparator<T> comparing(Function<T, U>, Comparator<U>) <T, U> = comparingBy({1}, {2})
 Comparator<T> thenComparing(Comparator<T>) = thenComparing({0}, {1})
+Comparator<T> thenComparing(Function<T, U>) <U> = thenComparing({0}, comparingBy({1}, {order:U}))
+Comparator<T> thenComparing(Function<T, U>, Comparator<U>) <U> = thenComparing({0}, comparingBy({1}, {2}))
+Comparator<T> thenComparingDouble(ToDoubleFunction<T>) = thenComparing({0}, comparingDouble({1}))
+Comparator<T> thenComparingLong(ToLongFunction<T>) = thenComparing({0}, comparingLong({1}))
 Comparator<T> thenComparingInt(ToIntFunction<T>) = thenComparing({0}, comparingInt({1}))
