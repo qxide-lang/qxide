@@ -525,7 +525,7 @@ def simpler(x, key, v):
     """Smaller things to try in place of `v`."""
     if isinstance(x, list) and hasattr(v, "run") and not hasattr(v, "t") or isinstance(v, (Let, Method)):
         yield []
-        for name in ("body", "yes", "no"):
+        for name in () if isinstance(v, Method) else ("body", "yes", "no"):
             if getattr(v, name, None):
                 yield getattr(v, name)
     elif hasattr(v, "prec"):

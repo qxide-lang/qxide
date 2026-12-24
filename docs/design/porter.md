@@ -81,7 +81,7 @@ qxide run main.qx --edition 2026 --engine jit
 규칙이 없는 문장은 이렇게 남는다.
 
 ```java
-// 12: error J0301: no rule for the library call `List.stream()`
+// 12: error J0301: no rule for the library call `List<Integer>.stream()`
 notPorted("Main.java:12");
 ```
 
@@ -111,9 +111,9 @@ notPorted("Main.java:12");
 1. `test_porter.py`는 `cases/`와 `examples/`의 Java를 옮겨 세 엔진에서 돌리고 기대 출력과 비교한다.
 2. `jdk_check.py`는 같은 Java를 JDK로 돌려 기대 출력이 맞는지 본다. 기대 출력은 손으로 계산한 것이라 이 단계가 꼭 필요하다.
 3. 큰 프로그램은 자리를 나눠 비교한다. 원본에 기록기를 달아 함수의 인자와 결과를 파일로 남기고, 옮긴 함수에 같은 인자를 넣는다. 게임처럼 상태가 이어지는 프로그램은 틱마다 상태의 검사합을 찍어 처음 달라진 틱을 찾는다.
-4. 작은 Java 프로그램을 무작위로 만들어 양쪽에서 돌린다. 계산 순서와 숫자 규칙의 실수는 사람이 쓴 사례만으로 다 찾기 어렵다.
+4. `fuzz.py`는 작은 Java 프로그램을 무작위로 만든다. 기대 출력은 변환기와 코드를 나누지 않는 작은 자바 모형(`fuzz_java.py`)이 계산하고, 다르면 프로그램을 줄여서 보여 준다. `--java`를 주면 모형이 실제 자바와 같은지 본다. 계산 순서와 숫자 규칙의 실수는 사람이 쓴 사례만으로 다 찾기 어렵다.
 
-3과 4는 아직 없다.
+3은 아직 없다.
 
 ## C#
 

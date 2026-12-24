@@ -24,12 +24,15 @@ main:
 boolean yes = args.length == 0;
 System.out.println(kind(yes ? (byte) 200 : 7) + ", " + kind(yes ? 'x' : 98) + ", " + kind(yes ? 98 : 'x') + ", " + kind(yes ? 'x' : 70000));
 byte b = yes ? '{' / ((byte) 5 | 1) : (byte) '\\';
+short e = yes ? (byte) 3 : (short) 300;
+System.out.println(kind(yes ? b : e));
 byte c = 10 + 5;
 short s = 'a';
 char d = 97 + 1;
 System.out.println(b + " " + c + " " + s + " " + d);
 ---
 short -56, char x, char b, int 120
+short 24
 24 15 97 b
 === a break inside a case that goes on to the next
 static int pick(int v) {

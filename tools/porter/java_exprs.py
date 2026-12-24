@@ -364,6 +364,8 @@ class Exprs:
             for s, t in ((p, r), (r, p)):
                 if t == INT and s.name in SMALL and all(self.const(e) and self.small(e, s) for e in results if e.q.ty == INT):
                     return s
+            if {p.name, r.name} == {"byte", "short"}:
+                return Ty("short")
             return p if p == r else self.promote(p, r)
         if NULL in (x, y):
             other = y if x == NULL else x
