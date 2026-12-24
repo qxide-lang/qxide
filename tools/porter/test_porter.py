@@ -27,7 +27,8 @@ def cases(files=None):
         name, rest = part.split("\n", 1)
         source, want = rest.split("\n---\n")
         members, _, body = source.rpartition("main:\n")
-        java = f"import java.util.*;\npublic class Main {{\n{members}\npublic static void main(String[] args) {{\n{body}\n}}\n}}\n"
+        java = "import java.util.*;\nimport java.util.function.*;\n"
+        java += f"public class Main {{\n{members}\npublic static void main(String[] args) {{\n{body}\n}}\n}}\n"
         yield name, java, want.rstrip("\n").split("\n")
 
 
