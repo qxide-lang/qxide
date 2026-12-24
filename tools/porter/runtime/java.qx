@@ -1,0 +1,1316 @@
+// The parts of the Java library that Qxide has under another rule, or does not have.
+// tools/porter copies the items a program uses into its output. Edition 2026.
+
+import std.io;
+import std.math;
+
+// Stops the program as an exception that nothing catches does: a line on stderr and exit code 1.
+void stop(String message) {
+    io.writeErrLine("Exception in thread \"main\" " + message);
+    String? none = null;
+    String never = none!;
+}
+
+// Picks a value without a branch in the caller. Both values are computed.
+<T> T pick(boolean first, T a, T b) {
+    if first { return a; }
+    return b;
+}
+
+// The value of a boxed number that must not be null.
+<T> T unboxed(Option<T> value) {
+    match value {
+        Some(v) => { return v; }
+        None => { stop("java.lang.NullPointerException"); }
+    }
+    while true { }
+}
+
+<T> boolean isNull(Option<T> value) {
+    match value {
+        Some(v) => { return false; }
+        None => { return true; }
+    }
+}
+
+<T> T orElse(Option<T> value, T other) {
+    match value {
+        Some(v) => { return v; }
+        None => { return other; }
+    }
+}
+
+// Characters are UTF-16 codes.
+
+final String ASCII = "\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000a\u000b\u000c\u000d\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~\u007f";
+
+int charCode(String c) {
+    int at = ASCII.indexOf(c);
+    if at >= 0 { return at; }
+    return moreCharCode(c);
+}
+
+String charText(int code) {
+    if code >= 0 && code < 128 { return ASCII.charAt(code); }
+    return moreCharText(code);
+}
+
+// The porter replaces these two when the program's text has characters outside ASCII.
+int moreCharCode(String c) {
+    stop("porter: the code of the character `" + c + "` is not in the table");
+    while true { }
+}
+
+String moreCharText(int code) {
+    stop("porter: the character with code " + code + " is not in the table");
+    while true { }
+}
+
+boolean isDigit(int c) { return c >= 48 && c <= 57 || c > 127 && notAscii(c); }
+
+boolean isUpperCase(int c) { return c >= 65 && c <= 90 || c > 127 && notAscii(c); }
+
+boolean isLowerCase(int c) { return c >= 97 && c <= 122 || c > 127 && notAscii(c); }
+
+boolean isLetter(int c) { return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c > 127 && notAscii(c); }
+
+boolean isLetterOrDigit(int c) { return c < 128 && isDigit(c) || isLetter(c); }
+
+boolean isWhitespace(int c) { return c == 32 || c >= 9 && c <= 13 || c >= 28 && c <= 31 || c > 127 && notAscii(c); }
+
+int toUpperCase(int c) {
+    if c > 127 && notAscii(c) { return c; }
+    if c >= 97 && c <= 122 { return c - 32; }
+    return c;
+}
+
+int toLowerCase(int c) {
+    if c > 127 && notAscii(c) { return c; }
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+boolean notAscii(int c) {
+    stop("porter: character " + c + " is outside ASCII, and its class is not in the table");
+    return false;
+}
+
+// Text
+
+int textHash(String s) {
+    int h = 0;
+    for c in s.chars() { h = 31 * h + charCode(c); }
+    return h;
+}
+
+int compareText(String a, String b) {
+    String[] x = a.chars();
+    String[] y = b.chars();
+    int n = pick(len(x) < len(y), len(x), len(y));
+    for i in 0..n {
+        if x[i] != y[i] { return charCode(x[i]) - charCode(y[i]); }
+    }
+    return len(x) - len(y);
+}
+
+String substringFrom(String s, int from) { return s.substring(from, s.length()); }
+
+int indexOfFrom(String s, String part, int from) {
+    int start = pick(from < 0, 0, from);
+    if start > s.length() { return pick(part == "", s.length(), -1); }
+    int at = substringFrom(s, start).indexOf(part);
+    return pick(at < 0, -1, at + start);
+}
+
+int lastIndexOf(String s, String part) {
+    int i = s.length() - part.length();
+    while i >= 0 {
+        if s.substring(i, i + part.length()) == part { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+// `trim()` removes the characters up to U+0020 at both ends.
+String trimText(String s) {
+    int from = 0;
+    int to = s.length();
+    while from < to && isControlOrSpace(s.charAt(from)) { from += 1; }
+    while to > from && isControlOrSpace(s.charAt(to - 1)) { to -= 1; }
+    return s.substring(from, to);
+}
+
+boolean isControlOrSpace(String c) {
+    int at = ASCII.indexOf(c);
+    return at >= 0 && at <= 32;
+}
+
+// `split` with a separator that is plain text: empty pieces at the end are dropped.
+String[] splitText(String s, String separator) {
+    if s == "" { return new String[]{""}; }
+    String[] all = s.split(separator);
+    int n = len(all);
+    while n > 0 && all[n - 1] == "" { n -= 1; }
+    return fill(n, i -> all[i]);
+}
+
+String textOrNull(String? s) {
+    if s == null { return "null"; }
+    return s;
+}
+
+String padLeft(String s, int width, String with) {
+    if s.length() >= width { return s; }
+    return with.repeat(width - s.length()) + s;
+}
+
+String padRight(String s, int width) {
+    if s.length() >= width { return s; }
+    return s + " ".repeat(width - s.length());
+}
+
+// Numbers as text
+
+// The decimal digits of `text`, a finite positive number as Qxide writes it, and where its point is:
+// the value is 0.DIGITS * 10^point.
+class Decimal {
+    String digits;
+    int point;
+}
+
+Decimal decimalOf(String text) {
+    String t = text;
+    int exponent = 0;
+    int e = t.indexOf("e");
+    if e >= 0 {
+        exponent = substringFrom(t, e + 1).parseInt();
+        t = t.substring(0, e);
+    }
+    String whole = t;
+    String part = "";
+    int dot = t.indexOf(".");
+    if dot >= 0 {
+        whole = t.substring(0, dot);
+        part = substringFrom(t, dot + 1);
+    }
+    String digits = whole + part;
+    int point = whole.length() + exponent;
+    while digits.startsWith("0") {
+        digits = substringFrom(digits, 1);
+        point -= 1;
+    }
+    while digits.endsWith("0") { digits = digits.substring(0, digits.length() - 1); }
+    return new Decimal(digits, point);
+}
+
+// `Double.toString` as of JDK 19.
+String doubleText(double d) {
+    if d != d { return "NaN"; }
+    if d == 0.0 { return pick(1.0 / d < 0.0, "-0.0", "0.0"); }
+    if d < 0.0 { return "-" + doubleText(-d); }
+    if d > 1.7976931348623157e308 { return "Infinity"; }
+    // Java writes two digits when they are nearer to the value than one digit is.
+    if d < 1e-322 || d == 1e-322 {
+        match "" + d {
+            "5e-324" => { return "4.9E-324"; }
+            "1e-323" => { return "9.9E-324"; }
+            "5e-323" => { return "4.9E-323"; }
+            "6e-323" => { return "5.9E-323"; }
+            "7e-323" => { return "6.9E-323"; }
+            "8e-323" => { return "7.9E-323"; }
+            "9e-323" => { return "8.9E-323"; }
+            "1e-322" => { return "9.9E-323"; }
+            _ => { }
+        }
+    }
+    return javaNumber("" + d, d >= 1e-3 && d < 1e7);
+}
+
+// `Float.toString` as of JDK 19.
+String floatText(float f) {
+    if f != f { return "NaN"; }
+    if f == 0.0f { return pick(1.0f / f < 0.0f, "-0.0", "0.0"); }
+    if f < 0.0f { return "-" + floatText(-f); }
+    if f > 3.4028235e38f { return "Infinity"; }
+    match "" + f {
+        "1e-45" => { return "1.4E-45"; }
+        "3e-45" => { return "2.8E-45"; }
+        "4e-45" => { return "4.2E-45"; }
+        "6e-45" => { return "5.6E-45"; }
+        "8e-45" => { return "8.4E-45"; }
+        "1e-44" => { return "9.8E-45"; }
+        "3e-44" => { return "2.9E-44"; }
+        "4e-44" => { return "4.1E-44"; }
+        _ => { }
+    }
+    return javaNumber("" + f, f >= 1e-3f && f < 1e7f);
+}
+
+String javaNumber(String text, boolean plain) {
+    Decimal d = decimalOf(text);
+    int n = d.digits.length();
+    if plain {
+        if d.point <= 0 { return "0." + "0".repeat(-d.point) + d.digits; }
+        if d.point >= n { return d.digits + "0".repeat(d.point - n) + ".0"; }
+        return d.digits.substring(0, d.point) + "." + substringFrom(d.digits, d.point);
+    }
+    String rest = substringFrom(d.digits, 1);
+    return d.digits.charAt(0) + "." + pick(rest == "", "0", rest) + "E" + (d.point - 1);
+}
+
+// `%.Nf`: the shortest digits of the number, rounded half up.
+String fixedText(double d, int places) {
+    if d != d { return "NaN"; }
+    if d < 0.0 || d == 0.0 && 1.0 / d < 0.0 { return "-" + fixedText(-d, places); }
+    if d > 1.7976931348623157e308 { return "Infinity"; }
+    String digits = "";
+    int point = 0;
+    if d > 0.0 {
+        Decimal x = decimalOf("" + d);
+        digits = x.digits;
+        point = x.point;
+    }
+    // Digits up to the last place, as a whole number without a point.
+    int keep = point + places;
+    String whole = "0";
+    if keep >= digits.length() {
+        whole = digits + "0".repeat(keep - digits.length());
+    } else if keep >= 0 {
+        whole = digits.substring(0, keep);
+        if "56789".contains(digits.charAt(keep)) { whole = plusOne(whole); }
+    }
+    whole = padLeft(whole, places + 1, "0");
+    if places == 0 { return whole; }
+    int cut = whole.length() - places;
+    return whole.substring(0, cut) + "." + substringFrom(whole, cut);
+}
+
+// The next whole number, in decimal digits.
+String plusOne(String digits) {
+    int i = digits.length();
+    while i > 0 && digits.charAt(i - 1) == "9" { i -= 1; }
+    String zeros = "0".repeat(digits.length() - i);
+    if i == 0 { return "1" + zeros; }
+    String up = "123456789".charAt("012345678".indexOf(digits.charAt(i - 1)));
+    return digits.substring(0, i - 1) + up + zeros;
+}
+
+// `%,d`
+String groupedText(long n) {
+    String digits = "" + n;
+    String sign = "";
+    if digits.startsWith("-") {
+        sign = "-";
+        digits = substringFrom(digits, 1);
+    }
+    String out = "";
+    while digits.length() > 3 {
+        out = "," + substringFrom(digits, digits.length() - 3) + out;
+        digits = digits.substring(0, digits.length() - 3);
+    }
+    return sign + digits + out;
+}
+
+String radixText(long n, int radix) {
+    if n == 0L { return "0"; }
+    String out = "";
+    long rest = n;
+    while rest != 0L {
+        int digit = (int) (rest % radix);
+        out = "0123456789abcdefghijklmnopqrstuvwxyz".charAt(pick(digit < 0, -digit, digit)) + out;
+        rest /= radix;
+    }
+    return pick(n < 0L, "-" + out, out);
+}
+
+// Base 2, 8 or 16 of the bits, without a sign; `shift` is 1, 3 or 4.
+String bitsText(long bits, int shift) {
+    String out = "";
+    long rest = bits;
+    while rest != 0L {
+        out = "0123456789abcdef".charAt((int) (rest & ((1L << shift) - 1L))) + out;
+        rest = rest >>> shift;
+    }
+    return pick(out == "", "0", out);
+}
+
+int parseIntStrict(String s, int radix) {
+    long n = parseLongStrict(s, radix);
+    if n < -2147483648L || n > 2147483647L { stop(numberFormat(s, radix)); }
+    return (int) n;
+}
+
+long parseLongStrict(String s, int radix) {
+    boolean negative = s.startsWith("-");
+    String digits = s;
+    if negative || s.startsWith("+") { digits = substringFrom(s, 1); }
+    if digits == "" { stop(numberFormat(s, radix)); }
+    // Counts down, because the smallest number has no positive twin.
+    long n = 0L;
+    long limit = pick(negative, -9223372036854775808L, -9223372036854775807L);
+    for c in digits.toLowerCase().chars() {
+        int digit = "0123456789abcdefghijklmnopqrstuvwxyz".indexOf(c);
+        if digit < 0 || digit >= radix || n < limit / radix || n * radix < limit + digit { stop(numberFormat(s, radix)); }
+        n = n * radix - digit;
+    }
+    return pick(negative, n, -n);
+}
+
+String numberFormat(String s, int radix) {
+    String under = pick(radix == 10, "", " under radix " + radix);
+    return "java.lang.NumberFormatException: For input string: \"" + s + "\"" + under;
+}
+
+// Whole numbers
+
+int absInt32(int a) { return pick(a < 0, -a, a); }
+
+long absLong(long a) { return pick(a < 0L, -a, a); }
+
+double absDouble(double a) {
+    if a <= 0.0 { return 0.0 - a; }
+    return a;
+}
+
+float absFloat(float a) {
+    if a <= 0.0f { return 0.0f - a; }
+    return a;
+}
+
+int maxOf(int a, int b) { return pick(a >= b, a, b); }
+
+int minOf(int a, int b) { return pick(a <= b, a, b); }
+
+long maxLong(long a, long b) { return pick(a >= b, a, b); }
+
+long minLong(long a, long b) { return pick(a <= b, a, b); }
+
+double maxDouble(double a, double b) {
+    if a != a { return a; }
+    if a == 0.0 && b == 0.0 && 1.0 / a < 0.0 { return b; }
+    return pick(a >= b, a, b);
+}
+
+double minDouble(double a, double b) {
+    if a != a { return a; }
+    if a == 0.0 && b == 0.0 && 1.0 / b < 0.0 { return b; }
+    return pick(a <= b, a, b);
+}
+
+float maxFloat(float a, float b) { return (float) maxDouble(a, b); }
+
+float minFloat(float a, float b) { return (float) minDouble(a, b); }
+
+int floorDiv(int a, int b) {
+    int q = a / b;
+    if (a ^ b) < 0 && q * b != a { return q - 1; }
+    return q;
+}
+
+int floorMod(int a, int b) {
+    int r = a % b;
+    if (r ^ b) < 0 && r != 0 { return r + b; }
+    return r;
+}
+
+long floorDivLong(long a, long b) {
+    long q = a / b;
+    if (a ^ b) < 0L && q * b != a { return q - 1L; }
+    return q;
+}
+
+long floorModLong(long a, long b) {
+    long r = a % b;
+    if (r ^ b) < 0L && r != 0L { return r + b; }
+    return r;
+}
+
+int compareLongs(long a, long b) {
+    if a < b { return -1; }
+    return pick(a > b, 1, 0);
+}
+
+// NaN is above everything and -0.0 below 0.0.
+int compareDoubles(double a, double b) {
+    if a < b { return -1; }
+    if a > b { return 1; }
+    return compareLongs(doubleBits(a), doubleBits(b));
+}
+
+long doubleBits(double d) {
+    if d != d { return 0x7ff8000000000000L; }
+    return math.doubleToLongBits(d);
+}
+
+int floatBits(float f) {
+    if f != f { return 0x7fc00000; }
+    return (int) math.floatToIntBits(f);
+}
+
+int longHash(long a) { return (int) (a ^ (a >>> 32)); }
+
+int doubleHash(double d) { return longHash(doubleBits(d)); }
+
+int booleanHash(boolean b) { return pick(b, 1231, 1237); }
+
+// `Math.round`: halves go up, also below zero.
+long roundLong(double d) {
+    if d != d { return 0L; }
+    double low = math.floor(d);
+    return (long) pick(d - low >= 0.5, low + 1.0, low);
+}
+
+int roundInt(float f) {
+    if f != f { return 0; }
+    double d = f;
+    double low = math.floor(d);
+    return (int) pick(d - low >= 0.5, low + 1.0, low);
+}
+
+// `Math.rint`: halves go to the even number.
+double rint(double d) {
+    double low = math.floor(d);
+    double part = d - low;
+    if part < 0.5 || part != part || d == low { return pick(d == low, d, pick(low == 0.0 && d < 0.0, -0.0, low)); }
+    double up = low + 1.0;
+    if up == 0.0 { return -0.0; }
+    if part > 0.5 { return up; }
+    return pick(low % 2.0 == 0.0, low, up);
+}
+
+int bitCount(long bits) {
+    int n = 0;
+    long rest = bits;
+    while rest != 0L {
+        rest = rest & (rest - 1L);
+        n += 1;
+    }
+    return n;
+}
+
+int leadingZeros(long bits, int width) {
+    int n = 0;
+    while n < width && ((bits >>> (width - 1 - n)) & 1L) == 0L { n += 1; }
+    return n;
+}
+
+int trailingZeros(long bits, int width) {
+    int n = 0;
+    while n < width && ((bits >>> n) & 1L) == 0L { n += 1; }
+    return n;
+}
+
+int rotateLeft(int bits, int by) { return bits << by | bits >>> -by; }
+
+int rotateRight(int bits, int by) { return bits >>> by | bits << -by; }
+
+long rotateLeftLong(long bits, int by) { return bits << by | bits >>> -by; }
+
+long rotateRightLong(long bits, int by) { return bits >>> by | bits << -by; }
+
+// `java.util.Random`: the 48-bit generator Java documents.
+class JavaRandom {
+    long seed;
+    double kept;
+    boolean hasKept;
+
+    int next(int bits) {
+        this.seed = (this.seed * 0x5DEECE66DL + 0xBL) & 0xFFFFFFFFFFFFL;
+        return (int) (this.seed >>> (48 - bits));
+    }
+
+    void setSeed(long seed) {
+        this.seed = (seed ^ 0x5DEECE66DL) & 0xFFFFFFFFFFFFL;
+        this.hasKept = false;
+    }
+
+    int nextInt() { return this.next(32); }
+
+    int nextIntBelow(int bound) {
+        if bound <= 0 { stop("java.lang.IllegalArgumentException: bound must be positive"); }
+        int bits = this.next(31);
+        if (bound & (bound - 1)) == 0 { return (int) ((bound * (long) bits) >> 31); }
+        int value = bits % bound;
+        while bits - value + (bound - 1) < 0 {
+            bits = this.next(31);
+            value = bits % bound;
+        }
+        return value;
+    }
+
+    int nextIntBetween(int from, int to) {
+        if from >= to { stop("java.lang.IllegalArgumentException: bound must be greater than origin"); }
+        int r = this.nextInt();
+        int n = to - from;
+        if n <= 0 {
+            while r < from || r >= to { r = this.nextInt(); }
+            return r;
+        }
+        if (n & (n - 1)) == 0 { return (r & (n - 1)) + from; }
+        int bits = r >>> 1;
+        int value = bits % n;
+        while bits + (n - 1) - value < 0 {
+            bits = this.nextInt() >>> 1;
+            value = bits % n;
+        }
+        return value + from;
+    }
+
+    long nextLong() {
+        long high = (long) this.next(32) << 32;
+        return high + this.next(32);
+    }
+
+    boolean nextBoolean() { return this.next(1) != 0; }
+
+    float nextFloat() { return this.next(24) / 16777216.0f; }
+
+    double nextDouble() {
+        long high = (long) this.next(26) << 27;
+        return (high + this.next(27)) * 1.1102230246251565e-16;
+    }
+
+    double nextGaussian() {
+        if this.hasKept {
+            this.hasKept = false;
+            return this.kept;
+        }
+        double a = 0.0;
+        double b = 0.0;
+        double s = 0.0;
+        while s >= 1.0 || s == 0.0 {
+            a = 2.0 * this.nextDouble() - 1.0;
+            b = 2.0 * this.nextDouble() - 1.0;
+            s = a * a + b * b;
+        }
+        double scale = math.sqrt(-2.0 * math.log(s) / s);
+        this.kept = b * scale;
+        this.hasKept = true;
+        return a * scale;
+    }
+}
+
+JavaRandom newRandom(long seed) { return new JavaRandom((seed ^ 0x5DEECE66DL) & 0xFFFFFFFFFFFFL, 0.0, false); }
+
+// java.util.function
+
+interface Runnable { void run(); }
+
+interface Supplier<T> { T get(); }
+
+interface Consumer<T> { void accept(T value); }
+
+interface BiConsumer<T, U> { void accept(T a, U b); }
+
+interface Function<T, R> { R apply(T value); }
+
+interface BiFunction<T, U, R> { R apply(T a, U b); }
+
+interface Predicate<T> { boolean test(T value); }
+
+interface BiPredicate<T, U> { boolean test(T a, U b); }
+
+interface IntPredicate { boolean test(int value); }
+
+interface IntUnaryOperator { int applyAsInt(int value); }
+
+interface IntBinaryOperator { int applyAsInt(int a, int b); }
+
+interface IntFunction<R> { R apply(int value); }
+
+interface IntConsumer { void accept(int value); }
+
+interface IntSupplier { int getAsInt(); }
+
+interface DoubleUnaryOperator { double applyAsDouble(double value); }
+
+interface DoubleBinaryOperator { double applyAsDouble(double a, double b); }
+
+interface BooleanSupplier { boolean getAsBoolean(); }
+
+interface ToIntFunction<T> { int applyAsInt(T value); }
+
+interface ToDoubleFunction<T> { double applyAsDouble(T value); }
+
+interface ToLongFunction<T> { long applyAsLong(T value); }
+
+interface Comparator<T> { int compare(T a, T b); }
+
+int compareInts(int a, int b) {
+    if a < b { return -1; }
+    return pick(a > b, 1, 0);
+}
+
+<T> Comparator<T> comparingInt(ToIntFunction<T> key) {
+    return (a, b) -> compareInts(key.applyAsInt(a), key.applyAsInt(b));
+}
+
+<T> Comparator<T> comparingDouble(ToDoubleFunction<T> key) {
+    return (a, b) -> compareDoubles(key.applyAsDouble(a), key.applyAsDouble(b));
+}
+
+<T> Comparator<T> comparingLong(ToLongFunction<T> key) {
+    return (a, b) -> compareLongs(key.applyAsLong(a), key.applyAsLong(b));
+}
+
+<T, K> Comparator<T> comparingBy(Function<T, K> key, Comparator<K> order) {
+    return (a, b) -> order.compare(key.apply(a), key.apply(b));
+}
+
+<T> Comparator<T> reversed(Comparator<T> order) { return (a, b) -> order.compare(b, a); }
+
+<T> Comparator<T> thenComparing(Comparator<T> first, Comparator<T> second) {
+    return (a, b) -> {
+        int c = first.compare(a, b);
+        if c != 0 { return c; }
+        return second.compare(a, b);
+    };
+}
+
+// Lists and arrays
+
+<T> List<T> listOf(T[] items) {
+    List<T> out = new List();
+    for x in items { out.add(x); }
+    return out;
+}
+
+<T> List<T> copyList(List<T> from) {
+    List<T> out = new List();
+    for x in from { out.add(x); }
+    return out;
+}
+
+<T> boolean addAll(List<T> to, List<T> from) {
+    // A list may be added to itself.
+    T[] items = from.toArray();
+    for x in items { to.add(x); }
+    return len(items) > 0;
+}
+
+<T> int indexWhere(List<T> list, Predicate<T> found) {
+    for i in 0..list.size() {
+        if found.test(list[i]) { return i; }
+    }
+    return -1;
+}
+
+<T> int lastIndexWhere(List<T> list, Predicate<T> found) {
+    int i = list.size() - 1;
+    while i >= 0 && !found.test(list[i]) { i -= 1; }
+    return i;
+}
+
+// `list.remove(object)`
+<T> boolean removeFirstWhere(List<T> list, Predicate<T> found) {
+    int i = indexWhere(list, found);
+    if i >= 0 { list.removeAt(i); }
+    return i >= 0;
+}
+
+<T> boolean removeIf(List<T> list, Predicate<T> gone) {
+    int kept = 0;
+    int size = list.size();
+    for i in 0..size {
+        T x = list[i];
+        if !gone.test(x) {
+            list.set(kept, x);
+            kept += 1;
+        }
+    }
+    while list.size() > kept { list.removeAt(list.size() - 1); }
+    return kept < size;
+}
+
+// `list.set(i, x)`, which returns the element it replaces.
+<T> T replaceAt(List<T> list, int i, T value) {
+    T old = list.get(i);
+    list.set(i, value);
+    return old;
+}
+
+<T> void swapItems(List<T> list, int i, int j) {
+    T x = list.get(i);
+    list.set(i, list.get(j));
+    list.set(j, x);
+}
+
+<T> void reverseList(List<T> list) {
+    int n = list.size();
+    for i in 0..n / 2 { swapItems(list, i, n - 1 - i); }
+}
+
+<T> void shuffleList(List<T> list, JavaRandom random) {
+    int i = list.size();
+    while i > 1 {
+        swapItems(list, i - 1, random.nextIntBelow(i));
+        i -= 1;
+    }
+}
+
+<T> List<T> sublist(List<T> list, int from, int to) {
+    if from < 0 || to > list.size() || from > to { stop("java.lang.IndexOutOfBoundsException"); }
+    List<T> out = new List();
+    for i in from..to { out.add(list[i]); }
+    return out;
+}
+
+<T> String listText(List<T> list, Function<T, String> text) { return arrayText(list.toArray(), text); }
+
+<T> String arrayText(T[] items, Function<T, String> text) {
+    return "[" + ", ".join(fill(len(items), i -> text.apply(items[i]))) + "]";
+}
+
+<T> void sortList(List<T> list, Comparator<T> order) {
+    T[] items = list.toArray();
+    sortArray(items, 0, len(items), order);
+    for i in 0..len(items) { list.set(i, items[i]); }
+}
+
+// A merge sort: equal elements keep their order, as Java promises for objects.
+<T> void sortArray(T[] items, int from, int to, Comparator<T> order) {
+    int n = to - from;
+    if n < 2 { return; }
+    T[] a = fill(n, i -> items[from + i]);
+    T[] b = fill(n, i -> items[from + i]);
+    int width = 1;
+    while width < n {
+        int low = 0;
+        while low < n {
+            int middle = pick(low + width < n, low + width, n);
+            int high = pick(low + 2 * width < n, low + 2 * width, n);
+            int i = low;
+            int j = middle;
+            for k in low..high {
+                if i < middle && (j >= high || order.compare(a[i], a[j]) <= 0) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+            }
+            low += 2 * width;
+        }
+        T[] done = b;
+        b = a;
+        a = done;
+        width *= 2;
+    }
+    for i in 0..n { items[from + i] = a[i]; }
+}
+
+<T> void copyArray(T[] from, int at, T[] to, int start, int count) {
+    if at < 0 || start < 0 || count < 0 || at + count > len(from) || start + count > len(to) {
+        stop("java.lang.ArrayIndexOutOfBoundsException: arraycopy");
+    }
+    // The two may be the same array.
+    T[] held = fill(count, i -> from[at + i]);
+    for i in 0..count { to[start + i] = held[i]; }
+}
+
+<T> T[] arrayRange(T[] items, int from, int to, T zero) {
+    return fill(to - from, i -> pick(from + i < len(items), items[pick(from + i < len(items), from + i, 0)], zero));
+}
+
+<T> void fillArray(T[] items, T value) {
+    for i in 0..len(items) { items[i] = value; }
+}
+
+<T> boolean sameItems(T[] a, T[] b, BiPredicate<T, T> same) {
+    if len(a) != len(b) { return false; }
+    for i in 0..len(a) {
+        if !same.test(a[i], b[i]) { return false; }
+    }
+    return true;
+}
+
+<T> int itemsHash(T[] items, ToIntFunction<T> hash) {
+    int h = 1;
+    for x in items { h = 31 * h + hash.applyAsInt(x); }
+    return h;
+}
+
+// Maps and sets that go through their keys in Java's order
+
+// `hashCode` and `equals` of a key type.
+interface Keys<K> {
+    int hash(K key);
+    boolean same(K a, K b);
+}
+
+class TextKeys implements Keys<String> {
+    int hash(String key) { return textHash(key); }
+    boolean same(String a, String b) { return a == b; }
+}
+
+class IntKeys implements Keys<int> {
+    int hash(int key) { return key; }
+    boolean same(int a, int b) { return a == b; }
+}
+
+class LongKeys implements Keys<long> {
+    int hash(long key) { return longHash(key); }
+    boolean same(long a, long b) { return a == b; }
+}
+
+class DoubleKeys implements Keys<double> {
+    int hash(double key) { return doubleHash(key); }
+    boolean same(double a, double b) { return doubleBits(a) == doubleBits(b); }
+}
+
+class BooleanKeys implements Keys<boolean> {
+    int hash(boolean key) { return booleanHash(key); }
+    boolean same(boolean a, boolean b) { return a == b; }
+}
+
+class Entry<K, V> {
+    int hash;
+    K key;
+    V value;
+    Entry<K, V>? next;
+    // The neighbors in insertion order, for a `LinkedHashMap`.
+    Entry<K, V>? before;
+    Entry<K, V>? after;
+}
+
+// `HashMap`, and `LinkedHashMap` when `linked`: the same table sizes and the same order within a bucket.
+class HashMap<K, V> {
+    Keys<K> keys;
+    boolean linked;
+    int firstSize;
+    int count;
+    List<Entry<K, V>?> table;
+    Entry<K, V>? head;
+    Entry<K, V>? tail;
+
+    int spread(K key) {
+        int h = this.keys.hash(key);
+        return h ^ (h >>> 16);
+    }
+
+    Entry<K, V>? find(K key) {
+        if this.count == 0 { return null; }
+        int h = this.spread(key);
+        Entry<K, V>? e = this.table[h & (this.table.size() - 1)];
+        while e != null {
+            if e.hash == h && this.keys.same(e.key, key) { return e; }
+            e = e.next;
+        }
+        return null;
+    }
+
+    int size() { return this.count; }
+
+    boolean isEmpty() { return this.count == 0; }
+
+    boolean containsKey(K key) { return this.find(key) != null; }
+
+    Option<V> get(K key) {
+        Entry<K, V>? e = this.find(key);
+        if e == null { return Option.None; }
+        return Option.Some(e.value);
+    }
+
+    V getOrDefault(K key, V other) {
+        Entry<K, V>? e = this.find(key);
+        if e == null { return other; }
+        return e.value;
+    }
+
+    // Returns the value it replaces.
+    Option<V> put(K key, V value) {
+        Entry<K, V>? found = this.find(key);
+        if found != null {
+            V old = found.value;
+            found.value = value;
+            return Option.Some(old);
+        }
+        if this.table.isEmpty() { this.grow(); }
+        int h = this.spread(key);
+        int slot = h & (this.table.size() - 1);
+        Entry<K, V> added = new Entry(h, key, value, null, this.tail, null);
+        if this.linked {
+            Entry<K, V>? last = this.tail;
+            if last == null { this.head = added; } else { last.after = added; }
+            this.tail = added;
+        }
+        int length = 0;
+        Entry<K, V>? e = this.table[slot];
+        if e == null { this.table.set(slot, added); }
+        while e != null {
+            length += 1;
+            Entry<K, V>? next = e.next;
+            if next == null { e.next = added; }
+            e = next;
+        }
+        if length >= 8 {
+            // Java grows a small table here, and turns the bucket of a large one into a tree.
+            if this.table.size() < 64 { this.grow(); } else if !this.linked { io.writeErrLine("porter: a HashMap bucket has more than 8 keys; its order may differ from Java's"); }
+        }
+        this.count += 1;
+        if this.count > this.table.size() / 4 * 3 && this.table.size() > 2 || this.table.size() <= 2 && this.count > this.table.size() * 3 / 4 { this.grow(); }
+        return Option.None;
+    }
+
+    void grow() {
+        int old = this.table.size();
+        if old == 0 {
+            for i in 0..this.firstSize { this.table.add(null); }
+            return;
+        }
+        for i in 0..old { this.table.add(null); }
+        for i in 0..old {
+            // Splits the bucket in two; each part keeps its order.
+            Entry<K, V>? low = null;
+            Entry<K, V>? high = null;
+            Entry<K, V>? e = this.table[i];
+            this.table.set(i, null);
+            while e != null {
+                Entry<K, V>? next = e.next;
+                e.next = null;
+                if (e.hash & old) == 0 {
+                    if low == null { this.table.set(i, e); } else { low.next = e; }
+                    low = e;
+                } else {
+                    if high == null { this.table.set(i + old, e); } else { high.next = e; }
+                    high = e;
+                }
+                e = next;
+            }
+        }
+    }
+
+    Option<V> remove(K key) {
+        Entry<K, V>? found = this.find(key);
+        if found == null { return Option.None; }
+        int slot = found.hash & (this.table.size() - 1);
+        Entry<K, V>? e = this.table[slot];
+        if e == found { this.table.set(slot, found.next); }
+        while e != null {
+            if e.next == found { e.next = found.next; }
+            e = e.next;
+        }
+        if this.linked {
+            Entry<K, V>? before = found.before;
+            Entry<K, V>? after = found.after;
+            if before == null { this.head = after; } else { before.after = after; }
+            if after == null { this.tail = before; } else { after.before = before; }
+        }
+        this.count -= 1;
+        return Option.Some(found.value);
+    }
+
+    void clear() {
+        for i in 0..this.table.size() { this.table.set(i, null); }
+        this.count = 0;
+        this.head = null;
+        this.tail = null;
+    }
+
+    List<Entry<K, V>> entrySet() {
+        List<Entry<K, V>> out = new List();
+        if this.linked {
+            Entry<K, V>? e = this.head;
+            while e != null {
+                out.add(e);
+                e = e.after;
+            }
+            return out;
+        }
+        for first in this.table {
+            Entry<K, V>? e = first;
+            while e != null {
+                out.add(e);
+                e = e.next;
+            }
+        }
+        return out;
+    }
+
+    List<K> keySet() {
+        List<K> out = new List();
+        for e in this.entrySet() { out.add(e.key); }
+        return out;
+    }
+
+    List<V> values() {
+        List<V> out = new List();
+        for e in this.entrySet() { out.add(e.value); }
+        return out;
+    }
+
+    V computeIfAbsent(K key, Function<K, V> make) {
+        Entry<K, V>? e = this.find(key);
+        if e != null { return e.value; }
+        V value = make.apply(key);
+        this.put(key, value);
+        return value;
+    }
+
+    V merge(K key, V value, BiFunction<V, V, V> join) {
+        Entry<K, V>? e = this.find(key);
+        if e == null {
+            this.put(key, value);
+            return value;
+        }
+        e.value = join.apply(e.value, value);
+        return e.value;
+    }
+
+    void forEach(BiConsumer<K, V> each) {
+        for e in this.entrySet() { each.accept(e.key, e.value); }
+    }
+
+    // Copies another map. An empty table is made large enough first, which decides the order.
+    void putAll(HashMap<K, V> from) {
+        int n = from.size();
+        if n == 0 { return; }
+        if this.table.isEmpty() {
+            int wanted = tableSize((int) (n / 0.75f + 1.0f));
+            if wanted > this.firstSize || this.count == 0 && this.firstSize == 16 { this.firstSize = wanted; }
+        } else {
+            while n > this.table.size() / 4 * 3 { this.grow(); }
+        }
+        for e in from.entrySet() { this.put(e.key, e.value); }
+    }
+}
+
+// The power of two that `new HashMap<>(capacity)` starts with.
+int tableSize(int capacity) {
+    int n = 1;
+    while n < capacity { n *= 2; }
+    return n;
+}
+
+<K, V> String mapText(HashMap<K, V> map, Function<K, String> key, Function<V, String> value) {
+    List<Entry<K, V>> entries = map.entrySet();
+    return "{{" + ", ".join(fill(entries.size(), i -> key.apply(entries[i].key) + "=" + value.apply(entries[i].value))) + "}}";
+}
+
+class HashSet<T> {
+    HashMap<T, boolean> map;
+
+    int size() { return this.map.size(); }
+
+    boolean isEmpty() { return this.map.isEmpty(); }
+
+    boolean contains(T item) { return this.map.containsKey(item); }
+
+    boolean add(T item) { return isNull(this.map.put(item, true)); }
+
+    boolean remove(T item) { return !isNull(this.map.remove(item)); }
+
+    void clear() { this.map.clear(); }
+
+    boolean addAll(List<T> items) {
+        boolean changed = false;
+        for x in items {
+            if this.add(x) { changed = true; }
+        }
+        return changed;
+    }
+
+    List<T> items() { return this.map.keySet(); }
+}
+
+// `ArrayDeque`, and the queue and stack uses of `LinkedList` and `Stack`.
+class ArrayDeque<T> {
+    // The first element is the last of `front`; `back` goes on in order from `start`.
+    List<T> front;
+    List<T> back;
+    int start;
+
+    int size() { return this.front.size() + this.back.size() - this.start; }
+
+    boolean isEmpty() { return this.size() == 0; }
+
+    void addFirst(T item) { this.front.add(item); }
+
+    boolean addLast(T item) {
+        this.back.add(item);
+        return true;
+    }
+
+    T at(int i) {
+        int n = this.front.size();
+        if i < n { return this.front[n - 1 - i]; }
+        return this.back[this.start + i - n];
+    }
+
+    Option<T> peekFirst() {
+        if this.isEmpty() { return Option.None; }
+        return Option.Some(this.at(0));
+    }
+
+    Option<T> peekLast() {
+        if this.isEmpty() { return Option.None; }
+        return Option.Some(this.at(this.size() - 1));
+    }
+
+    Option<T> pollFirst() {
+        if this.isEmpty() { return Option.None; }
+        return Option.Some(this.removeFirst());
+    }
+
+    Option<T> pollLast() {
+        if this.isEmpty() { return Option.None; }
+        return Option.Some(this.removeLast());
+    }
+
+    T removeFirst() {
+        if this.isEmpty() { stop("java.util.NoSuchElementException"); }
+        T item = this.at(0);
+        if !this.front.isEmpty() {
+            this.front.removeAt(this.front.size() - 1);
+            return item;
+        }
+        this.start += 1;
+        if this.start == this.back.size() {
+            this.back.clear();
+            this.start = 0;
+        } else if this.start >= 32 && this.start * 2 > this.back.size() {
+            // Drops the taken elements once they are most of the list.
+            List<T> kept = new List();
+            for i in this.start..this.back.size() { kept.add(this.back[i]); }
+            this.back = kept;
+            this.start = 0;
+        }
+        return item;
+    }
+
+    T removeLast() {
+        if this.isEmpty() { stop("java.util.NoSuchElementException"); }
+        T item = this.at(this.size() - 1);
+        if this.back.size() > this.start {
+            this.back.removeAt(this.back.size() - 1);
+        } else {
+            this.front.removeAt(0);
+        }
+        return item;
+    }
+
+    void clear() {
+        this.front.clear();
+        this.back.clear();
+        this.start = 0;
+    }
+
+    List<T> items() {
+        List<T> out = new List();
+        for i in 0..this.size() { out.add(this.at(i)); }
+        return out;
+    }
+}
+
+// The binary heap of `java.util.PriorityQueue`, so that equal elements come out in the same order.
+class PriorityQueue<T> {
+    Comparator<T> order;
+    List<T> heap;
+
+    int size() { return this.heap.size(); }
+
+    boolean isEmpty() { return this.heap.isEmpty(); }
+
+    boolean add(T item) {
+        this.heap.add(item);
+        int k = this.heap.size() - 1;
+        while k > 0 {
+            int parent = (k - 1) >>> 1;
+            T above = this.heap[parent];
+            if this.order.compare(item, above) >= 0 { break; }
+            this.heap.set(k, above);
+            k = parent;
+        }
+        this.heap.set(k, item);
+        return true;
+    }
+
+    Option<T> peek() {
+        if this.heap.isEmpty() { return Option.None; }
+        return Option.Some(this.heap[0]);
+    }
+
+    Option<T> poll() {
+        if this.heap.isEmpty() { return Option.None; }
+        T first = this.heap[0];
+        T item = this.heap.removeAt(this.heap.size() - 1);
+        int n = this.heap.size();
+        if n > 0 {
+            int k = 0;
+            while k < n >>> 1 {
+                int child = 2 * k + 1;
+                if child + 1 < n && this.order.compare(this.heap[child], this.heap[child + 1]) > 0 { child += 1; }
+                if this.order.compare(item, this.heap[child]) <= 0 { break; }
+                this.heap.set(k, this.heap[child]);
+                k = child;
+            }
+            this.heap.set(k, item);
+        }
+        return Option.Some(first);
+    }
+
+    void clear() { this.heap.clear(); }
+
+    List<T> items() { return copyList(this.heap); }
+}
+
+class StringBuilder {
+    // The text is these parts, one after the other.
+    List<String> parts;
+    int count;
+
+    StringBuilder append(String text) {
+        this.parts.add(text);
+        this.count += text.length();
+        return this;
+    }
+
+    String toString() {
+        if this.parts.size() != 1 { this.become("".join(this.parts.toArray())); }
+        return this.parts[0];
+    }
+
+    StringBuilder become(String text) {
+        this.parts.clear();
+        this.parts.add(text);
+        this.count = text.length();
+        return this;
+    }
+
+    int length() { return this.count; }
+
+    String charAt(int i) { return this.toString().charAt(i); }
+
+    StringBuilder insert(int at, String text) {
+        String all = this.toString();
+        return this.become(all.substring(0, at) + text + substringFrom(all, at));
+    }
+
+    StringBuilder delete(int from, int to) {
+        String all = this.toString();
+        return this.become(all.substring(0, from) + substringFrom(all, pick(to > all.length(), all.length(), to)));
+    }
+
+    StringBuilder deleteCharAt(int at) {
+        String all = this.toString();
+        return this.become(all.substring(0, at) + substringFrom(all, at + 1));
+    }
+
+    void setCharAt(int at, String c) {
+        String all = this.toString();
+        this.become(all.substring(0, at) + c + substringFrom(all, at + 1));
+    }
+
+    void setLength(int length) {
+        String all = this.toString();
+        if length <= all.length() { this.become(all.substring(0, length)); } else { this.become(all + "\u0000".repeat(length - all.length())); }
+    }
+
+    StringBuilder reverse() {
+        String[] c = this.toString().chars();
+        return this.become("".join(fill(len(c), i -> c[len(c) - 1 - i])));
+    }
+}
+
+StringBuilder newStringBuilder(String text) { return new StringBuilder(new List(), 0).append(text); }

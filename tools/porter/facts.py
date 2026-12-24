@@ -83,7 +83,7 @@ FACTS = [
     ("long-hash", 'void main() { long s = 42L; s = (s ^ 0x5DEECE66DL) & ((1L << 48) - 1L); s = (s * 0x5DEECE66DL + 0xBL) & ((1L << 48) - 1L); println("{}", (int) (s >>> 16)); }', "-1170105035"),
     ("compound-narrow", 'void main() { byte b = 127; b += 1; short s = 10; s *= 10000; int i = 5; i += 4294967296L; println("{} {} {}", b, s, i); }', "-128 -31072 5"),
     ("nested-fn-type", 'interface P { boolean test(int x); }\nvoid main() { P even = x -> x % 2 == 0; P not = x -> !even.test(x); println("{}", not.test(3)); }', "true"),
-    ("no-budget-depth", "int f(int n) { if n == 0 { return 0; } return 1 + f(n - 1); }\nvoid main() { int a = f(190); println(\"{}\", a); }", "190"),
+    ("depth-190", "int f(int n) { if n == 0 { return 0; } return 1 + f(n - 1); }\nvoid main() { int a = f(190); println(\"{}\", a); }", "190"),
     # Lambdas
     ("lambda-void", 'interface C { void take(int x); }\nvoid run(C c) { c.take(3); }\nvoid main() { List<int> l = new List(); run(x -> l.add(x)); println("{}", l.size()); }', "1"),
     ("lambda-this", 'interface F { int get(); }\nclass A { int v; F f() { return () -> this.v; } }\nvoid main() { A a = new A(1); F f = a.f(); a.v = 7; println("{}", f.get()); }', "7"),
@@ -92,6 +92,8 @@ FACTS = [
     ("after-return", "int f() { return 1; int x = 2; }\nvoid main() { }", ""),
     ("while-true-end", 'int f() { while true { return 3; } }\nvoid main() { println("{}", f()); }', "3"),
     ("index-once", 'int next(int[] c) { c[0] += 1; return c[0]; }\nvoid main() { int[] c = {0}; int[] a = {0, 0, 0}; a[next(c)] += 5; println("{} {} {}", a[0], a[1], c[0]); }', "0 5 1"),
+    ("mutable-global", "int count = 0;\nvoid main() { }", "Q0"),
+    ("nonnull-on-nonnull", 'class A { int v; }\nvoid main() { A? a = new A(1); if a != null { println("{}", a!.v); } A b = new A(2); println("{}", b!.v); }', "1\n2"),
     ("order", 'int tick(List<int> l, int v) { l.add(v); return v; }\nvoid main() { List<int> l = new List(); int r = tick(l, 1) - tick(l, 2) * tick(l, 3); println("{} {}{}{}", r, l[0], l[1], l[2]); }', "-5 123"),
     ("for-bound-once", 'void main() { int n = 3; int k = 0; for i in 0..n { n = 1; k += 1; } println("{}", k); }', "3"),
     ("depth", "int f(int n) { if n == 0 { return 0; } return 1 + f(n - 1); }\nvoid main() { int a = f(250); }", "Q0405"),
@@ -118,6 +120,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--qxide", required=True, help="a built qxide executable")
     p.add_argument("--only", default="", help="run the facts whose name contains this text")
+    p.add_argument("--engine", action="append", choices=["ast", "ir", "jit"], help="default: all three")
     p.add_argument("--show", action="store_true", help="print every result")
     a = p.parse_args()
     bad = count = 0
@@ -125,13 +128,15 @@ def main():
         for name, source, want in FACTS:
             if a.only not in name:
                 continue
-            count += 1
-            code, out, err = run(a.qxide, source, folder)
-            got = out if code == 0 else err.split("\n")[0]
-            holds = want in got if want.startswith("Q0") else code == 0 and want in out
-            bad += not holds
-            if a.show or not holds:
-                print(f"{'ok  ' if holds else 'DIFF'} {name}: {got!r}" + ("" if holds else f" (expected {want!r})"))
+            for engine in a.engine or ["ast", "ir", "jit"]:
+                count += 1
+                code, out, err = run(a.qxide, source, folder, ["--engine", engine])
+                got = out if code == 0 else err.split("\n")[0]
+                holds = want in got if want.startswith("Q0") else code == 0 and want in out
+                bad += not holds
+                if a.show or not holds:
+                    tail = "" if holds else f" (expected {want!r})"
+                    print(f"{'ok  ' if holds else 'DIFF'} {name} [{engine}]: {got!r}{tail}")
     print(f"{count - bad} of {count} facts hold")
     return bad != 0
 
