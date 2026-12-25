@@ -61,6 +61,8 @@ struct IfaceMethod {
     name: String,
     params: Vec<(Ty, bool)>,
     ret: Ty,
+    // It has a body in this interface or one above it.
+    default: bool,
 }
 
 impl IfaceMethod {
@@ -452,6 +454,11 @@ struct Checker {
     // The interfaces each struct and enum implements (keyed by the generic base; they may
     // mention its type parameters).
     impls: HashMap<Ty, Vec<Ty>>,
+    // The interfaces above each interface (keyed by the base; they may mention its parameters).
+    iface_above: HashMap<Ty, Vec<Ty>>,
+    // The methods each type takes from its interfaces, and those of two it cannot choose from.
+    defaults: Defaults,
+    unclear: HashSet<(Ty, String)>,
     // Bounds of the type parameters of the function being checked.
     bounds: HashMap<Ty, Ty>,
     // Method functions by method name: `len` -> [`Vec2.len`, ...].
@@ -547,6 +554,7 @@ pub fn check_infer(p: &Program, require_main: bool) -> (Vec<Diagnostic>, Inferre
     let constants = p.fns.iter().filter(|f| f.constant);
     c.constant_fns = constants.map(|f| f.name.name.clone()).collect();
     c.above = p.ancestors();
+    c.defaults = p.defaults();
     c.struct_decls(p);
     c.signatures(p, require_main);
     c.inheritance(p);
@@ -584,6 +592,9 @@ impl Checker {
             declared: HashSet::new(),
             ifaces: HashMap::new(),
             impls: HashMap::new(),
+            iface_above: HashMap::new(),
+            defaults: Defaults::default(),
+            unclear: HashSet::new(),
             bounds: HashMap::new(),
             method_fns: HashMap::new(),
             hint: None,
@@ -804,7 +815,12 @@ impl Checker {
                 continue;
             }
             let mut methods: Vec<IfaceMethod> = Vec::new();
+            self.extends(d);
             for m in &d.methods {
+                if m.from.is_some() {
+                    methods.push(self.iface_sig(d, m));
+                    continue;
+                }
                 if methods.iter().any(|x| x.name == m.name.name) {
                     self.err(
                         Code::Duplicate,
@@ -838,18 +854,11 @@ impl Checker {
                     }
                 }
                 self.array_ty_ok(m.ret, m.ret_span);
-                methods.push(IfaceMethod {
-                    name: m.name.name.clone(),
-                    params: m
-                        .params
-                        .iter()
-                        .map(|q| (q.ty, q.consume.is_some() && q.ty.is_quantum()))
-                        .collect(),
-                    ret: m.ret,
-                });
+                methods.push(self.iface_sig(d, m));
             }
             self.ifaces.insert(Ty::iface_named(&d.name.name), methods);
         }
+        self.same_methods(p);
         let owners = p
             .structs
             .iter()
@@ -879,6 +888,107 @@ impl Checker {
         }
     }
 
+    fn iface_sig(&self, d: &IfaceDecl, m: &MethodSig) -> IfaceMethod {
+        let quantum = |q: &Param| q.consume.is_some() && q.ty.is_quantum();
+        IfaceMethod {
+            name: m.name.name.clone(),
+            params: m.params.iter().map(|q| (q.ty, quantum(q))).collect(),
+            ret: m.ret,
+            default: self
+                .defaults
+                .get(Ty::iface_named(&d.name.name), &m.name.name)
+                .is_some(),
+        }
+    }
+
+    // `interface A extends B, C<int>`: interfaces, each once, without cycles.
+    fn extends(&mut self, d: &IfaceDecl) {
+        let t = Ty::iface_named(&d.name.name);
+        self.iface_above.insert(t, d.above.clone());
+        let mut seen = Vec::new();
+        for &(up, at) in &d.extends {
+            if !matches!(up, Ty::Iface(_)) {
+                self.err(Code::Interface, at, msg::not_an_interface(up.name()));
+            } else if self.generic_ok(up, at) {
+                if seen.contains(&up) {
+                    self.err(Code::Duplicate, at, msg::duplicate_def(up.name()));
+                }
+                seen.push(up);
+            }
+        }
+        if let (true, Some((_, at))) = (d.above.iter().any(|u| base_of(*u) == t), d.extends.first())
+        {
+            self.err(Code::Interface, *at, msg::parent_cycle(&d.name.name));
+        }
+    }
+
+    // A method that an interface has from several places, itself or the ones above, has one
+    // signature; and of two bodies it must choose by its own.
+    fn same_methods(&mut self, p: &Program) {
+        for d in &p.ifaces {
+            let own = Ty::iface_named(&d.name.name);
+            let Some(&(_, at)) = d.extends.first() else {
+                continue;
+            };
+            let mut seen: HashSet<String> = HashSet::new();
+            for &up in &d.above {
+                for m in self.iface_methods(up).unwrap_or_default() {
+                    let mine = self.ifaces.get(&own).into_iter().flatten();
+                    let mut mine = mine.filter(|x| x.name == m.name);
+                    let wrong = mine.any(|x| x.params != m.params || x.ret != m.ret);
+                    if wrong && seen.insert(m.name.clone()) {
+                        let decl = d.methods.iter().find(|x| x.name.name == m.name);
+                        let decl = decl.filter(|x| x.from.is_none());
+                        let at = decl.map_or(at, |x| x.name.span);
+                        let text = msg::iface_method_mismatch(&m.name, up.name(), &m.text());
+                        self.err(Code::Interface, at, text);
+                    }
+                }
+            }
+        }
+        for (t, m, a, b) in std::mem::take(&mut self.defaults.unclear) {
+            let named = |n: &Ident, of: fn(&str) -> Ty| of(&n.name) == t;
+            let structs = p
+                .structs
+                .iter()
+                .map(|s| (&s.name, named(&s.name, Ty::struct_named)));
+            let enums = p
+                .enums
+                .iter()
+                .map(|e| (&e.name, named(&e.name, Ty::enum_named)));
+            let ifaces = p
+                .ifaces
+                .iter()
+                .map(|i| (&i.name, named(&i.name, Ty::iface_named)));
+            let mut all = structs.chain(enums).chain(ifaces);
+            let at = all
+                .find(|(_, is)| *is)
+                .map_or(Span::default(), |(n, _)| n.span);
+            // Its interface has the same trouble and the error.
+            let above = |i: Ty| self.unclear.contains(&(i, m.clone()));
+            let mut list = p
+                .structs
+                .iter()
+                .filter(|s| Ty::struct_named(&s.name.name) == t)
+                .flat_map(|s| &s.implements);
+            let known = list.any(|(i, _)| above(base_of(*i)));
+            self.unclear.insert((t, m.clone()));
+            if !known {
+                let text = msg::unclear_default(t.name(), &m, a.name(), b.name());
+                self.err(Code::Interface, at, text).help = Some(msg::help_unclear_default(&m));
+            }
+        }
+    }
+
+    // Every interface above the interface `t`.
+    fn above_iface(&self, t: Ty) -> Vec<Ty> {
+        let args = t.generic_args().map_or(Vec::new(), |(_, a)| a);
+        let params = self.gparams.get(&base_of(t)).cloned().unwrap_or_default();
+        let map: HashMap<Ty, Ty> = params.into_iter().zip(args).collect();
+        let above = self.iface_above.get(&base_of(t)).into_iter().flatten();
+        above.map(|u| u.subst(&|p| map.get(&p).copied())).collect()
+    }
+
     // The methods an interface (or interface instance) requires, its type arguments substituted.
     fn iface_methods(&self, t: Ty) -> Option<Vec<IfaceMethod>> {
         if let Some(ms) = self.ifaces.get(&t) {
@@ -894,9 +1004,17 @@ impl Checker {
                     name: m.name.clone(),
                     params: m.params.iter().map(|&(t, c)| (sub(t), c)).collect(),
                     ret: sub(m.ret),
+                    default: m.default,
                 })
                 .collect(),
         )
+    }
+
+    // Those of them without a body: a lambda stands for an interface that has one.
+    fn open_methods(&self, t: Ty) -> Option<Vec<IfaceMethod>> {
+        let mut all = self.iface_methods(t)?;
+        all.retain(|m| !m.default);
+        Some(all)
     }
 
     // Whether a value of type `t` may be used where the interface `want` is expected: `t` is
@@ -906,7 +1024,11 @@ impl Checker {
             return true;
         }
         match t {
-            Ty::Param(_) => self.bounds.get(&t) == Some(&want),
+            Ty::Param(_) => {
+                let bound = self.bounds.get(&t).copied();
+                bound.is_some_and(|b| b == want || self.above_iface(b).contains(&want))
+            }
+            Ty::Iface(_) => self.above_iface(t).contains(&want),
             Ty::Struct(_) | Ty::Enum(_) => {
                 if self.above.get(&t).is_some_and(|a| a.contains(&want)) {
                     return true;
@@ -932,8 +1054,17 @@ impl Checker {
         let act = t.opt().unwrap_or(t);
         let base = |t: Ty| t.generic_args().map(|(b, _)| b);
         let want = base(want.opt().unwrap_or(want));
-        if want.is_none() || base(act) == want || !matches!(act, Ty::Struct(_) | Ty::Enum(_)) {
+        if want.is_none() || base(act) == want {
             return t;
+        }
+        let up = match act {
+            Ty::Struct(_) | Ty::Enum(_) => None,
+            Ty::Param(_) => self.bounds.get(&act).copied(),
+            _ => Some(act),
+        };
+        if let Some(i) = up {
+            let mut all = std::iter::once(i).chain(self.above_iface(i));
+            return all.find(|i| base(*i) == want).unwrap_or(t);
         }
         let above = self.above.get(&act).into_iter().flatten().copied();
         let own = self.impls.get(&act).into_iter().flatten().copied();
@@ -1099,10 +1230,12 @@ impl Checker {
             .find(|f| self.fns.contains_key(f))
     }
 
-    // Whether a class below `t` replaces the method `name`.
+    // Whether a class below `t` replaces the method `name`, or takes another default for it.
     fn replaced(&self, t: Ty, name: &str) -> bool {
+        let of = |t: Ty| self.defaults.get(t, name).map(|m| (&m.func, m.iface));
         self.above.iter().any(|(c, above)| {
-            above.contains(&t) && self.fns.contains_key(&format!("{}.{name}", c.name()))
+            above.contains(&t)
+                && (self.fns.contains_key(&format!("{}.{name}", c.name())) || of(*c) != of(t))
         })
     }
 
@@ -1194,6 +1327,7 @@ impl Checker {
             );
         for (ty, name, list) in owners {
             let valid = self.impls.get(&ty).cloned().unwrap_or_default();
+            let mut missing = HashSet::new();
             for &(i, at) in list {
                 if !valid.contains(&i) {
                     continue;
@@ -1213,6 +1347,13 @@ impl Checker {
                         self.method_fn(ty, &m.name).unwrap_or(fname)
                     };
                     let Some(sig) = self.fns.get(&fname) else {
+                        // Interfaces that both declare it have the same signature or an error.
+                        if self.defaults.get(ty, &m.name).is_some()
+                            || self.unclear.contains(&(base_of(ty), m.name.clone()))
+                            || !missing.insert(m.name.clone())
+                        {
+                            continue;
+                        }
                         self.err(
                             Code::Interface,
                             at,
@@ -1487,9 +1628,17 @@ impl Checker {
             if name == "main" {
                 main = Some(f);
             }
-            let tparams = self.type_params(&f.tparams, &type_names);
+            // The first type parameter of a default method is `this`; a call always knows them.
+            let of_iface =
+                f.method.is_some() && matches!(f.params.first().map(|q| q.ty), Some(Ty::Param(_)));
+            let tparams = if of_iface {
+                let all = f.tparams.iter().map(|p| Ty::param_named(&p.name));
+                all.collect()
+            } else {
+                self.type_params(&f.tparams, &type_names)
+            };
             // Type arguments are inferred from the arguments only.
-            for (p, t) in f.tparams.iter().zip(&tparams) {
+            for (p, t) in f.tparams.iter().zip(&tparams).filter(|_| !of_iface) {
                 if !f.params.iter().any(|q| mentions(q.ty, *t)) {
                     self.err(
                         Code::TypeArgs,
@@ -1581,7 +1730,10 @@ impl Checker {
         }
         // Which interface a lambda implements is not known yet: it may be any with one method.
         for i in &p.ifaces {
-            if let [m] = i.methods.as_slice() {
+            let t = Ty::iface_named(&i.name.name);
+            let own = |m: &&MethodSig| self.defaults.get(t, &m.name.name).is_none();
+            let open: Vec<&MethodSig> = i.methods.iter().filter(own).collect();
+            if let [m] = open.as_slice() {
                 let all = by_method.entry(&m.name.name).or_default();
                 all.extend(bodies.iter().map(String::as_str));
                 // A call written in a measured `if` looks here (`iface_method`).
@@ -1814,7 +1966,7 @@ impl Checker {
     ) -> Ty {
         let asked = std::mem::take(&mut self.asked);
         let iface = hint.filter(|t| matches!(t, Ty::Iface(_)));
-        let methods = iface.and_then(|t| self.iface_methods(t));
+        let methods = iface.and_then(|t| self.open_methods(t));
         let (Some(iface), Some([m])) = (iface, methods.as_deref()) else {
             if hint != Some(Ty::Error) {
                 self.err(Code::BadLambda, at, msg::lambda_target(hint.map(Ty::name)));
@@ -4196,6 +4348,11 @@ impl Checker {
                 return self.user_method(t, at, &id, args, span);
             }
         }
+        if !self.fns.contains_key(&fname) {
+            if let Some(ret) = self.default_method(t, at, name, args, span) {
+                return ret;
+            }
+        }
         let Some(sig) = self.fns.get(&fname) else {
             self.err(
                 Code::UnknownMethod,
@@ -4226,6 +4383,38 @@ impl Checker {
         };
         self.inferred.methods.insert(key(span), how);
         self.call_sig(&fname, name, call, Some((t, at)), args, span)
+    }
+
+    // `v.m(args)` where the type of `v` takes `m` from an interface; `None` if it does not.
+    fn default_method(
+        &mut self,
+        t: Ty,
+        at: Span,
+        name: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        let base = base_of(t);
+        let above = name.name.strip_prefix("super.");
+        let (of, m) = match above {
+            Some(m) => (self.above.get(&base)?.first().copied()?, m),
+            None => (base, name.name.as_str()),
+        };
+        let found = self.defaults.get(of, m)?.clone();
+        let map = self.inst(t).map_or(HashMap::new(), |(_, map)| map);
+        let iface = found.iface.subst(&|p| map.get(&p).copied());
+        let how = if above.is_none() && self.replaced(base, m) {
+            MethodCall::Dynamic
+        } else {
+            MethodCall::Static(found.func)
+        };
+        let mut id = name.clone();
+        id.name = m.to_string();
+        let ret = self.iface_method(t, iface, at, &id, args, span, how);
+        let mut tys = vec![if above.is_some() { of } else { t }];
+        tys.extend(iface.generic_args().map_or(Vec::new(), |(_, a)| a));
+        self.inferred.calls.insert(key(span), tys);
+        Some(ret)
     }
 
     // `v.m(args)` on an interface value or a value of a type parameter bounded by `iface`.
@@ -4411,7 +4600,7 @@ impl Checker {
                 unknown.any(|p| mentions(t, *p))
             };
             for (a, want) in later {
-                let methods = self.iface_methods(want).unwrap_or_default();
+                let methods = self.open_methods(want).unwrap_or_default();
                 if let ([m], true) = (&methods[..], open(want, &map)) {
                     let mut errors = Vec::new();
                     // `var ds = map(xs, x -> x * 2)`: what its body comes to.

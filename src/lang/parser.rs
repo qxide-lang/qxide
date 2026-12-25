@@ -158,6 +158,8 @@ const INOUT: &str = "inout";
 const EXTERN: &str = "extern";
 const IMPLEMENTS: &str = "implements";
 const EXTENDS: &str = "extends";
+// Before an interface method with a body (2026 edition).
+const DEFAULT: &str = "default";
 
 impl Parser {
     fn peek(&self) -> &Tok {
@@ -462,24 +464,56 @@ impl Parser {
         Ok(out)
     }
 
-    // `interface Name<T> { Ret method(Type a); ... }`
+    // `interface Name<T> { Ret method(Type a); ... }`; in the 2026 edition also `extends A, B` and
+    // `default Ret method(Type a) { ... }`.
     fn iface_decl(&mut self) -> PResult<IfaceDecl> {
         self.bump();
         let name = self.name()?;
         let params = self.type_params()?;
         self.tparams = params.iter().map(|p| p.name.clone()).collect();
+        let mut extends = Vec::new();
+        if features::modern() && self.eat_word(EXTENDS) {
+            extends.push(self.ty()?);
+            while self.eat(&Tok::Comma) {
+                extends.push(self.ty()?);
+            }
+        }
         self.expect(Tok::LBrace)?;
-        let mut methods = Vec::new();
+        let (mut methods, mut defaults) = (Vec::new(), Vec::new());
         while self.peek() != &Tok::RBrace {
+            // `default` is an ordinary name elsewhere, even of a type.
+            let default = features::modern()
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && !matches!(self.peek_at(2), Tok::LParen)
+                && self.eat_word(DEFAULT);
             let (ret, ret_span) = self.ty()?;
             let name = self.name()?;
+            if default {
+                let f = self.method(None, ret, ret_span, name.clone())?;
+                methods.push(MethodSig {
+                    name,
+                    params: f.params.clone(),
+                    ret,
+                    ret_span,
+                    default,
+                    from: None,
+                });
+                defaults.push(f);
+                continue;
+            }
             let params = self.params()?;
+            if features::modern() && self.peek() == &Tok::LBrace {
+                let e = self.unexpected(msg::expected_token("`;`", "`{`"));
+                return Err(e.with_help(msg::help_default_method()));
+            }
             self.expect(Tok::Semi)?;
             methods.push(MethodSig {
                 name,
                 params,
                 ret,
                 ret_span,
+                default,
+                from: None,
             });
         }
         self.expect(Tok::RBrace)?;
@@ -488,6 +522,9 @@ impl Parser {
             name,
             params,
             methods,
+            extends,
+            above: Vec::new(),
+            defaults,
         })
     }
 

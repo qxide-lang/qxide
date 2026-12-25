@@ -79,6 +79,8 @@ mod compound_tests;
 #[cfg(test)]
 mod edition_tests;
 #[cfg(test)]
+mod iface_tests;
+#[cfg(test)]
 mod names_tests;
 
 #[cfg(test)]

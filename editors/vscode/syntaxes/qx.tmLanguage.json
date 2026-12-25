@@ -118,6 +118,7 @@
         { "name": "storage.type.interface.qx", "match": "\\binterface\\b(?=\\s+[\\p{L}_])" },
         { "name": "keyword.other.implements.qx", "match": "\\bimplements\\b(?=\\s+[\\p{L}_])" },
         { "name": "keyword.other.extends.qx", "match": "\\bextends\\b(?=\\s+[\\p{L}_])" },
+        { "name": "storage.modifier.default.qx", "match": "\\bdefault\\b(?=\\s+[\\p{L}_][^;={]*\\()" },
         { "name": "variable.language.this.qx", "match": "\\bthis\\b" },
         {
           "name": "keyword.other.reserved.qx",

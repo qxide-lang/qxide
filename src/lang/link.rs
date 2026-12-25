@@ -803,15 +803,18 @@ impl Linker<'_> {
             // names them, `Program::lift_methods`).
             let mut structs = std::mem::take(&mut self.modules[m].program.structs);
             let mut enums = std::mem::take(&mut self.modules[m].program.enums);
+            let mut ifaces = std::mem::take(&mut self.modules[m].program.ifaces);
             let methods = structs
                 .iter_mut()
                 .flat_map(|s| &mut s.methods)
-                .chain(enums.iter_mut().flat_map(|e| &mut e.methods));
+                .chain(enums.iter_mut().flat_map(|e| &mut e.methods))
+                .chain(ifaces.iter_mut().flat_map(|i| &mut i.defaults));
             for f in methods {
                 self.rewrite_block(scope, &mut f.body);
             }
             self.modules[m].program.structs = structs;
             self.modules[m].program.enums = enums;
+            self.modules[m].program.ifaces = ifaces;
             let prefix = self.modules[m].prefix.clone();
             for f in &mut fns {
                 f.name.name = format!("{prefix}{}", f.name.name);

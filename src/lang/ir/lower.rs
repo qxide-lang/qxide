@@ -385,6 +385,8 @@ impl<'p, 'a> FnLower<'p, 'a> {
             dst
         } else if (matches!(want, IrTy::Iface(_))
             && matches!(have, IrTy::Struct(_) | IrTy::Enum(_)))
+            // An interface value as one of an interface above it.
+            || (matches!((want, have), (IrTy::Iface(_), IrTy::Iface(_))) && have != want)
             || (matches!(want, IrTy::Opt(_)) && have != want)
             || (matches!((want, have), (IrTy::Struct(_), IrTy::Struct(_))) && have != want)
         {
@@ -1165,7 +1167,11 @@ impl<'p, 'a> FnLower<'p, 'a> {
                     };
                     // An object of a class goes as an interface value, which native code calls.
                     let object = IrTy::of(Ty::iface_named("#object"));
-                    let mut regs = vec![self.widen_to(v, object)];
+                    let recv = match self.ty(v) {
+                        IrTy::Iface(_) => v,
+                        _ => self.widen_to(v, object),
+                    };
+                    let mut regs = vec![recv];
                     if matches!(self.ty(v), IrTy::Iface(_)) {
                         regs[0] = v;
                     }

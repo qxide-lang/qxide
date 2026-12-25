@@ -213,8 +213,9 @@ impl Checker<'_> {
                     && matches!(self.ty(*dst)?, IrTy::Struct(_)) => {}
             Inst::Upcast { dst, .. } if matches!(self.ty(*dst)?, IrTy::Opt(_)) => {}
             Inst::Upcast { dst, src } => {
-                if !matches!(self.ty(*src)?, IrTy::Struct(_) | IrTy::Enum(_)) {
-                    return Err(format!("%{src} is not a struct or enum"));
+                let from = self.ty(*src)?;
+                if !matches!(from, IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Iface(_)) {
+                    return Err(format!("%{src} is not a struct, enum or interface"));
                 }
                 if !matches!(self.ty(*dst)?, IrTy::Iface(_)) {
                     return Err(format!("%{dst} is not an interface"));

@@ -1,6 +1,6 @@
 // Untyped AST produced by the parser; the checker validates it in place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::diag::Span;
@@ -501,9 +501,182 @@ impl Program {
         out
     }
 
+    /// Every interface above the interface `t`, nearest first; `t` itself is among them if its
+    /// parents form a cycle.
+    pub fn supers(&self, t: Ty) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        let mut next = vec![t];
+        while !next.is_empty() {
+            let mut level = Vec::new();
+            for t in next {
+                let (base, args) = t.generic_args().unwrap_or((t, Vec::new()));
+                let mut all = self.ifaces.iter();
+                let Some(d) = all.find(|d| Ty::iface_named(&d.name.name) == base) else {
+                    continue;
+                };
+                let params = d.params.iter().map(|p| Ty::param_named(&p.name));
+                let map: HashMap<Ty, Ty> = params.zip(args).collect();
+                for (up, _) in &d.extends {
+                    let up = up.subst(&|p| map.get(&p).copied());
+                    let same = |o: &Ty| base_of(*o) == base_of(up);
+                    // `interface A<T> extends A<List<T>>` never ends.
+                    let endless = out.iter().filter(|o| same(o)).count() > MAX_SAME_IFACE;
+                    if matches!(up, Ty::Iface(_)) && !out.contains(&up) && !endless {
+                        out.push(up);
+                        level.push(up);
+                    }
+                }
+            }
+            next = level;
+        }
+        out
+    }
+
+    // Gives every interface the methods of the ones above it, and every type the interfaces above
+    // the ones it implements.
+    fn inherit_ifaces(&mut self) {
+        if self.ifaces.iter().all(|d| d.extends.is_empty()) {
+            return;
+        }
+        let own = self.ifaces.clone();
+        for k in 0..own.len() {
+            let supers = self.supers(own[k].itself());
+            for &up in &supers {
+                let (base, args) = up.generic_args().unwrap_or((up, Vec::new()));
+                let Some(d) = own.iter().find(|d| Ty::iface_named(&d.name.name) == base) else {
+                    continue;
+                };
+                let params = d.params.iter().map(|p| Ty::param_named(&p.name));
+                let map: HashMap<Ty, Ty> = params.zip(args).collect();
+                let sub = |t: Ty| t.subst(&|p| map.get(&p).copied());
+                let to = &mut self.ifaces[k];
+                for m in &d.methods {
+                    if to.methods.iter().any(|x| x.name.name == m.name.name) {
+                        continue;
+                    }
+                    let mut m = m.clone();
+                    m.ret = sub(m.ret);
+                    m.params.iter_mut().for_each(|p| p.ty = sub(p.ty));
+                    m.from = Some(up);
+                    to.methods.push(m);
+                }
+            }
+            self.ifaces[k].above = supers;
+        }
+        let above = |t: Ty| {
+            let (base, args) = t.generic_args().unwrap_or((t, Vec::new()));
+            let d = self
+                .ifaces
+                .iter()
+                .find(|d| Ty::iface_named(&d.name.name) == base);
+            let params = d.into_iter().flat_map(|d| &d.params);
+            let map: HashMap<Ty, Ty> = params.map(|p| Ty::param_named(&p.name)).zip(args).collect();
+            let list = d.into_iter().flat_map(|d| &d.above);
+            list.map(|t| t.subst(&|p| map.get(&p).copied()))
+                .collect::<Vec<Ty>>()
+        };
+        let structs = self.structs.iter_mut().map(|s| &mut s.implements);
+        for list in structs.chain(self.enums.iter_mut().map(|e| &mut e.implements)) {
+            for (t, at) in list.clone() {
+                for up in above(t) {
+                    if !list.iter().any(|(t, _)| *t == up) {
+                        list.push((up, at));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The default methods each struct, enum and interface gets from its interfaces, as it has no
+    /// method of that name itself. A method an interface declares again hides the one above it.
+    /// Two that remain, or one beside a method without a body, are ambiguous.
+    pub fn defaults(&self) -> Defaults {
+        let mut out = Defaults::default();
+        if self
+            .ifaces
+            .iter()
+            .all(|d| d.methods.iter().all(|m| !m.default))
+        {
+            return out;
+        }
+        let decls: HashMap<Ty, &IfaceDecl> = self
+            .ifaces
+            .iter()
+            .map(|d| (Ty::iface_named(&d.name.name), d))
+            .collect();
+        let mut own: HashSet<(Ty, &str)> = HashSet::new();
+        for f in &self.fns {
+            if let (Some(m), Some(this)) = (&f.method, f.params.first()) {
+                own.insert((base_of(this.ty), m));
+            }
+        }
+        let classes = self.ancestors();
+        let none = Vec::new();
+        let list = |l: &[(Ty, Span)]| l.iter().map(|(t, _)| *t).collect::<Vec<Ty>>();
+        let structs = self
+            .structs
+            .iter()
+            .map(|s| (Ty::struct_named(&s.name.name), list(&s.implements)));
+        let enums = self
+            .enums
+            .iter()
+            .map(|e| (Ty::enum_named(&e.name.name), list(&e.implements)));
+        let ifaces = self.ifaces.iter().map(|d| {
+            let mut all = vec![d.itself()];
+            all.extend(&d.above);
+            (Ty::iface_named(&d.name.name), all)
+        });
+        for (t, list) in structs.chain(enums).chain(ifaces) {
+            // An instance `Box<int>` has the methods of `Box`.
+            let above = classes.get(&t).unwrap_or(&none);
+            let has = |m: &str| {
+                own.contains(&(base_of(t), m)) || above.iter().any(|a| own.contains(&(*a, m)))
+            };
+            let mut found: Vec<(&str, Vec<(Ty, bool)>)> = Vec::new();
+            for &i in &list {
+                let Some(d) = decls.get(&base_of(i)) else {
+                    continue;
+                };
+                for m in d.methods.iter().filter(|m| m.from.is_none()) {
+                    let name = m.name.name.as_str();
+                    if has(name) {
+                        continue;
+                    }
+                    match found.iter_mut().find(|(n, _)| *n == name) {
+                        Some((_, by)) => by.push((i, m.default)),
+                        None => found.push((name, vec![(i, m.default)])),
+                    }
+                }
+            }
+            for (m, by) in found {
+                let hidden = |i: Ty| {
+                    let mut others = by.iter().filter(|(o, _)| *o != i);
+                    others.any(|(o, _)| decls[&base_of(*o)].is_below(*o, i))
+                };
+                let left: Vec<(Ty, bool)> =
+                    by.iter().copied().filter(|(i, _)| !hidden(*i)).collect();
+                match left[..] {
+                    [(iface, true)] => out.of.entry(t).or_default().push(DefaultMethod {
+                        name: m.to_string(),
+                        func: format!("{}.{m}", base_of(iface).name()),
+                        iface,
+                    }),
+                    [(a, x), (b, y), ..] if left.iter().any(|(_, d)| *d) => {
+                        // Name one with a body.
+                        let (a, b) = if x || !y { (a, b) } else { (b, a) };
+                        out.unclear.push((t, m.to_string(), a, b));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Gives every class the fields and interfaces of the classes above it, their fields first:
     /// a field has the same index in an object of a class and of the classes below it.
     pub fn inherit(&mut self) {
+        self.inherit_ifaces();
         let above = self.ancestors();
         if above.values().all(Vec::is_empty) {
             return;
@@ -558,6 +731,31 @@ impl Program {
 
     pub fn lift_methods(&mut self) {
         let mut lifted = Vec::new();
+        // A default method is a function for any type that implements the interface: `this` is a
+        // type parameter with the name of the interface, bounded by it.
+        for d in &mut self.ifaces {
+            let (iface, name) = (d.itself(), &d.name);
+            for mut f in std::mem::take(&mut d.defaults) {
+                let method = std::mem::take(&mut f.name.name);
+                f.name.name = format!("{}.{method}", name.name);
+                f.tparams = std::iter::once(name).chain(&d.params).cloned().collect();
+                f.bounds = vec![None; f.tparams.len()];
+                f.bounds[0] = Some((iface, name.span));
+                let this = Param {
+                    consume: None,
+                    inout: None,
+                    name: Ident {
+                        name: "this".to_string(),
+                        span: f.name.span,
+                    },
+                    ty: Ty::param_named(&name.name),
+                    ty_span: name.span,
+                };
+                f.params.insert(0, this);
+                f.method = Some(method);
+                lifted.push(f);
+            }
+        }
         let owners = self
             .structs
             .iter_mut()
@@ -610,13 +808,77 @@ impl Program {
     }
 }
 
+// How often one generic interface may be above another with different type arguments.
+const MAX_SAME_IFACE: usize = 16;
+
+/// The generic type of an instance, or the type itself.
+pub fn base_of(t: Ty) -> Ty {
+    t.generic_args().map_or(t, |(b, _)| b)
+}
+
+/// A method a type takes from an interface (`Program::defaults`).
+#[derive(Debug, Clone)]
+pub struct DefaultMethod {
+    pub name: String,
+    /// The function `Shape.describe`, whose type arguments are the type and those of `iface`.
+    pub func: String,
+    /// The interface that has the body; it may mention the type's own parameters.
+    pub iface: Ty,
+}
+
+#[derive(Debug, Default)]
+pub struct Defaults {
+    /// By type, a generic one by its base.
+    pub of: HashMap<Ty, Vec<DefaultMethod>>,
+    /// A type, a method and two interfaces of which neither is above the other.
+    pub unclear: Vec<(Ty, String, Ty, Ty)>,
+}
+
+impl Defaults {
+    pub fn get(&self, t: Ty, name: &str) -> Option<&DefaultMethod> {
+        self.of.get(&base_of(t))?.iter().find(|m| m.name == name)
+    }
+}
+
+impl IfaceDecl {
+    /// The interface as a type: `Ordered<T>` for a generic one.
+    pub fn itself(&self) -> Ty {
+        let base = Ty::iface_named(&self.name.name);
+        if self.params.is_empty() {
+            return base;
+        }
+        let args: Vec<Ty> = self
+            .params
+            .iter()
+            .map(|p| Ty::param_named(&p.name))
+            .collect();
+        Ty::instance(base, &args)
+    }
+
+    // Whether `up` is above `t`, which is this interface or an instance of it.
+    fn is_below(&self, t: Ty, up: Ty) -> bool {
+        let args = t.generic_args().map_or(Vec::new(), |(_, a)| a);
+        let params = self.params.iter().map(|p| Ty::param_named(&p.name));
+        let map: HashMap<Ty, Ty> = params.zip(args).collect();
+        let mut above = self.above.iter();
+        above.any(|a| a.subst(&|p| map.get(&p).copied()) == up)
+    }
+}
+
 /// `interface Shape { double area(); }` or `interface Ordered<T> { int compare(T other); }`
 #[derive(Debug, Clone)]
 pub struct IfaceDecl {
     pub name: Ident,
     // Type parameters (`<T>`), empty for an ordinary interface.
     pub params: Vec<Ident>,
+    // Its own, and after them those of the interfaces above (`Program::inherit`).
     pub methods: Vec<MethodSig>,
+    // `extends Named, Ordered<int>` of the 2026 edition, and where each is written.
+    pub extends: Vec<(Ty, Span)>,
+    // Every interface above it (`Program::inherit`).
+    pub above: Vec<Ty>,
+    // The methods with a body (`Program::lift_methods` moves them to `fns`).
+    pub defaults: Vec<FnDecl>,
 }
 
 /// A method an interface requires: `double area();`
@@ -626,6 +888,10 @@ pub struct MethodSig {
     pub params: Vec<Param>,
     pub ret: Ty,
     pub ret_span: Span,
+    // `default` of the 2026 edition: it has a body, which a type may keep or replace.
+    pub default: bool,
+    // The interface above that declares it (`Program::inherit`).
+    pub from: Option<Ty>,
 }
 
 /// `enum Shape { Circle(double r), Empty }` or `enum Option<T> { None, Some(T value) }`

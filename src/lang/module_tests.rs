@@ -728,3 +728,15 @@ void main() {
         assert!(run(class, [app, false, false]).is_err(), "{app}");
     }
 }
+
+// The body of a default method calls the functions of its own file.
+#[test]
+fn default_methods_across_modules() {
+    let lib = "interface Base { int n(); default int more() { return helper(this.n()); } }\ninterface Top extends Base { }\nclass A implements Top { int k; int n() { return this.k; } }\nint helper(int n) { return n * 10; }\npublic A make(int n) { return new A(n); }\npublic Top top(int n) { return new A(n); }\npublic <T extends Base> int of(T t) { return t.more(); }\n";
+    let files = [("bell_utils/src/lib.qx", lib)];
+    let entry = "import bell_utils.make;\nimport bell_utils.top;\nimport bell_utils.of;\n\nint helper(int n) { return 0; }\nvoid main() {\n    var a = make(2);\n    var b = top(3);\n    println(\"{} {} {} {}\", a.more(), b.more(), of(a), helper(1));\n}\n";
+    for main in [true, false] {
+        let out = run_editions(entry, &files, 1, [main, true, false]);
+        assert_eq!(out, Ok("20 30 20 0\n".to_string()));
+    }
+}

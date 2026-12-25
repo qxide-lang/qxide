@@ -1456,3 +1456,16 @@ pub fn bits_beside_equality() -> String {
 pub fn help_bits_beside_equality() -> String {
     "they bind tighter than `==` here and looser in Java; write `(a == b) & c` for what Java reads, or `a == (b & c)`".into()
 }
+
+pub fn unclear_default(ty: &str, method: &str, a: &str, b: &str) -> String {
+    format!("`{ty}` has the method `{method}` from both `{a}` and `{b}`")
+}
+
+pub fn help_unclear_default(method: &str) -> String {
+    format!("write `{method}` in it to choose what it does")
+}
+
+pub fn help_default_method() -> String {
+    "a method with a body in an interface begins with `default`: `default int size() { ... }`"
+        .into()
+}

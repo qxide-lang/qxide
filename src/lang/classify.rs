@@ -137,6 +137,7 @@ fn next_array(
     let mut found = None;
     let methods = p.structs.iter_mut().flat_map(|s| &mut s.methods);
     let methods = methods.chain(p.enums.iter_mut().flat_map(|e| &mut e.methods));
+    let methods = methods.chain(p.ifaces.iter_mut().flat_map(|i| &mut i.defaults));
     for f in methods.chain(&mut p.fns) {
         names::visit(&mut f.body, &mut |e| {
             let ExprKind::NewArray { ty, dims } = &e.kind else {

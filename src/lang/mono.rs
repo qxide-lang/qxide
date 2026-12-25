@@ -37,6 +37,11 @@ struct Mono<'a> {
     // Methods of each generic struct and enum (by generic base): instances of a type that
     // implements an interface get all of them, since an interface call may reach any.
     methods_of: HashMap<Ty, Vec<String>>,
+    // The default methods each type takes from its interfaces.
+    defaults_of: Defaults,
+    // The classes above each class, and the methods written in structs and enums.
+    above: HashMap<Ty, Vec<Ty>>,
+    own: HashSet<String>,
     // `new T[n]` in generic code, as (span, element type after substitution): checked once all
     // instances exist, since an interface element type has no default value.
     defaults: Vec<(Span, Ty)>,
@@ -68,6 +73,9 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
             }
         }
     }
+    let (defaults_of, above) = (p.defaults(), p.ancestors());
+    let methods = p.fns.iter().filter(|f| f.method.is_some());
+    let own = methods.map(|f| f.name.name.clone()).collect();
     let (gen_fns, fns): (Vec<FnDecl>, Vec<FnDecl>) =
         p.fns.into_iter().partition(|f| !f.tparams.is_empty());
     let (gen_structs, structs): (Vec<StructDecl>, Vec<StructDecl>) =
@@ -97,6 +105,9 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         enums,
         count: 0,
         methods_of,
+        defaults_of,
+        above,
+        own,
         defaults: Vec::new(),
         values,
         copied: Vec::new(),
@@ -117,6 +128,22 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
         .collect();
     for (t, at) in concrete {
         m.need(t, at)?;
+    }
+    // An interface call may reach the default methods of any type.
+    let structs = m
+        .structs
+        .iter()
+        .map(|s| (Ty::struct_named(&s.name.name), s.name.span));
+    let enums = m
+        .enums
+        .iter()
+        .map(|e| (Ty::enum_named(&e.name.name), e.name.span));
+    let all: Vec<(Ty, Span)> = structs.chain(enums).collect();
+    for (t, at) in all {
+        // `need` has done the instances.
+        if !m.types_done.contains(&t) {
+            m.default_methods(t, t, &none, at)?;
+        }
     }
     let mut out = Vec::with_capacity(fns.len());
     for mut f in fns {
@@ -247,6 +274,14 @@ impl Mono<'_> {
                     self.instance_fn(&f, args.clone(), at)?;
                 }
             }
+            let params = match (self.gen_structs.get(&base), self.gen_enums.get(&base)) {
+                (Some(g), _) => g.params.as_slice(),
+                (_, Some(g)) => g.params.as_slice(),
+                _ => &[],
+            };
+            let params = params.iter().map(|p| Ty::param_named(&p.name));
+            let map: Subst = params.zip(args.iter().copied()).collect();
+            self.default_methods(base, t, &map, at)?;
             if let Some(g) = self.gen_structs.get(&base) {
                 let mut s = g.clone();
                 for f in &mut s.fields {
@@ -280,6 +315,60 @@ impl Mono<'_> {
             }
         }
         Ok(())
+    }
+
+    // The instances of the default methods of `t`, an instance of the type `base` by `map`. There
+    // are only as many as types and methods, so they do not count towards the limit.
+    fn default_methods(&mut self, base: Ty, t: Ty, map: &Subst, at: Span) -> R<()> {
+        // A call on an interface value runs the method of the object in it.
+        if matches!(base, Ty::Iface(_)) {
+            return Ok(());
+        }
+        for m in self.defaults_of.of.get(&base).cloned().unwrap_or_default() {
+            let tys = self.default_args(&m, t, map, at)?;
+            let count = self.count;
+            self.instance_fn(&m.func, tys, at)?;
+            self.count = count;
+        }
+        Ok(())
+    }
+
+    fn default_args(&mut self, m: &DefaultMethod, t: Ty, map: &Subst, at: Span) -> R<Vec<Ty>> {
+        let mut tys = vec![t];
+        let args = m.iface.generic_args().map_or(Vec::new(), |(_, a)| a);
+        for a in args {
+            tys.push(self.ty(a, map, at)?);
+        }
+        Ok(tys)
+    }
+
+    // The function a call of the method `name` runs on a value of the concrete type `t`, and its
+    // type arguments. `None` where the object's class decides at run time.
+    fn resolve(&mut self, t: Ty, name: &str, at: Span) -> R<Option<(String, Vec<Ty>)>> {
+        let (base, args) = t.generic_args().unwrap_or((t, Vec::new()));
+        let below = self.above.values().any(|a| a.contains(&t));
+        if below {
+            return Ok(None);
+        }
+        let above = self.above.get(&t).into_iter().flatten().copied();
+        for c in std::iter::once(base).chain(above) {
+            let f = format!("{}.{name}", c.key_name());
+            if self.own.contains(&f) {
+                return Ok(Some((f, args)));
+            }
+        }
+        let Some(m) = self.defaults_of.get(base, name).cloned() else {
+            return Ok(Some((format!("{}.{name}", base.key_name()), args)));
+        };
+        let params = match (self.gen_structs.get(&base), self.gen_enums.get(&base)) {
+            (Some(g), _) => g.params.as_slice(),
+            (_, Some(g)) => g.params.as_slice(),
+            _ => &[],
+        };
+        let params = params.iter().map(|p| Ty::param_named(&p.name));
+        let map: Subst = params.zip(args).collect();
+        let tys = self.default_args(&m, t, &map, at)?;
+        Ok(Some((m.func, tys)))
     }
 
     // Names the instance `name<args>` of the generic function `name` and queues it once.
@@ -365,9 +454,9 @@ impl Mono<'_> {
                 if !matches!(t, Ty::Struct(_) | Ty::Enum(_)) {
                     return Ok(());
                 }
-                match t.generic_args() {
-                    Some((base, args)) => (format!("{}.{}", base.key_name(), name.name), args),
-                    None => (format!("{}.{}", t.key_name(), name.name), Vec::new()),
+                match self.resolve(t, &name.name, at)? {
+                    Some(f) => f,
+                    None => return Ok(()),
                 }
             }
             _ => return Ok(()),

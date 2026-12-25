@@ -46,6 +46,42 @@ fn field(name: &str) -> String {
 struct Home {
     tparams: Vec<Ident>,
     modern: bool,
+    // In a default method, the type parameter of `this` and the interface.
+    this: Option<(Ty, Ty)>,
+}
+
+impl Home {
+    fn of(f: &FnDecl) -> Home {
+        let this = f
+            .params
+            .first()
+            .filter(|_| f.method.is_some())
+            .map(|p| p.ty);
+        let iface = f.bounds.first().copied().flatten();
+        Home {
+            tparams: f.tparams.clone(),
+            modern: f.modern,
+            this: this
+                .filter(|t| matches!(t, Ty::Param(_)))
+                .zip(iface.map(|(t, _)| t)),
+        }
+    }
+
+    // The type arguments of the struct of a lambda with these captures. It holds the `this` of a
+    // default method as an interface value: a struct for each type of `this` would implement the
+    // interface too, and so need the method for itself, without end.
+    fn args(&self, captures: &[(String, Ty, Span)]) -> Vec<Ty> {
+        let params = self.tparams.iter().map(|p| Ty::param_named(&p.name));
+        let plain = |t: Ty, this: Ty| {
+            t.opt().unwrap_or(t) == this || t.subst(&|p| (p == this).then_some(Ty::Error)) == t
+        };
+        match self.this {
+            Some((this, iface)) if captures.iter().all(|(_, t, _)| plain(*t, this)) => {
+                params.map(|p| if p == this { iface } else { p }).collect()
+            }
+            _ => params.collect(),
+        }
+    }
 }
 
 /// Whether `s` is a struct `lift` made.
@@ -60,11 +96,14 @@ pub fn lift(p: &mut Program, lambdas: &Lambdas) {
     }
     let mut structs = Vec::new();
     for f in &mut p.fns {
-        let home = Home {
-            tparams: f.tparams.clone(),
-            modern: f.modern,
-        };
+        let home = Home::of(f);
         body(&mut f.body, lambdas, &home, &mut structs);
+    }
+    for s in &mut structs {
+        if let Some(&(iface, at)) = s.implements.first() {
+            let above = p.supers(iface).into_iter();
+            s.implements.extend(above.map(|t| (t, at)));
+        }
     }
     p.structs.extend(structs);
     p.lift_methods();
@@ -199,12 +238,7 @@ fn lambda(e: &mut Expr, lambdas: &Lambdas, home: &Home, out: &mut Vec<StructDecl
     let ty = if home.tparams.is_empty() {
         base
     } else {
-        let args: Vec<Ty> = home
-            .tparams
-            .iter()
-            .map(|p| Ty::param_named(&p.name))
-            .collect();
-        Ty::instance(base, &args)
+        Ty::instance(base, &home.args(&l.captures))
     };
     e.kind = ExprKind::NewStruct { ty, args };
 }
