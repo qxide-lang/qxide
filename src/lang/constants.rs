@@ -161,8 +161,15 @@ impl Eval<'_> {
                 match (op, &l, &r) {
                     (BinOp::And, Value::Bool(a), Value::Bool(b)) => Value::Bool(*a && *b),
                     (BinOp::Or, Value::Bool(a), Value::Bool(b)) => Value::Bool(*a || *b),
-                    (BinOp::Add, Value::Str(a), Value::Str(b)) => {
-                        Value::Str(format!("{a}{b}").into())
+                    // `"v" + 2` too: either side may be the text.
+                    (BinOp::Add | BinOp::Eq | BinOp::Ne, Value::Str(_), _)
+                    | (BinOp::Add | BinOp::Eq | BinOp::Ne, _, Value::Str(_)) => {
+                        let text = |v: &Value| Ok(machine::concat_text(v, e.span)?.into_owned());
+                        let (a, b) = (text(&l)?, text(&r)?);
+                        match op {
+                            BinOp::Add => Value::Str((a + &b).into()),
+                            _ => Value::Bool((a == b) == (*op == BinOp::Eq)),
+                        }
                     }
                     _ => machine::binary(*op, l, r, e.span)?,
                 }

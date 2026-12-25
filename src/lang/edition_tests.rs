@@ -802,3 +802,12 @@ void main() {
         }
     });
 }
+
+#[test]
+fn a_constant_may_join_text_and_numbers() {
+    let out = run("final int N = 2; final String A = \"k\" + N; final String B = N + \"-\" + 1.5f + true + 2.0 + 7L; final boolean C = A == \"k2\"; final boolean D = A != \"k\" + 2; void main() { println(\"{} {} {} {}\", A, B, C, D); println(\"{}\", N + \"-\" + 1.5f + true + 2.0 + 7L); }");
+    assert!(
+        out.contains(r"k2 2-1.5true2.07 true false\n2-1.5true2.07\n"),
+        "{out}"
+    );
+}

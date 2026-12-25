@@ -26,6 +26,7 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 
 - **Uneven JIT speed**: a loop that keeps a `double` on the stack could run up to four times slower, depending on where the stack began. Such values are now aligned.
 - **Nullable fields of a later class**: in the 2026 edition, a field or enum value of type `Node?` was reported as `Q0236` when `class Node` came later in the file.
+- **Constants that join text and numbers** (2026 edition): `final String NAME = "v" + 2;` stopped with an internal error (`Q0412`).
 - **`inf` and `nan` are not numbers**: `parseDouble()` and `tryParseDouble()` accepted `"inf"`, `"infinity"` and `"nan"`. They now take only a sign, digits, a fraction and an exponent, as documented, and report anything else as `Q0419` or `Err`.
 
 ### Removed
