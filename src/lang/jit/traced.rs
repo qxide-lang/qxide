@@ -5,7 +5,7 @@
 
 use super::super::ast::TyId;
 use super::super::heap::shapes::{Kind, Shapes, Slot};
-use super::super::heap::{Heap, HEADER};
+use super::super::heap::{Heap, Ref, HEADER};
 use super::super::ir::exec::Traced;
 use super::super::ir::objects::list::{DATA, LEN};
 use super::super::ir::objects::map::LIVE;
