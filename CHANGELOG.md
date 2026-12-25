@@ -17,6 +17,7 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 
 ### Fixed
 
+- **Nullable fields of a later class**: in the 2026 edition, a field or enum value of type `Node?` was reported as `Q0236` when `class Node` came later in the file.
 - **`inf` and `nan` are not numbers**: `parseDouble()` and `tryParseDouble()` accepted `"inf"`, `"infinity"` and `"nan"`. They now take only a sign, digits, a fraction and an exponent, as documented, and report anything else as `Q0419` or `Err`.
 
 ### Removed

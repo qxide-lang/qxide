@@ -681,8 +681,7 @@ impl Checker {
                 self.gparams.entry(ty).or_insert(tys);
             }
         }
-        // Structs and enums share one namespace of type names.
-        let mut names = HashSet::new();
+        // A field may name a later class.
         for s in &p.structs {
             let ty = Ty::struct_named(&s.name.name);
             if s.class {
@@ -691,6 +690,11 @@ impl Checker {
             if s.value {
                 self.values.insert(ty);
             }
+        }
+        // Structs and enums share one namespace of type names.
+        let mut names = HashSet::new();
+        for s in &p.structs {
+            let ty = Ty::struct_named(&s.name.name);
             if !names.insert(s.name.name.as_str()) {
                 self.err(
                     Code::Duplicate,

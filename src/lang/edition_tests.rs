@@ -533,3 +533,10 @@ void main() {
     let out = run("void main() { println(\"{}\", \"inf\".parseDouble()); }");
     assert!(out.contains("Q0419"), "{out}");
 }
+
+#[test]
+fn a_field_may_be_a_later_class_or_null() {
+    let src = "struct Slot { Node? of; int n; }\nenum Find { No, Yes(Node? of) }\nclass Tree { Node? root; }\nclass Node { int id; Node? next; }\nvoid main() { Tree t = new Tree(null); println(\"{}\", t.root == null); t.root = new Node(4, null); Slot s = new Slot(t.root, 2); Node? n = s.of; if n != null { println(\"{}\", n.id + s.n); } }";
+    let out = run(src);
+    assert!(out.contains(r"true\n6\n"), "{out}");
+}
