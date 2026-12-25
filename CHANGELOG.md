@@ -11,6 +11,7 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 - **Warning where a copied struct makes a difference** (`Q0804`, 2026 edition): a `struct` is copied where Java would share the object. The check points out changes that only reach a copy, such as `Vec v = e.pos; v.x = 1;`. The program runs as before.
 - **Interfaces that extend others, with default methods** (2026 edition): `interface Shape extends Named { double area(); default String hello() { ... } }`. A type keeps a default method or replaces it. Two unrelated defaults of one name are `Q0232`.
 - **`match` arms with several patterns and constants** (2026 edition): `STONE | DIRT => { ... }`, `1 | 2 => { ... }`. A name is a top-level constant, or a variant where the value is an enum.
+- **`==` and `Map` keys for enums without payloads** (2026 edition): `if b == Block.Air { ... }`, `Map<Block, int>`, also as a field of a struct key.
 - **`tryParseLong()`** (2026 edition): gives a `Result<long, String>`. `tryParseInt()` now gives a `Result<int, String>` there, with `Err` for a number that does not fit 32 bits; the first edition keeps its 64-bit result.
 - **`&`, `|` and `^` on `boolean`** (2026 edition), also as `&=`, `|=` and `^=`. Both sides run, as in Java. Next to `==` or `!=` they need parentheses, because they bind tighter than comparisons here.
 

@@ -385,7 +385,7 @@ int walk(Map<Pos, int> m, int n) { Pos p = new Pos(0, 0); for i in 0..n { m.put(
 void main() { println(\"{}\", walk(new Map<Pos, int>(), 100)); }");
     assert!(count.contains("Text("), "{count}");
     for fields in ["double d;", "float f;", "int[] a;", "E e;", "Bad2 b;"] {
-        let out = run(&format!("enum E {{ A, B }} struct Bad2 {{ List<int> l; }} struct Bad {{ int x; {fields} }} void main() {{ Map<Bad, int> m = new Map(); }}"));
+        let out = run(&format!("enum E {{ A, B(int n) }} struct Bad2 {{ List<int> l; }} struct Bad {{ int x; {fields} }} void main() {{ Map<Bad, int> m = new Map(); }}"));
         assert!(out.contains("Q0230"), "{fields}\n{out}");
     }
 }
@@ -748,5 +748,57 @@ fn mistakes_in_patterns_are_errors() {
             "void main() { match 1 { 1 | 2 => { } _ => { } } }",
         );
         assert!(out.contains("Q01"), "{out}");
+    });
+}
+
+#[test]
+fn enums_without_payloads_compare_and_are_keys() {
+    let src = "interface Named { String name(); }
+enum Block implements Named { Air, Stone, Dirt; String name() { match this { Air => { return \"air\"; } Stone => { return \"stone\"; } Dirt => { return \"dirt\"; } } } }
+enum Face { Up, Down } struct Key { Face f; int n; } class Cell { Block b; }
+enum One<T> { Only }
+int count(Block[] bs, Block want) { int n = 0; for b in bs { if b == want { n += 1; } if b != want && b != Block.Air { n += 100; } } return n; }
+int walk(int n) { Map<Block, int> m = new Map(); Block[] all = {Block.Dirt, Block.Air, Block.Stone}; for i in 0..n { Block b = all[i * i % 3]; m.put(b, m.getOrDefault(b, 0) + i); }
+    int s = 0; for k in m.keys() { s = s * 1000 + m.getOrDefault(k, 0); if k == Block.Air { s += 1; } } return s; }
+void main() {
+    Block[] bs = new Block[5]; bs[1] = Block.Stone; bs[2] = Block.Dirt; bs[4] = bs[1];
+    println(\"{} {} {}\", count(bs, Block.Stone), count(bs, Block.Air), bs[1] == bs[4]);
+    Cell c = new Cell(Block.Dirt); println(\"{} {}\", c.b == Block.Dirt, c.b != bs[2]);
+    Map<Block, String> m = new Map(); m.put(Block.Dirt, \"d\"); m.put(Block.Stone, \"s\"); m.put(Block.Dirt, \"e\");
+    println(\"{} {} {} {}\", m.size(), m.getOrDefault(Block.Dirt, \"-\"), m.getOrDefault(Block.Air, \"-\"), m.containsKey(Block.Stone));
+    for k in m.keys() { println(\"{}\", k.name()); }
+    m.remove(Block.Dirt); println(\"{} {}\", m.size(), m.containsKey(Block.Dirt));
+    Map<Key, int> d = new Map(); for i in 0..20 { d.put(new Key(Face.Up, i), i); d.put(new Key(Face.Down, i), -i); }
+    println(\"{} {} {}\", d.size(), d.getOrDefault(new Key(Face.Down, 7), 0), d.getOrDefault(new Key(Face.Up, 7), 0));
+    One<int> o = One.Only; println(\"{} {}\", walk(30), o == o);
+    List<Block> l = new List(); l.add(Block.Stone); println(\"{} {}\", l.get(0) == Block.Stone, l[0] == Block.Air);
+}";
+    let out = run(src);
+    let mut sums = [0i64; 2];
+    for i in 0..30 {
+        sums[usize::from(i % 3 != 0)] += i;
+    }
+    let walk = format!("{}", sums[0] * 1000 + sums[1] + 1);
+    let want = format!(
+        r"102 302 true\ntrue false\n2 e - true\ndirt\nstone\n1 false\n40 -7 7\n{walk} true\ntrue false\n"
+    );
+    assert!(out.contains(&want), "{want}\n{out}");
+    let head = "enum A { X, Y } enum B { X, Y } enum P { N, V(int n) } enum G<T> { N, V(T t) }";
+    for (body, want) in [
+        ("boolean b = A.X == B.X;", "Q0204"),
+        ("boolean b = P.N == P.N;", "Q0204"),
+        ("boolean b = A.X < A.Y;", "Q0204"),
+        ("boolean b = A.X == 0;", "Q0204"),
+        ("Map<P, int> m = new Map();", "Q0230"),
+        ("Map<G<int>, int> m = new Map();", "Q0230"),
+    ] {
+        let out = run(&format!("{head} void main() {{ {body} }}"));
+        assert!(out.contains(want), "{body}: {out}");
+    }
+    features::with_edition(false, || {
+        for body in ["boolean b = A.X == A.X;", "Map<A, int> m = new Map();"] {
+            let out = on(Engine::Ast, &format!("{head} void main() {{ {body} }}"));
+            assert!(out.contains("error"), "{body}: {out}");
+        }
     });
 }

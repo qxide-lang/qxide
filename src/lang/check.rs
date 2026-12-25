@@ -666,7 +666,16 @@ impl Checker {
                 let t = Ty::struct_named(&s.name.name);
                 (t, (params.collect(), tys.collect()))
             });
-            self.key_structs = Some(fields.collect());
+            // An enum without payloads compares by its variant, like a struct without fields.
+            let plain = p
+                .enums
+                .iter()
+                .filter(|e| e.variants.iter().all(|v| v.fields.is_empty()));
+            let plain = plain.map(|e| {
+                let params = e.params.iter().map(|p| Ty::param_named(&p.name));
+                (Ty::enum_named(&e.name.name), (params.collect(), Vec::new()))
+            });
+            self.key_structs = Some(fields.chain(plain).collect());
         }
         let types: HashSet<&str> = p
             .structs
@@ -2767,7 +2776,8 @@ impl Checker {
             return false;
         }
         let help = if matches!(op, Eq | Ne) {
-            if matches!(l, Ty::Boolean | Ty::String) || self.references(l, r) {
+            let plain = self.modern && self.plain_enum(l);
+            if matches!(l, Ty::Boolean | Ty::String) || self.references(l, r) || plain {
                 return false;
             }
             if self.variants_of(l).is_some() {
@@ -3300,6 +3310,8 @@ impl Checker {
                         }
                         if self.references(l, r) {
                             // The same object, or `null`.
+                        } else if self.modern && l == r && self.plain_enum(l) {
+                            // The same variant.
                         } else if matches!(l, Ty::Boolean | Ty::String) {
                             self.expect_ty(rhs.span, l, r);
                         } else if r == Ty::String {
@@ -3439,7 +3451,8 @@ impl Checker {
         Some((base, params.iter().copied().zip(args).collect()))
     }
 
-    // Whether `k` can be a `Map` key: a value that compares by value, or a struct of them.
+    // Whether `k` can be a `Map` key: a value that compares by value, an enum without payloads or a
+    // struct of them.
     fn key_ok(&self, k: Ty) -> bool {
         let Some(structs) = &self.key_structs else {
             return native::key_ok(k);
@@ -3489,6 +3502,12 @@ impl Checker {
     }
 
     // Variants of an enum (or enum instance): (name, payload types).
+    // An enum none of whose variants holds values.
+    fn plain_enum(&self, t: Ty) -> bool {
+        let variants = self.variants_of(t);
+        variants.is_some_and(|v| v.iter().all(|(_, tys)| tys.is_empty()))
+    }
+
     fn variants_of(&self, t: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
         if let Some(vs) = self.enums.get(&t) {
             return Some(vs.clone());

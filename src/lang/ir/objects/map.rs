@@ -28,6 +28,8 @@ enum Probe<'a> {
     Text(&'a str),
     // A struct, by its fields.
     Struct(Place),
+    // The variant of an enum that holds no values.
+    Tag(u32),
 }
 
 // Where a struct is: an object, or a part of one.
@@ -117,10 +119,11 @@ impl Objects {
             Value::Bool(b) => Probe::Word(i64::from(*b)),
             Value::Obj(r) => match as_text(k) {
                 Some(s) => Probe::Text(s),
-                None if matches!(self.type_of(k), Some((Ty::Struct(_), _))) => {
-                    Probe::Struct(Place::Whole(*r))
-                }
-                None => return Err(internal(span)),
+                None => match self.type_of(k) {
+                    Some((Ty::Struct(_), _)) => Probe::Struct(Place::Whole(*r)),
+                    Some((Ty::Enum(_), tag)) => Probe::Tag(tag),
+                    _ => return Err(internal(span)),
+                },
             },
             Value::Part(p) => Probe::Struct(Place::Inside(*p)),
             _ => return Err(internal(span)),
@@ -156,6 +159,7 @@ impl Objects {
         let [a, b] = self.seed;
         let h = match p {
             Probe::Word(n) => mix(n as u64 ^ a, b),
+            Probe::Tag(n) => mix(u64::from(n) ^ a, b),
             Probe::Text(s) => {
                 let mut h = a ^ s.len() as u64;
                 for c in s.as_bytes().chunks(8) {
@@ -191,6 +195,7 @@ impl Objects {
             (Value::Int(x), Probe::Word(n)) => *x == n,
             (Value::Bool(x), Probe::Word(n)) => i64::from(*x) == n,
             (_, Probe::Text(s)) => as_text(v) == Some(s),
+            (_, Probe::Tag(n)) => self.type_of(v).is_some_and(|(_, tag)| tag == n),
             (Value::Obj(_) | Value::Part(_), Probe::Struct(r)) => {
                 let r = r.value();
                 let (a, b) = (self.fields(v), self.fields(&r));

@@ -1344,6 +1344,25 @@ impl<'p, 'a> FnLower<'p, 'a> {
             Dyn,
         }
         if matches!(op, Same | NotSame) {
+            // Enums that hold no values: the same variant.
+            if let (IrTy::Enum(_), IrTy::Enum(_)) = (self.ty(l), self.ty(r)) {
+                let tag = |g: &mut Self, src: Reg| {
+                    let dst = g.reg(IrTy::I64);
+                    g.emit(Inst::EnumTag { dst, src, span });
+                    dst
+                };
+                let (a, b) = (tag(self, l), tag(self, r));
+                let dst = self.reg(IrTy::Bool);
+                let op = if op == Same { Eq } else { Ne };
+                self.emit(Inst::IntOp {
+                    op,
+                    dst,
+                    a,
+                    b,
+                    span,
+                });
+                return dst;
+            }
             let dst = self.reg(IrTy::Bool);
             let (a, b) = (l, r);
             self.emit(Inst::Same { op, dst, a, b });

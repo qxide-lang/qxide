@@ -205,6 +205,8 @@ enum Key {
     Bool(bool),
     Str(Rc<str>),
     Struct(TyId, Box<[Key]>),
+    // The variant of an enum that holds no values.
+    Enum(TyId, u32),
 }
 
 impl Key {
@@ -218,10 +220,7 @@ impl Key {
                 let keys: R<Vec<Key>> = fields.iter().map(|f| Key::of(f, m, span)).collect();
                 Key::Struct(s.ty, keys?.into())
             }
-            Value::Int(n) => Key::Int(*n),
-            Value::Bool(b) => Key::Bool(*b),
-            Value::Str(s) => Key::Str(s.clone()),
-            _ => return Err(internal(span)),
+            v => Key::copied(v).ok_or_else(|| internal(span))?,
         })
     }
 
@@ -235,6 +234,7 @@ impl Key {
             Value::Int(n) => Key::Int(*n),
             Value::Bool(b) => Key::Bool(*b),
             Value::Str(s) => Key::Str(s.clone()),
+            Value::Enum(e) if e.fields.is_empty() => Key::Enum(e.ty, e.tag),
             _ => return None,
         })
     }
@@ -247,6 +247,11 @@ impl Key {
             Key::Struct(ty, fields) => {
                 record::new_value(*ty, fields.iter().map(Key::value).collect())
             }
+            Key::Enum(ty, tag) => Value::Enum(Rc::new(record::EnumVal {
+                ty: *ty,
+                tag: *tag,
+                fields: Vec::new(),
+            })),
         }
     }
 

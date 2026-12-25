@@ -16,7 +16,15 @@ pub fn lower(p: &mut Program, inferred: &Inferred) {
         let t = inferred.numbers.exprs.get(&numbers::key(e));
         matches!(
             t,
-            Some(Ty::Opt(_) | Ty::Struct(_) | Ty::Iface(_) | Ty::Array(_) | Ty::Native(_))
+            // Of enums the checker allows only those without payloads.
+            Some(
+                Ty::Opt(_)
+                    | Ty::Struct(_)
+                    | Ty::Enum(_)
+                    | Ty::Iface(_)
+                    | Ty::Array(_)
+                    | Ty::Native(_)
+            )
         )
     };
     // `visit` goes on into what was wrapped.
