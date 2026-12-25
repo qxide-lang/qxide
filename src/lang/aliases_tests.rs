@@ -169,3 +169,20 @@ fn the_message_names_the_place_and_nothing_else_changes() {
         assert_eq!(super::take_warnings(), "");
     });
 }
+
+#[test]
+fn a_default_method_may_change_a_copy() {
+    let head = "interface Count { void add(int n); int get(); default void more() { this.add(1); } default void twice() { this.more(); } default int peek() { return this.get(); } }
+struct V implements Count { int n; void add(int k) { this.n += k; } int get() { return this.n; } }
+class E { V v; int k; }
+class O implements Count { int n; void add(int k) { this.n += k; } int get() { return this.n; } }";
+    for (call, want) in [("more", 1), ("twice", 1), ("peek", 0), ("get", 0)] {
+        for (made, times) in [
+            ("E e = new E(new V(1), 0); V v = e.v;", want),
+            ("O v = new O(1);", 0),
+        ] {
+            let src = format!("{head}\nvoid main() {{ {made} v.{call}(); }}");
+            assert_eq!(warnings(&src).matches("Q0804").count(), times, "{src}");
+        }
+    }
+}

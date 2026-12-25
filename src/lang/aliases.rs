@@ -31,6 +31,7 @@ pub fn check(
         binds: &c.binds,
         values,
         above: p.ancestors(),
+        defaults: p.defaults(),
         changes: HashSet::new(),
         gives: HashSet::new(),
         vars: Some(Vars::new()),
@@ -103,6 +104,7 @@ struct Walk<'a> {
     binds: &'a HashMap<(usize, usize), Ty>,
     values: HashSet<Ty>,
     above: HashMap<Ty, Vec<Ty>>,
+    defaults: Defaults,
     // Methods that change their `this`, and functions that return something stored.
     changes: HashSet<(Option<Ty>, String)>,
     gives: HashSet<(Option<Ty>, String)>,
@@ -227,8 +229,18 @@ impl Walk<'_> {
                         .above
                         .get(&t)
                         .is_some_and(|a| a.iter().any(|t| has(*t)))
+                    // The `this` of a default method is a type parameter.
+                    || self
+                        .defaults
+                        .get(t, name)
+                        .is_some_and(|m| has(Ty::param_named(base(m.iface).name())))
             }
-            Ty::Iface(_) | Ty::Param(_) => known.iter().any(|(of, n)| of.is_some() && n == name),
+            // Objects are shared in any case: a value struct matters, and so does a default
+            // method, which one may have.
+            Ty::Iface(_) | Ty::Param(_) => known.iter().any(|(of, n)| {
+                let value = |t: Ty| self.values.contains(&t) || matches!(t, Ty::Param(_));
+                n == name && of.is_some_and(value)
+            }),
             _ => false,
         }
     }
@@ -654,8 +666,10 @@ impl Walk<'_> {
                     _ => false,
                 };
                 let object = matches!(t, Ty::Iface(_)) && linked();
-                let changes =
-                    (object || self.is_value(Some(t))) && self.known(&self.changes, t, &name.name);
+                let own =
+                    matches!((t, &recv.kind), (Ty::Param(_), ExprKind::Var(n)) if n == "this");
+                let changes = (object || own || self.is_value(Some(t)))
+                    && self.known(&self.changes, t, &name.name);
                 if changes {
                     self.path(recv);
                 } else {
