@@ -65,7 +65,7 @@ pub fn fingerprint(src: &str) -> Option<(Vec<Tok>, Vec<String>)> {
     ))
 }
 
-// Marks the `<` and `>` of type parameter lists (a `<` that starts a top-level item) and of type
+// Marks the `<` and `>` of type parameter lists (a `<` that starts an item) and of type
 // arguments (a `<` right after the name of a generic struct or enum of the file).
 fn angle_brackets(toks: &[Token]) -> Vec<bool> {
     let mut generics = std::collections::HashSet::new();
@@ -90,15 +90,15 @@ fn angle_brackets(toks: &[Token]) -> Vec<bool> {
         }
     }
     let mut angle = vec![false; toks.len()];
-    let mut depth = 0usize;
     for i in 0..toks.len() {
         match &toks[i].tok {
-            Tok::LBrace => depth += 1,
-            Tok::RBrace => depth = depth.saturating_sub(1),
             Tok::Lt if !angle[i] => {
                 let prev = i.checked_sub(1).map(|p| &toks[p].tok);
-                let starts_item = depth == 0
-                    && matches!(prev, None | Some(Tok::RBrace | Tok::Semi | Tok::Public));
+                // No statement or field starts with `<`, so inside braces it is a generic method.
+                let starts_item = matches!(
+                    prev,
+                    None | Some(Tok::LBrace | Tok::RBrace | Tok::Semi | Tok::Public)
+                );
                 let after_generic =
                     matches!(prev, Some(Tok::Ident(n)) if generics.contains(n.as_str()));
                 if !(starts_item || after_generic) {

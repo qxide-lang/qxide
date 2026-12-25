@@ -64,7 +64,8 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
     }
     let mut methods_of: HashMap<Ty, Vec<String>> = HashMap::new();
     for f in p.fns.iter().filter(|f| !f.tparams.is_empty()) {
-        if let (Some(_), Some(this)) = (&f.method, f.params.first()) {
+        // No interface has a generic method, so those are made only where they are called.
+        if let (Some(_), Some(this), []) = (&f.method, f.params.first(), f.own_tparams()) {
             if let Some((base, _)) = this.ty.generic_args() {
                 methods_of
                     .entry(base)
@@ -159,6 +160,10 @@ pub fn monomorphize(p: Program, inferred: &Inferred) -> R<Program> {
             .map(|p| Ty::param_named(&p.name))
             .zip(targs)
             .collect();
+        // Several instances cannot be the one method of a type that an interface call looks for.
+        if !f.own_tparams().is_empty() {
+            f.method = None;
+        }
         f.tparams.clear();
         f.name.name = name;
         // An instance is not itself an entry point (an app command, for example).

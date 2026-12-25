@@ -482,10 +482,14 @@ fn signature(f: &FnDecl, name: &str) -> String {
         .collect();
     let public = if f.public.is_some() { "public " } else { "" };
     // `<A, B> Pair<B, A> swap(...)`; a method shares its type's parameters.
-    let tparams = if f.tparams.is_empty() || f.method.is_some() {
+    let own = match f.method {
+        Some(_) => f.own_tparams(),
+        None => &f.tparams,
+    };
+    let tparams = if own.is_empty() {
         String::new()
     } else {
-        let names: Vec<&str> = f.tparams.iter().map(|p| p.name.as_str()).collect();
+        let names: Vec<&str> = own.iter().map(|p| p.name.as_str()).collect();
         format!("<{}> ", names.join(", "))
     };
     format!(

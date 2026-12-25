@@ -1481,3 +1481,8 @@ pub fn help_pattern_variable(name: &str) -> String {
 pub fn help_pattern_constant(name: &str) -> String {
     format!("a name in a pattern is a constant of the same type, such as `final int {name} = 1;`")
 }
+
+pub fn help_generic_override() -> String {
+    "a method with type parameters cannot replace another or be replaced; give it a name of its own"
+        .into()
+}

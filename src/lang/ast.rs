@@ -785,8 +785,9 @@ impl Program {
             for mut f in std::mem::take(methods) {
                 let method = std::mem::take(&mut f.name.name);
                 f.name.name = format!("{}.{method}", name.name);
-                f.tparams = params.clone();
-                f.bounds = vec![None; params.len()];
+                // Its own type parameters, `<U>`, follow those of the type.
+                f.tparams.splice(0..0, params.iter().cloned());
+                f.bounds.splice(0..0, params.iter().map(|_| None));
                 f.params.insert(
                     0,
                     Param {
@@ -805,6 +806,20 @@ impl Program {
             }
         }
         self.fns.extend(lifted);
+    }
+}
+
+impl FnDecl {
+    /// The type parameters a method of a struct, class or enum has itself: `<U>` in
+    /// `<U> List<U> map(Fn<T, U> f)`.
+    pub fn own_tparams(&self) -> &[Ident] {
+        let this = self.params.first().filter(|_| self.method.is_some());
+        let of = match this.map(|p| p.ty) {
+            // A default method of an interface.
+            None | Some(Ty::Param(_)) => return &[],
+            Some(t) => t.generic_args().map_or(0, |(_, a)| a.len()),
+        };
+        self.tparams.get(of..).unwrap_or(&[])
     }
 }
 

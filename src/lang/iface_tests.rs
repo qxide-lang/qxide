@@ -1,5 +1,5 @@
-// `extends` and `default` methods of interfaces in the 2026 edition (docs/design/classes.md) on
-// every engine.
+// `extends` and `default` methods of interfaces and generic methods in the 2026 edition
+// (docs/design/classes.md) on every engine.
 
 use super::engine::Engine;
 use super::{edition_tests, features};
@@ -259,4 +259,72 @@ void main() { C c = new B(); println(\"{} {} {} {} {} {}\", c.f(), of(new C()), 
         "interface I { default int f() { return 1; } } interface J extends I { int f(); } class C implements J { }",
         "Q0232",
     )]);
+}
+
+#[test]
+fn methods_have_type_parameters_of_their_own() {
+    prints(
+        "interface Fn<A, B> { B apply(A a); } interface Named { String name(); }
+struct P implements Named { int x; String name() { return \"p\" + this.x; } }
+class Seq<T> implements Named {
+    List<T> xs;
+    String name() { return \"seq\"; }
+    <U> Seq<U> map(Fn<T, U> f) { List<U> out = new List(); for x in this.xs { out.add(f.apply(x)); } return new Seq(out); }
+    <A> A fold(A start, Fn<A, Fn<T, A>> f) { A a = start; for x in this.xs { a = f.apply(a).apply(x); } return a; }
+    <U, V extends Named> String tag(U u, V v) { return v.name() + this.name(); }
+    <U> int both(Seq<U> other) { return this.xs.size() * 10 + other.xs.size(); }
+    int size() { return this.xs.size(); }
+    <U> U twice(U u) { return this.same(this.same(u)); }
+    <U> U same(U u) { return u; }
+}
+struct Acc { int n; <T> T add(T t, int k) { this.n += k; return t; } }
+class Base { int k; <T> T pick(boolean b, T x, T y) { if b { return x; } return y; } }
+class Sub extends Base { <T> List<T> one(T t) { List<T> l = new List(); l.add(this.pick(true, t, t)); return l; } }
+<T> int count(Seq<T> s) { return s.map(x -> 1).fold(0, a -> b -> a + b); }
+void main() {
+    List<int> xs = new List(); for i in 1..5 { xs.add(i); } Seq<int> s = new Seq(xs);
+    var d = s.map(x -> x * 1.5); println(\"{} {}\", d.xs[3], s.map(x -> \"n\" + x).xs[2]);
+    println(\"{} {}\", s.fold(0, a -> x -> a * 10 + x), s.fold(\"\", a -> x -> a + x));
+    println(\"{} {} {}\", s.tag(1, new P(3)), s.both(d), count(d.map(x -> new P(2))));
+    println(\"{} {}\", s.twice(\"t\"), s.twice(7));
+    Acc a = new Acc(0); String r = a.add(\"z\", 2) + a.add(\"w\", 3); Acc c = a; c.add(1, 10); println(\"{} {} {}\", r, a.n, c.n);
+    Sub b = new Sub(1); println(\"{} {} {}\", b.pick(false, 1, 2), b.pick(true, \"x\", \"y\"), b.one(4).size());
+    Base up = b; Named n = s; println(\"{} {}\", up.pick(true, 8, 9), n.name());
+}",
+        &[
+            "6.0 n3", "1234 1234", "p3seq 44 4", "t 7", "zw 5 15", "2 x 1", "8 seq",
+        ],
+    );
+}
+
+#[test]
+fn mistakes_in_generic_methods_are_errors() {
+    reports(&[
+        ("class A { <U> int f() { return 1; } }", "Q0230"),
+        ("class A<T> { T t; <T> T f(T t) { return t; } }", "Q0205"),
+        ("class A { <U, U> U f(U a) { return a; } }", "Q0205"),
+        ("class A { <U> U f(U a) { return a; } int f(int n) { return n; } }", "Q0205"),
+        ("class A { <U> int f(U a) { return a + 1; } }", "Q0"),
+        ("interface I { int f(int n); } class A implements I { <U> int f(U a) { return 1; } }", "Q0232"),
+        ("interface I { int f(int n); } class A<T> implements I { T t; <U> int f(int n) { return 1; } }", "Q0232"),
+        ("class A { <U> U f(U a) { return a; } } class B extends A { <U> U f(U a) { return a; } }", "a name of its own"),
+        ("class A { int f(int a) { return a; } } class B extends A { <U> int f(int a) { return a; } }", "a name of its own"),
+        ("interface N { int n(); } class A { <U extends N> int f(U u) { return u.n(); } } void main() { int x = new A().f(3); }", "Q0232"),
+        ("interface I { <U> int f(U a); }", "Q01"),
+        // Only within its method.
+        ("class A { <U> int f(U a) { return 1; } U g() { return 1; } }", "Q0"),
+        ("class A { <U> U f(U a) { return a; } } void main() { String s = new A().f(1); }", "Q0204"),
+    ]);
+    features::with_edition(false, || {
+        let src = "struct A { int x; <U> U f(U a) { return a; } } void main() { }";
+        let out = edition_tests::on(Engine::Ast, src);
+        assert!(out.contains("Q01"), "{out}");
+    });
+}
+
+#[test]
+fn the_formatter_knows_generic_methods() {
+    let src = "interface Fn<A, B> {}\ninterface Named {}\ninterface B {}\ninterface C<T> {}\nclass Seq<T> {\n    List<T> xs;\n    <U, V extends Named> Seq<U> map(Fn<T, U> f) {\n        return f;\n    }\n    <U> U same(U u) {\n        return u;\n    }\n}\ninterface A extends B, C<int> {\n    default int f() {\n        return 1;\n    }\n}\n";
+    let out = features::with_edition(true, || super::fmt::format(src));
+    assert_eq!(out.ok().as_deref(), Some(src));
 }

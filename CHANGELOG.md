@@ -12,6 +12,7 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 - **Interfaces that extend others, with default methods** (2026 edition): `interface Shape extends Named { double area(); default String hello() { ... } }`. A type keeps a default method or replaces it. Two unrelated defaults of one name are `Q0232`.
 - **`match` arms with several patterns and constants** (2026 edition): `STONE | DIRT => { ... }`, `1 | 2 => { ... }`. A name is a top-level constant, or a variant where the value is an enum.
 - **`==` and `Map` keys for enums without payloads** (2026 edition): `if b == Block.Air { ... }`, `Map<Block, int>`, also as a field of a struct key.
+- **Generic methods** in classes and structs (2026 edition): `<U> Seq<U> map(Fn<T, U> f) { ... }`. Their type arguments come from the arguments of the call.
 - **`tryParseLong()`** (2026 edition): gives a `Result<long, String>`. `tryParseInt()` now gives a `Result<int, String>` there, with `Err` for a number that does not fit 32 bits; the first edition keeps its 64-bit result.
 - **`&`, `|` and `^` on `boolean`** (2026 edition), also as `&=`, `|=` and `^=`. Both sides run, as in Java. Next to `==` or `!=` they need parentheses, because they bind tighter than comparisons here.
 

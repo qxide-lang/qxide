@@ -1297,8 +1297,12 @@ impl Checker {
                     || !old.tparams.is_empty()
                 {
                     let owner = over.split('.').next().unwrap_or_default().to_string();
+                    let generic = !new.tparams.is_empty() || !old.tparams.is_empty();
                     let text = msg::override_mismatch(m, &owner);
-                    self.err(Code::Inheritance, f.name.span, text);
+                    let d = self.err(Code::Inheritance, f.name.span, text);
+                    if generic {
+                        d.help = Some(msg::help_generic_override());
+                    }
                 }
             }
         }
@@ -1370,7 +1374,12 @@ impl Checker {
                         );
                         continue;
                     };
-                    if sig.params.get(1..) != Some(&m.params[..]) || sig.ret != m.ret {
+                    // A generic method cannot be called through an interface.
+                    let own = self.gparams.get(&ty).map_or(0, Vec::len);
+                    if sig.params.get(1..) != Some(&m.params[..])
+                        || sig.ret != m.ret
+                        || sig.tparams.len() > own
+                    {
                         let decl = p
                             .fns
                             .iter()

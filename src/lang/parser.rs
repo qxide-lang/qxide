@@ -417,7 +417,6 @@ impl Parser {
     // parameter is in scope from its own bound on (`<T extends Ordered<T>>`).
     fn bounded_type_params(&mut self) -> PResult<(Vec<Ident>, Vec<Bound>)> {
         let (mut params, mut bounds) = (Vec::new(), Vec::new());
-        self.tparams.clear();
         if self.eat(&Tok::Lt) {
             loop {
                 let p = self.name()?;
@@ -937,6 +936,18 @@ impl Parser {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         while self.peek() != &Tok::RBrace {
+            // `<U> List<U> map(Fn<T, U> f) { ... }` of the 2026 edition.
+            if features::modern() && self.peek() == &Tok::Lt {
+                let owner = self.tparams.len();
+                let (tparams, bounds) = self.bounded_type_params()?;
+                let (ty, ty_span) = self.ty()?;
+                let name = self.name()?;
+                let mut f = self.method(None, ty, ty_span, name)?;
+                (f.tparams, f.bounds) = (tparams, bounds);
+                methods.push(f);
+                self.tparams.truncate(owner);
+                continue;
+            }
             let mutating = self.inout_word();
             let (ty, ty_span) = self.ty()?;
             let name = self.name()?;
@@ -1148,6 +1159,7 @@ impl Parser {
         } else {
             None
         };
+        self.tparams.clear();
         let (tparams, bounds) = self.bounded_type_params()?;
         let (ret, ret_span) = self.ty()?;
         let name = self.name()?;
