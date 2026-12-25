@@ -9,7 +9,7 @@
 
 [Korean](README.ko.md) · [qxide.dev](https://qxide.dev)
 
-Qxide is a programming language for classical and quantum computers with Java/C-style syntax and compile-time qubit safety that compiles quantum code to OpenQASM 3.
+Qxide (pronounced "Q-oxide") is a programming language for classical and quantum computers with Java/C-style syntax and compile-time qubit safety that compiles quantum code to OpenQASM 3.
 
 The `qxide` command-line tool simulates `.qx` programs with built-in state-vector and stabilizer simulators (`qxide run`), checks them (`qxide check`), and exports them to OpenQASM 3 (`qxide qasm`). The same `qxide` crate can also be used directly as a Rust library. Version 0.9.0 is still an early experiment. It adds general-purpose features for the classical part of a program (`while`, arrays, structs, enums and `match`, generics, `Result`/`Option` with `?`, interfaces, collections, command-line arguments and `std.io`), the `build`, `test`, `doc` and `bench` commands, and ships the Cranelift JIT (`--engine jit`) in the prebuilt binaries; both the language and APIs may still change.
 
