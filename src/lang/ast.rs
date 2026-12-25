@@ -1094,6 +1094,30 @@ pub enum PatKind {
         name: Ident,
         binds: Vec<Ident>,
     },
+    // `1 | 2` or `Red | Blue` of the 2026 edition: two or more patterns that name no values.
+    Or(Vec<Pattern>),
+}
+
+impl Pattern {
+    /// The patterns of `a | b`, or the pattern itself.
+    pub fn choices(&self) -> &[Pattern] {
+        match &self.kind {
+            PatKind::Or(all) => all,
+            _ => std::slice::from_ref(self),
+        }
+    }
+
+    /// The name of a constant, where the matched value is no enum.
+    pub fn as_name(&self) -> Option<&Ident> {
+        match &self.kind {
+            PatKind::Variant {
+                qual: None,
+                name,
+                binds,
+            } if binds.is_empty() => Some(name),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

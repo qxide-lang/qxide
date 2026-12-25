@@ -988,6 +988,12 @@ impl Linker<'_> {
                 } => {
                     self.rewrite_expr(scope, scrutinee);
                     for a in arms {
+                        // Which names are constants depends on the matched value.
+                        for p in a.pat.choices() {
+                            if let Some(n) = p.as_name() {
+                                self.constant_use(scope, &n.name, p.span);
+                            }
+                        }
                         self.rewrite_block(scope, &mut a.body);
                     }
                 }
@@ -1075,18 +1081,20 @@ impl Linker<'_> {
             ExprKind::Null => {}
             ExprKind::Lambda { body, .. } => self.rewrite_block(scope, body),
             ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {}
-            ExprKind::Var(n) => {
-                let q = match (
-                    scope.local.get(n).or_else(|| scope.explicit.get(n)),
-                    scope.wild.get(n).map(Vec::as_slice),
-                ) {
-                    (Some(q), _) | (None, Some([(q, _)])) => q,
-                    _ => return,
-                };
-                if self.constants.contains(q) {
-                    self.consts.insert((e.span.start, e.span.end), q.clone());
-                }
-            }
+            ExprKind::Var(n) => self.constant_use(scope, n, e.span),
+        }
+    }
+
+    fn constant_use(&mut self, scope: &Scope, n: &str, at: Span) {
+        let q = match (
+            scope.local.get(n).or_else(|| scope.explicit.get(n)),
+            scope.wild.get(n).map(Vec::as_slice),
+        ) {
+            (Some(q), _) | (None, Some([(q, _)])) => q,
+            _ => return,
+        };
+        if self.constants.contains(q) {
+            self.consts.insert((at.start, at.end), q.clone());
         }
     }
 }

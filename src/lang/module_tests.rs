@@ -740,3 +740,19 @@ fn default_methods_across_modules() {
         assert_eq!(out, Ok("20 30 20 0\n".to_string()));
     }
 }
+
+#[test]
+fn patterns_name_imported_constants() {
+    let files = [(
+        "bell_utils/src/lib.qx",
+        "public final int STONE = 4;\npublic final int DIRT = STONE + 1;\n",
+    )];
+    for import in [
+        "import bell_utils.*;",
+        "import bell_utils.STONE; import bell_utils.DIRT;",
+    ] {
+        let entry = format!("{import}\nvoid main() {{ for i in 3..7 {{ match i {{ STONE | DIRT => {{ println(\"y\"); }} _ => {{ println(\"n\"); }} }} }} }}\n");
+        let out = run_editions(&entry, &files, 1, [true, true, false]);
+        assert_eq!(out, Ok("n\ny\ny\nn\n".to_string()));
+    }
+}

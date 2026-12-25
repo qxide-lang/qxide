@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use super::ast::{Block, Else, Expr, ExprKind, IfStmt, Program, Stmt};
+use super::ast::{Arm, Block, Else, Expr, ExprKind, IfStmt, Program, Stmt};
 
 /// (owner, old name, new name). The owner is a built-in receiver type (`String`, `BitReg`,
 /// `List`, `Map`, `Random`), a prelude enum (`Result`, `Option`) or a standard module (`std.fs`).
@@ -114,17 +114,38 @@ pub fn rename(p: &mut Program, renames: &HashMap<(usize, usize), String>) {
 
 /// Calls `r` with every expression of `b`, an expression before its operands.
 pub fn visit(b: &mut Block, r: Visit<'_>) {
+    walk(b, &mut |n| {
+        if let Node::Expr(e) = n {
+            r(e);
+        }
+    });
+}
+
+/// What `walk` shows.
+pub enum Node<'a> {
+    Expr(&'a mut Expr),
+    /// The arms of a `match`, before the expressions in them.
+    Arms(&'a mut [Arm]),
+}
+
+/// `visit` that also shows the arms of every `match`.
+pub fn walk(b: &mut Block, r: Walk<'_>) {
     block(b, r);
 }
 
 /// `visit` for one expression.
 pub fn visit_expr(e: &mut Expr, r: Visit<'_>) {
-    expr(e, r);
+    expr(e, &mut |n| {
+        if let Node::Expr(e) = n {
+            r(e);
+        }
+    });
 }
 
 type Visit<'a> = &'a mut dyn FnMut(&mut Expr);
+type Walk<'a> = &'a mut dyn FnMut(Node);
 
-fn block(b: &mut Block, r: Visit<'_>) {
+fn block(b: &mut Block, r: Walk<'_>) {
     for s in &mut b.stmts {
         match s {
             Stmt::Decl { init: e, .. } | Stmt::Assign { value: e, .. } | Stmt::Expr(e) => {
@@ -164,6 +185,7 @@ fn block(b: &mut Block, r: Visit<'_>) {
                 scrutinee, arms, ..
             } => {
                 expr(scrutinee, r);
+                r(Node::Arms(arms));
                 for a in arms {
                     block(&mut a.body, r);
                 }
@@ -172,7 +194,7 @@ fn block(b: &mut Block, r: Visit<'_>) {
     }
 }
 
-fn if_stmt(i: &mut IfStmt, r: Visit<'_>) {
+fn if_stmt(i: &mut IfStmt, r: Walk<'_>) {
     expr(&mut i.cond, r);
     block(&mut i.then, r);
     match &mut i.els {
@@ -182,8 +204,8 @@ fn if_stmt(i: &mut IfStmt, r: Visit<'_>) {
     }
 }
 
-fn expr(e: &mut Expr, r: Visit<'_>) {
-    r(e);
+fn expr(e: &mut Expr, r: Walk<'_>) {
+    r(Node::Expr(e));
     match &mut e.kind {
         ExprKind::Call { args, .. } => {
             for a in args {

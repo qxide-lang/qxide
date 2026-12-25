@@ -39,18 +39,70 @@ pub fn inline(p: &mut Program, uses: &Uses) -> Result<(), Diagnostic> {
         e.constant(&f.name.name, f.name.span)?;
     }
     let values = e.values;
+    let value = |at: Span| values.get(uses.get(&(at.start, at.end))?)?.as_ref();
+    let mut covered = None;
     for f in &mut p.fns {
-        names::visit(&mut f.body, &mut |e| {
-            if !matches!(e.kind, ExprKind::Var(_)) {
-                return;
+        names::walk(&mut f.body, &mut |n| match n {
+            names::Node::Expr(e) if matches!(e.kind, ExprKind::Var(_)) => {
+                if let Some(kind) = value(e.span).and_then(literal) {
+                    e.kind = kind;
+                }
             }
-            let name = uses.get(&(e.span.start, e.span.end));
-            if let Some(kind) = name.and_then(|n| values.get(n)?.as_ref().and_then(literal)) {
-                e.kind = kind;
+            names::Node::Expr(_) => {}
+            names::Node::Arms(arms) => {
+                let again = patterns(arms, &|at| value(at).and_then(pattern));
+                covered = covered.or(again);
             }
         });
     }
-    Ok(())
+    match covered {
+        Some(at) => Err(Diagnostic::new(
+            Code::BadPattern,
+            at,
+            msg::unreachable_arm(),
+        )),
+        None => Ok(()),
+    }
+}
+
+// Replaces the constants in the patterns of a `match` and returns the first pattern whose value
+// an earlier one has. The checker did the same for literals.
+fn patterns(arms: &mut [Arm], value: &dyn Fn(Span) -> Option<PatKind>) -> Option<Span> {
+    let mut seen: Vec<PatKind> = Vec::new();
+    let mut again = None;
+    for a in arms {
+        let all = match &mut a.pat.kind {
+            PatKind::Or(all) => all.as_mut_slice(),
+            _ => std::slice::from_mut(&mut a.pat),
+        };
+        for p in all {
+            if let (Some(_), Some(kind)) = (p.as_name(), value(p.span)) {
+                p.kind = kind;
+            }
+            let same = |k: &PatKind| match (k, &p.kind) {
+                (PatKind::Int(a), PatKind::Int(b)) => a == b,
+                (PatKind::Bool(a), PatKind::Bool(b)) => a == b,
+                (PatKind::Str(a), PatKind::Str(b)) => a == b,
+                _ => false,
+            };
+            if seen.iter().any(same) {
+                again = again.or(Some(p.span));
+            }
+            seen.push(p.kind.clone());
+        }
+    }
+    again
+}
+
+fn pattern(v: &Value) -> Option<PatKind> {
+    Some(match v {
+        Value::Int(n) => PatKind::Int(*n),
+        Value::Bool(b) => PatKind::Bool(*b),
+        // An empty literal has no pieces.
+        Value::Str(s) if s.is_empty() => PatKind::Str(Vec::new()),
+        Value::Str(s) => PatKind::Str(vec![FmtPiece::Lit(s.to_string())]),
+        _ => return None,
+    })
 }
 
 fn literal(v: &Value) -> Option<ExprKind> {

@@ -1049,7 +1049,7 @@ impl Parser {
         self.expect(Tok::LBrace)?;
         let mut arms = Vec::new();
         while self.peek() != &Tok::RBrace {
-            let pat = self.pattern()?;
+            let pat = self.patterns()?;
             self.expect(Tok::FatArrow)?;
             let body = self.block()?;
             arms.push(Arm { pat, body });
@@ -1061,6 +1061,23 @@ impl Parser {
             scrutinee,
             arms,
             span,
+        })
+    }
+
+    // A pattern, or in the 2026 edition several for one arm: `1 | 2`.
+    fn patterns(&mut self) -> PResult<Pattern> {
+        let first = self.pattern()?;
+        if !features::modern() || self.peek() != &Tok::Pipe {
+            return Ok(first);
+        }
+        let start = first.span;
+        let mut all = vec![first];
+        while self.eat(&Tok::Pipe) {
+            all.push(self.pattern()?);
+        }
+        Ok(Pattern {
+            kind: PatKind::Or(all),
+            span: start.to(self.prev_span()),
         })
     }
 

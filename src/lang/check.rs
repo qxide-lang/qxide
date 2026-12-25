@@ -3804,6 +3804,33 @@ impl Checker {
 
     // Arms run like the branches of an `if`/`else if` chain: qubit states merge the same way,
     // and the statement diverges only if it is exhaustive and every arm diverges.
+    // A pattern that is the name of a constant which may equal a value of type `t`. Its value is
+    // not known yet: `constants::inline` finds the arms it makes unreachable.
+    fn constant_pattern(&mut self, p: &Pattern, t: Ty) -> bool {
+        let at = (p.span.start, p.span.end);
+        let (true, Some(name)) = (self.modern, p.as_name()) else {
+            return false;
+        };
+        if self.lookup(&name.name).is_some() {
+            return false;
+        }
+        let Some(q) = self.consts.get(&at).cloned() else {
+            return false;
+        };
+        let of = self.fns.get(&q).map_or(Ty::Error, |f| f.ret);
+        // As in Java, an `int` constant may stand for a `byte`, and a `long` one not for an `int`.
+        let fits = match t {
+            Ty::I32 | Ty::I16 | Ty::I8 => of.is_int() && of != Ty::Int,
+            Ty::Int => of.is_int(),
+            Ty::Error => true,
+            _ => of == t,
+        };
+        if fits {
+            self.inferred.consts.insert(at, q);
+        }
+        fits
+    }
+
     fn match_stmt(&mut self, scrutinee: &Expr, arms: &[Arm], span: Span) -> bool {
         let t = self.expr(scrutinee);
         let kind_ok = matches!(
@@ -3841,88 +3868,110 @@ impl Checker {
         let known = self.narrow.clone();
         let mut after: Option<HashSet<usize>> = None;
         for arm in arms {
-            let p = &arm.pat;
-            let unreachable = wild;
             let mut binds: Vec<(&Ident, Ty)> = Vec::new();
-            let mut fits = kind_ok && t != Ty::Error;
-            let dup = match &p.kind {
-                PatKind::Wild => {
-                    wild = true;
-                    false
-                }
-                PatKind::Int(n) if t.is_int() || t == Ty::Error => !ints.insert(*n),
-                PatKind::Bool(b) if matches!(t, Ty::Boolean | Ty::Error) => {
-                    std::mem::replace(&mut bools[usize::from(*b)], true)
-                }
-                PatKind::Str(pieces) if matches!(t, Ty::String | Ty::Error) => {
-                    if pieces.contains(&FmtPiece::Hole) {
-                        self.err(Code::StringNotAllowed, p.span, msg::string_not_allowed());
+            let several = matches!(arm.pat.kind, PatKind::Or(_));
+            for p in arm.pat.choices() {
+                let unreachable = wild;
+                let mut fits = kind_ok && t != Ty::Error;
+                let dup = match &p.kind {
+                    PatKind::Wild => {
+                        wild = true;
                         false
-                    } else {
-                        !texts.insert(format!("{pieces:?}"))
                     }
-                }
-                PatKind::Variant {
-                    qual,
-                    name,
-                    binds: names,
-                } if matches!(t, Ty::Enum(_)) => {
-                    let qual_ok = qual.as_ref().is_none_or(|q| q.name == enum_name);
-                    match variants.iter().position(|(n, _)| *n == name.name) {
-                        Some(tag) if qual_ok => {
-                            let tys = &variants[tag].1;
-                            if tys.len() != names.len() {
-                                self.err(
-                                    Code::BadPattern,
-                                    p.span,
-                                    msg::pattern_arity(&name.name, tys.len(), names.len()),
-                                );
-                            }
-                            for (i, b) in names.iter().enumerate() {
-                                binds.push((b, tys.get(i).copied().unwrap_or(Ty::Error)));
-                            }
-                            std::mem::replace(&mut covered[tag], true)
-                        }
-                        Some(_) => {
-                            self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
-                            fits = false;
+                    PatKind::Int(n) if t.is_int() || t == Ty::Error => !ints.insert(*n),
+                    PatKind::Bool(b) if matches!(t, Ty::Boolean | Ty::Error) => {
+                        std::mem::replace(&mut bools[usize::from(*b)], true)
+                    }
+                    PatKind::Str(pieces) if matches!(t, Ty::String | Ty::Error) => {
+                        if pieces.contains(&FmtPiece::Hole) {
+                            self.err(Code::StringNotAllowed, p.span, msg::string_not_allowed());
                             false
+                        } else {
+                            !texts.insert(format!("{pieces:?}"))
                         }
-                        None => {
-                            if qual_ok {
-                                self.err(
-                                    Code::BadPattern,
-                                    name.span,
-                                    msg::unknown_variant(&name.name, t.name()),
-                                );
-                            } else {
+                    }
+                    PatKind::Variant {
+                        qual,
+                        name,
+                        binds: names,
+                    } if matches!(t, Ty::Enum(_)) => {
+                        let qual_ok = qual.as_ref().is_none_or(|q| q.name == enum_name);
+                        match variants.iter().position(|(n, _)| *n == name.name) {
+                            Some(tag) if qual_ok => {
+                                let tys = &variants[tag].1;
+                                if tys.len() != names.len() {
+                                    self.err(
+                                        Code::BadPattern,
+                                        p.span,
+                                        msg::pattern_arity(&name.name, tys.len(), names.len()),
+                                    );
+                                }
+                                for (i, b) in names.iter().enumerate() {
+                                    binds.push((b, tys.get(i).copied().unwrap_or(Ty::Error)));
+                                }
+                                std::mem::replace(&mut covered[tag], true)
+                            }
+                            Some(_) => {
                                 self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
+                                fits = false;
+                                false
                             }
-                            fits = false;
-                            false
+                            None => {
+                                if qual_ok {
+                                    self.err(
+                                        Code::BadPattern,
+                                        name.span,
+                                        msg::unknown_variant(&name.name, t.name()),
+                                    );
+                                } else {
+                                    self.err(
+                                        Code::BadPattern,
+                                        p.span,
+                                        msg::pattern_mismatch(t.name()),
+                                    );
+                                }
+                                fits = false;
+                                false
+                            }
                         }
                     }
-                }
-                PatKind::Variant { binds: names, .. } => {
-                    if fits {
-                        self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
+                    PatKind::Variant { .. } if self.constant_pattern(p, t) => false,
+                    PatKind::Variant { binds: names, .. } => {
+                        if fits {
+                            let named = p.as_name().filter(|_| self.modern).map(|n| n.name.clone());
+                            let help = named.map(|n| match self.lookup(&n) {
+                                Some(_) => msg::help_pattern_variable(&n),
+                                None => msg::help_pattern_constant(&n),
+                            });
+                            let d =
+                                self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
+                            d.help = help.or(d.help.take());
+                        }
+                        for b in names {
+                            binds.push((b, Ty::Error));
+                        }
+                        fits = false;
+                        false
                     }
-                    for b in names {
-                        binds.push((b, Ty::Error));
+                    _ => {
+                        if fits {
+                            self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
+                        }
+                        fits = false;
+                        false
                     }
-                    fits = false;
-                    false
+                };
+                if fits && (unreachable || dup) {
+                    self.err(Code::BadPattern, p.span, msg::unreachable_arm());
                 }
-                _ => {
-                    if fits {
-                        self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
-                    }
-                    fits = false;
-                    false
+                if let (true, Some(b)) = (several, binds.iter().find(|(b, _)| b.name != "_")) {
+                    self.err(
+                        Code::BadPattern,
+                        b.0.span,
+                        msg::binding_in_choice(&b.0.name),
+                    );
+                    binds.clear();
                 }
-            };
-            if fits && (unreachable || dup) {
-                self.err(Code::BadPattern, p.span, msg::unreachable_arm());
             }
             self.restore(&before);
             self.scopes.push(Vec::new());

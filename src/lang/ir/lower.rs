@@ -659,78 +659,82 @@ impl<'p, 'a> FnLower<'p, 'a> {
             _ => None,
         };
         let exit = self.new_block();
-        for arm in arms {
-            let p = &arm.pat;
-            self.charge(1, p.span);
-            let cond = match (&p.kind, self.ty(v), tag) {
-                (PatKind::Wild, _, _) => None,
-                (PatKind::Int(n), IrTy::I64, _) => {
-                    let k = self.konst(Const::I64(*n));
-                    let d = self.reg(IrTy::Bool);
-                    self.emit(Inst::IntOp {
-                        op: BinOp::Eq,
-                        dst: d,
-                        a: v,
-                        b: k,
-                        span: p.span,
-                    });
-                    Some(d)
-                }
-                (PatKind::Bool(b), IrTy::Bool, _) => {
-                    let k = self.konst(Const::Bool(*b));
-                    let d = self.reg(IrTy::Bool);
-                    self.emit(Inst::BoolOp {
-                        op: BinOp::Eq,
-                        dst: d,
-                        a: v,
-                        b: k,
-                        span: p.span,
-                    });
-                    Some(d)
-                }
-                (PatKind::Str(pieces), IrTy::Str, _) => {
-                    let k = self.str_lit(pieces, p.span);
-                    let d = self.reg(IrTy::Bool);
-                    self.emit(Inst::StrOp {
-                        op: BinOp::Eq,
-                        dst: d,
-                        a: v,
-                        b: k,
-                        span: p.span,
-                    });
-                    Some(d)
-                }
-                (PatKind::Variant { name, .. }, IrTy::Enum(id), Some(tag)) => {
-                    let Some((t, _)) = self.layouts.variant(Ty::Enum(id), &name.name) else {
-                        self.trap(internal(p.span));
-                        break;
-                    };
-                    let k = self.konst(Const::I64(i64::from(t)));
-                    let d = self.reg(IrTy::Bool);
-                    self.emit(Inst::IntOp {
-                        op: BinOp::Eq,
-                        dst: d,
-                        a: tag,
-                        b: k,
-                        span: p.span,
-                    });
-                    Some(d)
-                }
-                _ => {
-                    self.trap(internal(p.span));
-                    break;
-                }
-            };
+        'arms: for arm in arms {
             let body = self.new_block();
-            let next = self.new_block();
-            match cond {
-                Some(c) => self.terminate(Term::Br {
-                    cond: c,
-                    then: body as BlockId,
-                    els: next as BlockId,
-                }),
-                None => self.terminate(Term::Jump(body as BlockId)),
+            let mut next = body;
+            for p in arm.pat.choices() {
+                self.charge(1, p.span);
+                let cond = match (&p.kind, self.ty(v), tag) {
+                    (PatKind::Wild, _, _) => None,
+                    (PatKind::Int(n), IrTy::I64, _) => {
+                        let k = self.konst(Const::I64(*n));
+                        let d = self.reg(IrTy::Bool);
+                        self.emit(Inst::IntOp {
+                            op: BinOp::Eq,
+                            dst: d,
+                            a: v,
+                            b: k,
+                            span: p.span,
+                        });
+                        Some(d)
+                    }
+                    (PatKind::Bool(b), IrTy::Bool, _) => {
+                        let k = self.konst(Const::Bool(*b));
+                        let d = self.reg(IrTy::Bool);
+                        self.emit(Inst::BoolOp {
+                            op: BinOp::Eq,
+                            dst: d,
+                            a: v,
+                            b: k,
+                            span: p.span,
+                        });
+                        Some(d)
+                    }
+                    (PatKind::Str(pieces), IrTy::Str, _) => {
+                        let k = self.str_lit(pieces, p.span);
+                        let d = self.reg(IrTy::Bool);
+                        self.emit(Inst::StrOp {
+                            op: BinOp::Eq,
+                            dst: d,
+                            a: v,
+                            b: k,
+                            span: p.span,
+                        });
+                        Some(d)
+                    }
+                    (PatKind::Variant { name, .. }, IrTy::Enum(id), Some(tag)) => {
+                        let Some((t, _)) = self.layouts.variant(Ty::Enum(id), &name.name) else {
+                            self.trap(internal(p.span));
+                            break 'arms;
+                        };
+                        let k = self.konst(Const::I64(i64::from(t)));
+                        let d = self.reg(IrTy::Bool);
+                        self.emit(Inst::IntOp {
+                            op: BinOp::Eq,
+                            dst: d,
+                            a: tag,
+                            b: k,
+                            span: p.span,
+                        });
+                        Some(d)
+                    }
+                    _ => {
+                        self.trap(internal(p.span));
+                        break 'arms;
+                    }
+                };
+                next = self.new_block();
+                match cond {
+                    Some(c) => self.terminate(Term::Br {
+                        cond: c,
+                        then: body as BlockId,
+                        els: next as BlockId,
+                    }),
+                    None => self.terminate(Term::Jump(body as BlockId)),
+                }
+                self.switch(next);
             }
+            let p = &arm.pat;
             self.switch(body);
             let mut scope = Vec::new();
             if let (PatKind::Variant { name, binds, .. }, IrTy::Enum(id)) = (&p.kind, self.ty(v)) {

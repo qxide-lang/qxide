@@ -658,3 +658,95 @@ fn a_constant_may_combine_booleans() {
     let out = run("final boolean A = true; final boolean B = A & false | A ^ false; void main() { println(\"{}\", B); }");
     assert!(out.contains("true"), "{out}");
 }
+
+#[test]
+fn a_match_arm_has_several_patterns() {
+    let src = "enum Dir { North, South, East, West, Up(int n), Down(int n) }
+int turn(Dir d) { match d { North | South => { return 1; } Dir.East | West => { return 2; } Up(_) | Down(_) => { return 3; } } }
+int num(int n) { match n { 1 | 2 | 3 => { return 10; } -1 | 7 => { return 20; } 8 => { return 30; } _ => { return 0; } } }
+int text(String s) { match s { \"a\" | \"b\" => { return 1; } \"\" => { return 2; } _ => { return 3; } } }
+int both(boolean b) { match b { true | false => { return 4; } } }
+int last(long n) { match n { 5 => { return 1; } 6 | _ => { return 2; } } }
+void main() {
+    println(\"{} {} {} {}\", turn(Dir.South), turn(Dir.East), turn(Dir.West), turn(Dir.Down(4)));
+    for n in -2..10 { println(\"{}\", num(n)); }
+    println(\"{} {} {} {} {} {}\", text(\"b\"), text(\"\"), text(\"c\"), both(false), last(6L), last(5L));
+    int s = 0; for i in 0..1000 { match i % 5 { 0 | 2 => { s += 1; } 4 => { continue; } _ => { s += 100; } } } println(\"{}\", s);
+}";
+    let out = run(src);
+    let want = r"1 2 2 3\n0\n20\n0\n10\n10\n10\n0\n0\n0\n20\n30\n0\n1 2 3 4 2 1\n40400\n";
+    assert!(out.contains(want), "{out}");
+    // It costs what as many arms would.
+    let one = run("void main() { match 3 { 1 | 2 | 3 => { println(\"a\"); } _ => { } } }");
+    let three =
+        run("void main() { match 3 { 1 => { } 2 => { } 3 => { println(\"a\"); } _ => { } } }");
+    assert_eq!(one, three);
+}
+
+#[test]
+fn a_pattern_may_name_a_constant() {
+    let src = "final int STONE = 1; final int DIRT = STONE + 2; final int LOW = -STONE; final String NAME = \"a\" + \"b\"; final String NONE = \"\"; final boolean YES = true; final long BIG = 1L << 40; final byte B = 9;
+enum Kind { STONE, DIRT }
+int id(int n) { match n { STONE | DIRT => { return 10; } LOW => { return 20; } 2 => { return 30; } B => { return 40; } _ => { return 0; } } }
+int small(byte b) { match b { DIRT => { return 1; } _ => { return 2; } } }
+int wide(long n) { match n { BIG => { return 1; } DIRT => { return 2; } _ => { return 3; } } }
+int text(String s) { match s { NAME => { return 1; } NONE | \"c\" => { return 2; } _ => { return 3; } } }
+int flag(boolean b) { match b { YES => { return 1; } _ => { return 2; } } }
+int kind(Kind k) { match k { STONE => { return 1; } DIRT => { return 2; } } }
+interface Op { int at(int n); }
+void main() {
+    println(\"{} {} {} {} {} {}\", id(1), id(3), id(-1), id(2), id(9), id(5));
+    println(\"{} {} {} {} {}\", small(3), small(4), wide(1L << 40), wide(3), wide(1));
+    println(\"{} {} {} {} {}\", text(\"ab\"), text(\"\"), text(\"c\"), text(\"d\"), flag(true));
+    println(\"{} {}\", kind(Kind.STONE), kind(Kind.DIRT));
+    Op f = n -> { match n { DIRT => { return 7; } _ => { return 8; } } }; println(\"{} {}\", f.at(3), f.at(1));
+}";
+    let out = run(src);
+    let want = r"10 10 20 30 40 0\n1 2 1 2 3\n1 2 2 3 1\n1 2\n7 8\n";
+    assert!(out.contains(want), "{out}");
+}
+
+#[test]
+fn mistakes_in_patterns_are_errors() {
+    let head = "final int A = 1; final int A2 = 1; final long L = 1; final String S = \"s\"; final double D = 1.0; enum E { X, Y(int n), Z }";
+    let of = |body: &str| {
+        run(&format!(
+            "{head} void main() {{ int n = 1; E e = E.X; {body} }}"
+        ))
+    };
+    for (body, want) in [
+        ("match n { A => { } A2 => { } _ => { } }", "Q0229"),
+        ("match n { 1 => { } A => { } _ => { } }", "Q0229"),
+        ("match n { A | 1 => { } _ => { } }", "Q0229"),
+        ("match n { 1 | 1 => { } _ => { } }", "Q0229"),
+        ("match n { _ | 1 => { } }", "Q0229"),
+        ("match e { X | X => { } _ => { } }", "Q0229"),
+        ("match n { L => { } _ => { } }", "Q0229"),
+        ("match n { S => { } _ => { } }", "Q0229"),
+        ("match 1.0 { D => { } _ => { } }", "Q0229"),
+        ("match n { NOPE => { } _ => { } }", "final int NOPE"),
+        (
+            "int k = 1; match n { k => { } _ => { } }",
+            "is a variable here",
+        ),
+        (
+            "int A = 2; match n { A => { } _ => { } }",
+            "is a variable here",
+        ),
+        ("match e { Y(k) | X => { } _ => { } }", "write `_`"),
+        ("match e { X | A => { } _ => { } }", "Q0229"),
+        ("match e { X | Z => { } }", "`Y`"),
+        ("match n { 1 | 2 => { } }", "`_`"),
+        ("match n { 1 | => { } _ => { } }", "Q01"),
+    ] {
+        let out = of(body);
+        assert!(out.contains(want), "{body}: want {want}\n{out}");
+    }
+    features::with_edition(false, || {
+        let out = on(
+            Engine::Ast,
+            "void main() { match 1 { 1 | 2 => { } _ => { } } }",
+        );
+        assert!(out.contains("Q01"), "{out}");
+    });
+}

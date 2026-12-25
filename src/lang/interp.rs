@@ -593,8 +593,15 @@ impl<'p> Interp<'p, '_> {
     ) -> R<Flow> {
         let v = self.expr(c, f, scrutinee)?;
         for arm in arms {
-            self.m.charge(1, arm.pat.span)?;
-            if !self.pat_matches(&v, &arm.pat)? {
+            let mut found = false;
+            for p in arm.pat.choices() {
+                self.m.charge(1, p.span)?;
+                if self.pat_matches(&v, p)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
                 continue;
             }
             f.scopes.push(Vec::new());

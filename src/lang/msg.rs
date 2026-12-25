@@ -1469,3 +1469,15 @@ pub fn help_default_method() -> String {
     "a method with a body in an interface begins with `default`: `default int size() { ... }`"
         .into()
 }
+
+pub fn binding_in_choice(name: &str) -> String {
+    format!("a pattern with `|` cannot give a value the name `{name}`; write `_`")
+}
+
+pub fn help_pattern_variable(name: &str) -> String {
+    format!("`{name}` is a variable here; a pattern can only name a constant, so compare with `if`")
+}
+
+pub fn help_pattern_constant(name: &str) -> String {
+    format!("a name in a pattern is a constant of the same type, such as `final int {name} = 1;`")
+}
