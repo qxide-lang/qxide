@@ -172,6 +172,19 @@ fn reachable_objects_stay_and_keep_their_contents() {
     }
 }
 
+// QXIDE_STRESS_SEED=7300 QXIDE_STRESS_CASES=200 cargo test --bin qxide more_reachable -- --ignored
+#[test]
+#[ignore = "takes a while"]
+fn more_reachable_objects_stay() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
+    let first = number("QXIDE_STRESS_SEED").unwrap_or(0);
+    for seed in first..first + number("QXIDE_STRESS_CASES").unwrap_or(20) {
+        let s = random_program(seed, 60_000, 100 << 10, false);
+        assert!(s.cycles > 5 && s.held < 24 << 20, "seed {seed}: {s:?}");
+        random_program(seed, 1500, 0, true);
+    }
+}
+
 #[test]
 fn references_inside_elements_are_followed() {
     // None, one, and more than are looked at in one step.
