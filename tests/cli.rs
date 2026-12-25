@@ -1035,14 +1035,25 @@ fn run_exe(
 ) -> std::process::Output {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run bundled program");
+        .stderr(Stdio::piped());
+    // A process that another test thread starts while `write_exe` writes holds the file open until
+    // it runs its own program; until then Linux refuses to run the file.
+    let mut tries = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            child => break child.expect("run bundled program"),
+        }
+    };
     child
         .stdin
         .take()
