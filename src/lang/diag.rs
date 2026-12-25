@@ -86,6 +86,11 @@ codes! {
     BadTry => "Q0231",
     Interface => "Q0232",
     BadExtern => "Q0233",
+    BadConst => "Q0234",
+    BadLambda => "Q0235",
+    NullableUse => "Q0236",
+    Inheritance => "Q0237",
+    StoreToCopy => "Q0238",
     UseAfterConsume => "Q0301",
     NeverConsumed => "Q0302",
     DuplicateQubit => "Q0303",
@@ -130,6 +135,8 @@ codes! {
     ShiftRange => "Q0420",
     JsonKind => "Q0421",
     AssertFailed => "Q0422",
+    NullValue => "Q0423",
+    WrongObject => "Q0424",
     UnknownPackage => "Q0501",
     ModuleNotFound => "Q0502",
     UnknownImport => "Q0503",
@@ -159,6 +166,8 @@ codes! {
     DoubleNegation => "Q0802",
     // `--experimental value-semantics` only: a change to a copy that used to be shared.
     CopyChanged => "Q0803",
+    // The 2026 edition: a struct is copied where Java would share the object (src/lang/aliases.rs).
+    CopyOnly => "Q0804",
 }
 
 impl Code {
@@ -166,7 +175,7 @@ impl Code {
     pub fn is_warning(self) -> bool {
         matches!(
             self,
-            Code::Deprecated | Code::DoubleNegation | Code::CopyChanged
+            Code::Deprecated | Code::DoubleNegation | Code::CopyChanged | Code::CopyOnly
         )
     }
 }

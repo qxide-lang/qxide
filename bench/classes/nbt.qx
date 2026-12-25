@@ -1,0 +1,116 @@
+// Garbage collector baseline: trees of NBT-like tags (maps, lists, strings and numbers behind a
+// base class) built, copied, hashed and thrown away (same algorithm as
+// ../compare/rust/src/bin/nbt.rs).
+// Usage: qxide run nbt.qx --engine jit --no-budget --edition 2026 -- ROUNDS
+import std.math;
+import std.time;
+
+class Tag {
+    int id;
+    Tag copy() { return this; }
+    int hash() { return this.id; }
+    int count() { return 1; }
+}
+
+class IntTag extends Tag {
+    int value;
+    Tag copy() { return new IntTag(3, this.value); }
+    int hash() { return this.value * 31 + this.id; }
+}
+
+class DoubleTag extends Tag {
+    double value;
+    Tag copy() { return new DoubleTag(6, this.value); }
+    int hash() { return (int) (this.value * 64.0) * 17 + this.id; }
+}
+
+class StringTag extends Tag {
+    String value;
+    Tag copy() { return new StringTag(8, this.value); }
+    int hash() { return len(this.value) * 131 + this.id; }
+}
+
+class ListTag extends Tag {
+    List<Tag> items;
+    Tag copy() {
+        List<Tag> out = new List<Tag>();
+        for i in 0..this.items.size() { out.add(this.items.get(i).copy()); }
+        return new ListTag(9, out);
+    }
+    int hash() {
+        int h = 9;
+        for i in 0..this.items.size() { h = h * 31 + this.items.get(i).hash(); }
+        return h;
+    }
+    int count() {
+        int n = 1;
+        for i in 0..this.items.size() { n += this.items.get(i).count(); }
+        return n;
+    }
+}
+
+class CompoundTag extends Tag {
+    List<String> names;
+    Map<String, Tag> tags;
+    void put(String name, Tag t) { this.names.add(name); this.tags.put(name, t); }
+    Tag at(String name) { return this.tags.getOrDefault(name, this); }
+    Tag copy() {
+        CompoundTag out = new CompoundTag(10, new List<String>(), new Map<String, Tag>());
+        for i in 0..this.names.size() { String k = this.names.get(i); out.put(k, this.at(k).copy()); }
+        return out;
+    }
+    int hash() {
+        int h = 10;
+        for i in 0..this.names.size() { String k = this.names.get(i); h = h * 31 + (len(k) ^ this.at(k).hash()); }
+        return h;
+    }
+    int count() {
+        int n = 1;
+        for i in 0..this.names.size() { n += this.at(this.names.get(i)).count(); }
+        return n;
+    }
+}
+
+CompoundTag compound() { return new CompoundTag(10, new List<String>(), new Map<String, Tag>()); }
+
+CompoundTag item(int k) {
+    CompoundTag t = compound();
+    t.put("id", new StringTag(8, "minecraft:stone_" + k % 50));
+    t.put("Count", new IntTag(3, k % 64 + 1));
+    t.put("Slot", new IntTag(3, k % 27));
+    return t;
+}
+
+CompoundTag chest(int k) {
+    CompoundTag t = compound();
+    List<Tag> pos = new List<Tag>();
+    for a in 0..3 { pos.add(new DoubleTag(6, 0.5 * (k + a))); }
+    t.put("Pos", new ListTag(9, pos));
+    List<Tag> items = new List<Tag>();
+    for i in 0..27 { items.add(item(k * 27 + i)); }
+    t.put("Items", new ListTag(9, items));
+    return t;
+}
+
+int run(int rounds) {
+    // Lives through every round, so each collection has something to keep.
+    List<Tag> world = new List<Tag>();
+    for i in 0..200 { world.add(chest(i)); }
+    int h = 0;
+    for r in 0..rounds {
+        Tag made = chest(r);
+        Tag twin = made.copy();
+        h = h * 31 + twin.hash() + made.count();
+        world.set(r % 200, twin);
+    }
+    for i in 0..200 { h = h * 31 + world.get(i).hash(); }
+    return h;
+}
+
+void main(String[] args) {
+    int n = args[0].parseInt();
+    long t0 = time.monotonicMillis();
+    int h = run(n);
+    long t1 = time.monotonicMillis();
+    println("result={} ms={}", h, t1 - t0);
+}

@@ -1035,14 +1035,25 @@ fn run_exe(
 ) -> std::process::Output {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run bundled program");
+        .stderr(Stdio::piped());
+    // A process that another test thread starts while `write_exe` writes holds the file open until
+    // it runs its own program; until then Linux refuses to run the file.
+    let mut tries = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            child => break child.expect("run bundled program"),
+        }
+    };
     child
         .stdin
         .take()
@@ -1462,45 +1473,57 @@ fn experimental_flags_are_named_and_kept_from_bundles() {
     let err = String::from_utf8(unknown.stderr).unwrap();
     assert!(err.contains("unknown experimental feature `nope`"), "{err}");
     let file = format!("{}/bench/compare/qx/matmul.qx", env!("CARGO_MANIFEST_DIR"));
-    let build = qxide_io(
-        &["build", &file, "--experimental", "value-semantics"],
-        &[],
-        "",
-    );
-    assert_eq!(build.status.code(), Some(2));
-    let err = String::from_utf8(build.stderr).unwrap();
-    assert!(err.contains("does not support"), "{err}");
+    for name in ["value-semantics", "old-heap", "flat"] {
+        let build = qxide_io(&["build", &file, "--experimental", name], &[], "");
+        assert_eq!(build.status.code(), Some(2));
+        let err = String::from_utf8(build.stderr).unwrap();
+        assert!(err.contains("does not support"), "{err}");
+    }
 }
 
-// `qxide fix` refuses without `--experimental value-semantics`, and with it rewrites the file in
-// place (`--dry-run` only lists the fixes).
+// The engines other than `ast` collect objects that refer to each other; `old-heap` turns that
+// off. The program prints the same.
 #[test]
-fn fix_applies_value_semantics_fixes_in_place() {
+fn the_old_heap_can_be_turned_back_on() {
+    let src = "class N {\n    N? other;\n    int[] data;\n}\n\nvoid main() {\n    int s = 0;\n    for i in 0..300 {\n        N a = new N(null, new int[1000]);\n        N b = new N(a, new int[4]);\n        a.other = b;\n        s += len(b.other!.data);\n    }\n    println(\"{}\", s);\n}\n";
+    let path = scratch_file("old_heap.qx", src);
+    let p = path.to_str().unwrap();
+    let engines: &[&str] = if cfg!(feature = "jit") {
+        &["ast", "ir", "jit"]
+    } else {
+        &["ast", "ir"]
+    };
+    for engine in engines {
+        let run = ["run", p, "--edition", "2026", "--engine", engine];
+        for heap in [
+            &[][..],
+            &["--experimental", "old-heap"],
+            &["--experimental", "heap"],
+        ] {
+            let out = qxide_io(&[&run[..], heap].concat(), &[], "");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(text, "300000\n", "{engine} {heap:?}");
+        }
+    }
+}
+
+// `qxide fix` converts shared structs only: value semantics has no automatic conversion, because
+// its fixes can change what a program prints.
+#[test]
+fn fix_does_not_apply_value_semantics() {
     let src = "void push(int[] a) {\n    a[0] = 1;\n}\n\nvoid main() {\n    int[] a = {0};\n    push(a);\n    println(\"{}\", a[0]);\n}\n";
     let path = scratch_file("fix_push.qx", src);
     let p = path.to_str().unwrap();
-    let off = qxide(&["fix", p]);
-    assert_eq!(off.status.code(), Some(2));
-    let dry = qxide(&["fix", p, "--dry-run", "--experimental", "value-semantics"]);
-    assert_eq!(dry.status.code(), Some(0));
-    assert!(String::from_utf8(dry.stdout)
-        .unwrap()
-        .contains("would apply"));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
-    let out = qxide(&["fix", p, "--experimental", "value-semantics"]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let fixed = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        fixed.contains("void push(inout int[] a)") && fixed.contains("push(inout a)"),
-        "{fixed}"
-    );
-    let run = qxide(&["run", p, "--experimental", "value-semantics"]);
-    assert_eq!(String::from_utf8(run.stdout).unwrap(), "1\n");
+    for args in [
+        &["fix", p][..],
+        &["fix", p, "--experimental", "value-semantics"],
+    ] {
+        let out = qxide(args);
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("needs `--classes`"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
+    }
 }
 
 // `run --no-budget` runs past the step limit that stops the same program without it.
@@ -1532,16 +1555,26 @@ fn rust_comparison_programs_match_the_rust_results() {
         ("matmul", "20", "-33250.0"),
         ("strings", "300", "940"),
     ];
+    let more = [
+        ("noise", "6", "41.02392008109556"),
+        ("entities", "30", "732447.0490793317"),
+        ("palette", "2", "6935328"),
+    ];
     let mut engines = vec!["ast", "ir"];
     if cfg!(feature = "jit") {
         engines.push("jit");
     }
-    // `qx-values` holds the same programs for `--experimental value-semantics`.
-    for (dir, flags) in [
-        ("qx", &[][..]),
-        ("qx-values", &["--experimental", "value-semantics"][..]),
+    // `qx-values` holds the first four for `--experimental value-semantics`.
+    for (dir, flags, cases) in [
+        ("qx", &[][..], &cases[..]),
+        ("qx", &[][..], &more[..]),
+        (
+            "qx-values",
+            &["--experimental", "value-semantics"][..],
+            &cases[..],
+        ),
     ] {
-        for (name, n, want) in cases {
+        for &(name, n, want) in cases {
             let file = format!("{root}/bench/compare/{dir}/{name}.qx");
             for engine in &engines {
                 let mut args = vec!["run", &file, "--engine", engine];
@@ -1585,4 +1618,83 @@ fn closed_stdout_pipe_is_not_a_panic() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(out.status.code(), Some(0), "{stderr}");
+}
+
+// A circuit for a paid device must be the one the arguments ask for.
+#[test]
+fn arguments_reach_circuits_that_are_exported() {
+    let dir = std::env::temp_dir().join(format!("qxide-args-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ghz.qx");
+    let src = "void main(String[] args) {
+    int n = 5;
+    if len(args) > 0 { n = args[0].parseInt(); }
+    QReg r = qreg(n); h(r[0]); BitReg c = measure(r);
+}";
+    std::fs::write(&file, src).unwrap();
+    let f = file.to_str().unwrap();
+    let ibm = ["run", f, "--backend", "ibm:ibm_fez", "--dry-run"];
+    for (args, want) in [
+        (vec!["qasm", f], "qubit[5] q;"),
+        (vec!["qasm", f, "--", "3"], "qubit[3] q;"),
+        (ibm.to_vec(), "qubit[5] q;"),
+        ([&ibm[..], &["--", "3"]].concat(), "qubit[3] q;"),
+    ] {
+        let out = qxide(&args);
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(text.contains(want), "{args:?}: {text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn with_program(name: &str, src: &str, test: impl Fn(&str)) {
+    let dir = std::env::temp_dir().join(format!("qxide-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.qx");
+    std::fs::write(&file, src).unwrap();
+    test(file.to_str().unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn output_before_a_runtime_error_is_kept() {
+    let src = "void main() {
+    println(\"before\");
+    Qubit q = qubit(); h(q); Bit b = measure(q);
+    if BIT { println(\"bit {}\", b); println(\"after\"); }
+    int[] a = {1}; int i = 3;
+    println(\"{}\", a[i]);
+}";
+    for (bit, want) in [("false", "before\n"), ("true", "before\nbit \n")] {
+        with_program(&format!("kept-{bit}"), &src.replace("BIT", bit), |f| {
+            for engine in ["ast", "ir"] {
+                let out = qxide(&["run", f, "--engine", engine]);
+                assert_eq!(out.status.code(), Some(1));
+                assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{engine}");
+                assert!(String::from_utf8_lossy(&out.stderr).contains("Q0403"));
+            }
+            // Several shots print a table, which a failed run does not have.
+            let out = qxide(&["run", f, "--shots", "5"]);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        });
+    }
+}
+
+#[test]
+fn branches_ibm_cannot_run_are_refused_before_submitting() {
+    let start = "void main() { Qubit p = qubit(); Qubit q = qubit(); Qubit r = qubit(); h(p);
+    Bit a = measure(p); Bit b = measure(q); ";
+    for (name, branch, want) in [
+        ("nested", "if a { if b { x(r); } }", "another `if`"),
+        ("reset", "if a { reset(r); }", "`reset`"),
+        ("plain", "if a { x(r); } reset(r); if b { x(r); }", ""),
+    ] {
+        let src = format!("{start}{branch} Bit c = measure(r); }}");
+        with_program(name, &src, |f| {
+            let out = qxide(&["run", f, "--backend", "ibm:ibm_fez", "--dry-run"]);
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert_eq!(out.status.success(), want.is_empty(), "{name}: {err}");
+            assert!(err.contains(want), "{name}: {err}");
+        });
+    }
 }

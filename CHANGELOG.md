@@ -2,6 +2,37 @@
 
 Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` language) are listed here by version; older releases (0.5.0 and earlier) are documented on [GitHub Releases](https://github.com/qxide-lang/qxide/releases) and in `docs/release-notes/`.
 
+## [Unreleased]
+
+### Added
+
+- **2026 edition**: `edition = "2026"` in `qxide.toml`, or `--edition 2026` for one file, gives 32-bit `int`, 64-bit `long`, smaller integers, `float` and lambdas. In this edition a `class` is a shared object that can extend another, a `struct` is a value that is copied, and only `T?` can hold `null`. Files of the first edition behave as before.
+- **Statements that begin with `new`**: `new Point(1, 2).show();` is now a statement in both editions. It used to report `Q0108`.
+- **Warning where a copied struct makes a difference** (`Q0804`, 2026 edition): a `struct` is copied where Java would share the object. The check points out changes that only reach a copy, such as `Vec v = e.pos; v.x = 1;`. The program runs as before.
+- **Interfaces that extend others, with default methods** (2026 edition): `interface Shape extends Named { double area(); default String hello() { ... } }`. A type keeps a default method or replaces it. Two unrelated defaults of one name are `Q0232`.
+- **`match` arms with several patterns and constants** (2026 edition): `STONE | DIRT => { ... }`, `1 | 2 => { ... }`. A name is a top-level constant, or a variant where the value is an enum.
+- **`==` and `Map` keys for enums without payloads** (2026 edition): `if b == Block.Air { ... }`, `Map<Block, int>`, also as a field of a struct key.
+- **Generic methods** in classes and structs (2026 edition): `<U> Seq<U> map(Fn<T, U> f) { ... }`. Their type arguments come from the arguments of the call.
+- **`tryParseLong()`** (2026 edition): gives a `Result<long, String>`. `tryParseInt()` now gives a `Result<int, String>` there, with `Err` for a number that does not fit 32 bits; the first edition keeps its 64-bit result.
+- **`&`, `|` and `^` on `boolean`** (2026 edition), also as `&=`, `|=` and `^=`. Both sides run, as in Java. Next to `==` or `!=` they need parentheses, because they bind tighter than comparisons here.
+
+### Changed
+
+- **Faster JIT**: `--engine jit` reads struct, enum and array elements without calling into the runtime, moves references at their last use, and runs `std.math.wrapping*` as single instructions. Results, diagnostics and step counts are unchanged. Against 0.9.0, `nbody` takes 209 ms instead of 488 ms and `binarytrees` 311 ms instead of 1271 ms; see `docs/perf/RUST_COMPARISON.md`.
+- **Garbage collection in `ir` and `jit`**: These engines now keep objects, strings, collections and JSON values in a collected heap, so objects that refer to each other are freed. Output, errors and step counts are unchanged. With `--engine jit --no-budget`, `entities` takes 37 ms instead of 437 ms, `binarytrees` 61 ms instead of 272 ms and `strings` 140 ms instead of 218 ms. Peak memory drops to about a third for large JSON documents but rises up to 1.4 times in some small programs (`tick`: 18 MB instead of 13 MB). With `--engine ir`, the same benchmarks take 9 to 47 % less time than before. `--experimental old-heap` or `QXIDE_EXPERIMENTAL=old-heap` goes back to reference counting. The default engine, `ast`, still counts references. So far this has been tested on Windows x86-64 only.
+- **mimalloc in the `qxide` command**: The command allocates with mimalloc, which needs a C compiler when building from source. It adds about 0.7 ms to each start. Build with `--no-default-features --features cli` to leave it out. The library and the WebAssembly build do not use it.
+
+### Fixed
+
+- **Uneven JIT speed**: a loop that keeps a `double` on the stack could run up to four times slower, depending on where the stack began. Such values are now aligned.
+- **Nullable fields of a later class**: in the 2026 edition, a field or enum value of type `Node?` was reported as `Q0236` when `class Node` came later in the file.
+- **Constants that join text and numbers** (2026 edition): `final String NAME = "v" + 2;` stopped with an internal error (`Q0412`).
+- **`inf` and `nan` are not numbers**: `parseDouble()` and `tryParseDouble()` accepted `"inf"`, `"infinity"` and `"nan"`. They now take only a sign, digits, a fraction and an exponent, as documented, and report anything else as `Q0419` or `Err`.
+
+### Removed
+
+- **`qxide fix --experimental value-semantics`**: The command added `.copy()` where two names shared an array, which could change what a program prints. `qxide fix` now only takes `--classes`.
+
 ## [0.9.0] - 2026-12-12
 
 `qxide v0.9.0` turns `.qx` into a general-purpose language for the classical part of a program. It adds `while` loops, arrays, structs, enums with `match`, generics, `Result`/`Option` with `?`, methods and interfaces, built-in collections, and programs that read arguments and standard input and return an exit code. New commands are `qxide build` (standalone executables), `qxide test`, `qxide doc`, `qxide bench` and, behind an experimental flag, `qxide fix`. Built-in method and `std` function names move to Java-style camelCase; the old names still work in this release with warning `Q0801`. The prebuilt binaries and PyPI wheels now include the Cranelift JIT, which also compiles strings, arrays, structs, enums, collections and interface values; `ast` stays the default engine. Experimental value semantics are available behind `--experimental value-semantics`, off by default. One minor breaking change: module paths may no longer contain Windows device names. For Rust library users, the existing public API is unchanged since `0.8.0`; the new opt-in `unstable-lang` feature exposes `qxide::lang` and the opt-in `ffi` feature enables `extern` C calls, and `default-features = false` still builds the library with no dependencies.

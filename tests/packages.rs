@@ -918,3 +918,39 @@ fn build_bundles_package_dependencies() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "6\n");
 }
+
+// `edition = "2026"` in `qxide.toml` decides for the package's files in every command, `--edition`
+// for a file outside a package, and a bundle remembers either.
+#[test]
+fn the_edition_of_a_package_or_file_reaches_every_command() {
+    let e = Env::new("edition");
+    let app = e.root.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    let manifest = |edition: &str| {
+        let text =
+            format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n");
+        std::fs::write(app.join("qxide.toml"), text).unwrap();
+    };
+    manifest("2026");
+    let src = "class Node {\n    int v;\n    Node? next;\n}\n\nvoid main() {\n    checked { long n = 5L; }\n    Node a = new Node(3, null);\n    a.next = a;\n    println(\"{} {} {}\", 0x7FFFFFFF + 1, 1 / 3f, a.next!.v);\n}\n";
+    let want = "-2147483648 0.33333334 3\n";
+    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::fs::write(app.join("src/main.qx"), src).unwrap();
+    assert_eq!(e.ok(&app, &["run"]), want);
+    e.ok(&app, &["fmt", "src/main.qx"]);
+    assert_eq!(e.ok(&app, &["run"]), want);
+    e.ok(&app, &["build", "-o", &exe("a")]);
+    std::fs::write(e.root.join("one.qx"), src).unwrap();
+    e.fails(&e.root, &["run", "one.qx"], "Q0108");
+    assert_eq!(e.ok(&e.root, &["run", "--edition", "2026", "one.qx"]), want);
+    e.ok(
+        &e.root,
+        &["build", "--edition", "2026", "one.qx", "-o", &exe("b")],
+    );
+    for bundle in [app.join(exe("a")), e.root.join(exe("b"))] {
+        let out = Command::new(bundle).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    }
+    manifest("2031");
+    e.fails(&app, &["check"], "Q0602");
+}

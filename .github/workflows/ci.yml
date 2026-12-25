@@ -13,8 +13,9 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -52,12 +53,14 @@ jobs:
         working-directory: site
 
   # Release binaries are built with the Cranelift JIT (`jit` feature), so it is linted and tested on
-  # every release platform family, including AArch64 macOS.
+  # every release platform family, including AArch64 macOS (`macos-latest`). The garbage collector
+  # finds the references of native code on the machine's stack, which differs by platform.
   jit-test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -66,6 +69,17 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets --features jit -- -D warnings
       - run: cargo test --features jit
+      # Few unit tests allocate enough to start a collection. `always` collects at every safe
+      # point, `busy` keeps marking under way, `off` counts references (docs/design/heap.md).
+      - run: cargo test --features jit --bin qxide
+        env:
+          QXIDE_TEST_HEAP: always
+      - run: cargo test --features jit --bin qxide
+        env:
+          QXIDE_TEST_HEAP: busy
+      - run: cargo test --features jit --bin qxide
+        env:
+          QXIDE_TEST_HEAP: "off"
 
   # `import qxide` (roadmap 4c) runs the CLI from the same wheel, so build and install a real wheel.
   python-module:

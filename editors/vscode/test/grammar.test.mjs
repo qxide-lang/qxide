@@ -104,6 +104,10 @@ test("declarations, keywords, types and calls", () => {
   assert.equal(scopeOf(shapes, "this"), "variable.language.this.qx");
   assert.equal(scopeOf(shapes, "T"), "entity.name.type.parameter.qx");
   assert.equal(scopeOf("interface Ordered<T> { int compare(T o); }", "Ordered"), "entity.name.type.qx");
+  const above = "interface Solid extends Shape, Sized {\n  default int f() { return 1; }\n}";
+  assert.equal(scopeOf(above, "extends"), "keyword.other.extends.qx");
+  assert.equal(scopeOf(above, "default"), "storage.modifier.default.qx");
+  assert.equal(scopeOf("int default = 1;", " default "), "source.qx");
   assert.equal(scopeOf("int interface = 1;", " interface "), "source.qx");
   assert.equal(scopeOf('extern "m" double cos(double x);', "extern"), "storage.modifier.extern.qx");
   assert.equal(scopeOf("int extern = 1;", " extern "), "source.qx");

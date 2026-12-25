@@ -3,6 +3,12 @@
 //! The crate is a library first; this binary is a thin wrapper so the project
 //! can be installed as a standalone tool (cargo-dist installers, PyPI wheel).
 
+// Programs that build many small values (trees, text) spend a large share of their time in the
+// allocator; mimalloc is measured in docs/perf/RUST_COMPARISON.md.
+#[cfg(all(feature = "mimalloc", not(target_family = "wasm")))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // The binary's own `print!` family, defined before the modules so that they use it too. std's
 // macros panic when the reader has closed the pipe (`qxide run x.qx | head`); these drop the rest
 // of that write instead, so the command still ends with its normal exit status. Any other write
@@ -71,7 +77,7 @@ Commands:
   run [FILE] --backend ibm:DEVICE    {}
                                      {}
   check [FILE]                       Check a .qx program for errors without running it
-  qasm [FILE]                        Print the OpenQASM 3 circuit built by a .qx program
+  qasm [FILE] [-- ARGS...]           Print the OpenQASM 3 circuit built by a .qx program
   build [FILE] [-o OUT] [--engine E] [--shots N] [--seed S] [--allow fs|ffi]
                                      {}
   test [FILE|DIR] [--filter TEXT]    {}
@@ -79,7 +85,7 @@ Commands:
   bench [FILE|DIR] [--filter TEXT] [--iterations N]
                                      {}
   fmt <FILE> [--check]               Format a .qx file in place (--check exits non-zero if it would change)
-  fix <FILE> [--dry-run]             Apply the quick fixes of --experimental value-semantics in place
+  fix --classes <FILE> [--dry-run]   Turn the structs of a file moved to the 2026 edition into classes
   repl [--seed S]                    Start an interactive .qx session (default: random seed, printed to stderr)
   explain <CODE>                     Explain an error code with an example and fix (e.g. Q0302)
   new <NAME>                         Create a new project folder with main.qx and README.md
@@ -90,7 +96,10 @@ Options:
   --engine ast|ir|jit                {}
   --trusted                          {}
   --no-budget                        {}
+  --edition 2026                     Read a file outside a package in the 2026 edition
   --experimental value-semantics     {}
+  --experimental old-heap            {}
+  --experimental flat                {}
   -V, --version                      Print version
   -h, --help                         Print help
 ",
@@ -106,12 +115,20 @@ Options:
         ENGINE_HELP,
         TRUSTED_HELP,
         NO_BUDGET_HELP,
-        EXPERIMENTAL_HELP
+        EXPERIMENTAL_HELP,
+        OLD_HEAP_HELP,
+        FLAT_HELP
     )
 }
 
 const EXPERIMENTAL_HELP: &str =
     "Turn on value semantics (unstable, docs/design/memory-model.md; also QXIDE_EXPERIMENTAL)";
+
+const OLD_HEAP_HELP: &str =
+    "Make --engine ir and jit count references instead of collecting garbage (also QXIDE_EXPERIMENTAL)";
+
+const FLAT_HELP: &str =
+    "Store value structs inside arrays and objects with --engine ir and jit (also QXIDE_EXPERIMENTAL)";
 
 const BACKEND_HELP: &str =
     "Run a .qx program on an IBM quantum computer (prompts before submitting; uses QPU time)";
@@ -238,13 +255,13 @@ fn read_source(path: &str) -> Result<String, ExitCode> {
     })
 }
 
-// `qxide fix FILE [--dry-run]`: the quick fixes of `--experimental value-semantics` applied in
-// place (`lang::fix`). Without the flag there is nothing to move to, so it refuses.
+// `qxide fix --classes FILE [--dry-run]`.
 fn fix_command(args: &[String]) -> ExitCode {
-    let (mut path, mut dry) = (None, false);
+    let (mut path, mut dry, mut classes) = (None, false, false);
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry = true,
+            "--classes" => classes = true,
             p if path.is_none() && !p.starts_with('-') => path = Some(p.to_string()),
             _ => {
                 eprintln!("qxide: unexpected argument `{arg}` for `fix`");
@@ -257,63 +274,53 @@ fn fix_command(args: &[String]) -> ExitCode {
         eprint!("{}", usage());
         return ExitCode::from(2);
     };
-    if !lang::features::value_semantics() {
-        eprintln!(
-            "qxide: `fix` applies the fixes of experimental value semantics; run `qxide fix --experimental value-semantics {path}`"
-        );
+    if !classes {
+        eprintln!("qxide: `fix` needs `--classes`: run `qxide fix --classes {path}`");
         return ExitCode::from(2);
     }
-    let src = match read_source(&path) {
+    fix_classes(&path, dry)
+}
+
+// `qxide fix --classes FILE`: a file moved to the 2026 edition whose structs were shared, which is
+// what a `class` is there.
+fn fix_classes(path: &str, dry: bool) -> ExitCode {
+    let src = match read_source(path) {
         Ok(s) => s,
         Err(code) => return code,
     };
-    let project = match pkg::project::for_entry(Path::new(&path)) {
-        Ok(p) => p,
+    let (name, text) = (path.to_string(), src.clone());
+    let Some(done) = on_lang_stack(move || lang::to_classes(&name, &text)) else {
+        return ExitCode::from(101);
+    };
+    let (out, left) = match done {
+        Ok(done) => done,
         Err(e) => {
-            eprint!("{}", e.render());
+            eprint!("{}", e.0);
             return ExitCode::from(1);
         }
     };
-    let (name, text) = (path.clone(), src.clone());
-    let Some(fixed) = on_lang_stack(move || {
-        // Nothing runs, so every module a program may be granted is allowed for the check.
-        let input = lang::Input {
-            name: &name,
-            src: &text,
-            project: project.as_ref(),
-            read: &lang::read_file,
-            perms: lang::stdlib::Permissions::cli(true).with_ffi(true),
-        };
-        let fixed = lang::fix(&input);
-        lang::take_warnings();
-        fixed
-    }) else {
-        return ExitCode::from(101);
-    };
-    let verb = if dry { "would apply" } else { "applied" };
-    for (line, title) in &fixed.applied {
-        println!("{path}:{line}: {verb}: {title}");
-    }
-    if !fixed.copies.is_empty() {
-        let lines: Vec<String> = fixed.copies.iter().map(usize::to_string).collect();
-        eprintln!(
-            "qxide: note: `.copy()` makes a separate value, so a change made later through one name no longer shows through the other; check {path} line {}",
-            lines.join(", ")
-        );
-    }
-    if !dry && fixed.src != src {
-        if let Err(e) = std::fs::write(&path, &fixed.src) {
+    if dry {
+        print!("{out}");
+    } else if out != src {
+        if let Err(e) = std::fs::write(path, &out) {
             eprintln!("qxide: failed to write `{path}`: {e}");
             return ExitCode::from(1);
         }
     }
-    match fixed.remaining {
-        None => ExitCode::SUCCESS,
-        Some(errors) => {
-            eprint!("{errors}");
-            ExitCode::from(1)
-        }
+    for line in &left {
+        eprintln!(
+            "{path}:{line}: change this array by hand: its default value cannot be written here"
+        );
     }
+    ExitCode::from(u8::from(!left.is_empty()))
+}
+
+// Whether the file is written in the 2026 edition: what its package says, else `--edition`.
+fn file_edition(path: &Path) -> bool {
+    path.parent()
+        .and_then(pkg::manifest::find)
+        .and_then(|dir| pkg::manifest::load(&dir).ok())
+        .map_or_else(lang::features::modern, |m| m.modern)
 }
 
 fn fmt_command(args: &[String]) -> ExitCode {
@@ -338,7 +345,11 @@ fn fmt_command(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let (name, text) = (path.clone(), src.clone());
-    let formatted = match on_lang_stack(move || lang::format(&name, &text)) {
+    let formatted = match on_lang_stack(move || {
+        lang::features::with_edition(file_edition(Path::new(&name)), || {
+            lang::format(&name, &text)
+        })
+    }) {
         Some(Ok(out)) => out,
         Some(Err(lang::Failure(diags))) => {
             eprint!("{diags}");
@@ -569,7 +580,7 @@ fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let parsed = match (cmd, arg.as_str()) {
-            ("run", "--") => {
+            ("run" | "qasm", "--") => {
                 program_args.extend(rest.by_ref().cloned());
                 Ok(())
             }
@@ -708,10 +719,12 @@ fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
                     line.push('\n');
                     (line, false, 0)
                 }),
-                "qasm" => lang::qasm_input_with(&input, &limits).map(|out| (out, false, 0)),
+                "qasm" => {
+                    lang::qasm_input_with(&input, &limits, program_args).map(|out| (out, false, 0))
+                }
                 _ if backend.is_some() => {
                     let spec = backend.as_deref().unwrap_or_default();
-                    let exported = lang::export_input(&input)?;
+                    let exported = lang::export_input(&input, program_args)?;
                     qpu::provider(spec)
                         .and_then(|p| {
                             qpu::run(&exported, &*p, shots, &settings, &mut qpu::TerminalUi)
@@ -728,6 +741,9 @@ fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
                 }
             };
             eprint!("{}", lang::take_warnings());
+            if result.is_err() && cmd == "run" && backend.is_none() && shots == 1 {
+                print!("{}", lang::take_unfinished());
+            }
             result
         });
     match worker.map(|h| h.join()) {
@@ -1050,7 +1066,11 @@ fn doc_command(args: &[String]) -> ExitCode {
         let name = path.display().to_string();
         let doc = std::fs::read_to_string(path)
             .map_err(|e| read_failed(&name, &e))
-            .and_then(|src| lang::doc::markdown(&name, &src).map_err(|f| f.0));
+            .and_then(|src| {
+                lang::features::with_edition(file_edition(path), || {
+                    lang::doc::markdown(&name, &src).map_err(|f| f.0)
+                })
+            });
         match doc {
             Ok(text) => {
                 if !first {
@@ -1189,6 +1209,7 @@ fn build_command(args: &[String]) -> ExitCode {
         }
     }
     let b = bundle::Bundle {
+        modern: lang::features::modern(),
         version: VERSION.to_string(),
         name: path,
         src,
@@ -1288,6 +1309,7 @@ fn write_bundle(b: &bundle::Bundle, out: &Path) -> Result<(), String> {
 // Every command-line argument goes to `main(String[] args)`; without `--seed` at build time each
 // run draws a fresh seed and, unlike `qxide run`, does not print it.
 fn run_bundle(b: bundle::Bundle) -> ExitCode {
+    lang::features::set_cli_modern(b.modern);
     term::enable_ansi();
     if b.version != VERSION {
         eprintln!(
@@ -1365,6 +1387,10 @@ fn main() -> ExitCode {
     }
     let args = match lang::features::take_cli_flags(std::env::args().skip(1).collect()) {
         Ok(a) => a,
+        Err(flag) if flag.starts_with("--edition") => {
+            eprintln!("qxide: unknown edition in `{flag}` (known: 2026)");
+            return ExitCode::from(2);
+        }
         Err(name) => {
             let known = lang::features::ALL.join(", ");
             eprintln!("qxide: unknown experimental feature `{name}` (known: {known})");
@@ -1372,13 +1398,17 @@ fn main() -> ExitCode {
         }
     };
     lang::features::take_env();
-    // A bundle or an app runs later without the feature, so it would run another program.
+    // A bundle or an app runs later without the feature.
     if let Some(cmd @ ("build" | "app")) = args.first().map(String::as_str) {
-        if lang::features::value_semantics() {
-            eprintln!(
-                "qxide: `{cmd}` does not support `--experimental {}` yet",
-                lang::features::VALUE_SEMANTICS
-            );
+        let feature = if lang::features::value_semantics() {
+            Some(lang::features::VALUE_SEMANTICS)
+        } else if lang::features::flat() {
+            Some(lang::features::FLAT)
+        } else {
+            lang::features::cli_old_heap().then_some(lang::features::OLD_HEAP)
+        };
+        if let Some(name) = feature {
+            eprintln!("qxide: `{cmd}` does not support `--experimental {name}` yet");
             return ExitCode::from(2);
         }
     }

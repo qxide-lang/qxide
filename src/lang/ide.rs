@@ -5,7 +5,7 @@
 use super::ast::*;
 use super::check::CONSTANTS;
 use super::diag::{Diagnostic, SourceMap, Span};
-use super::{check, explain, lexer, link, parser, strip_bom, Input};
+use super::{check, explain, features, lexer, link, parser, strip_bom, Input};
 
 /// A zero-based line and UTF-16 column, as the Language Server Protocol counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,6 +127,7 @@ fn builtin_methods() -> Vec<(String, String)> {
     let names = super::pure::STRING_METHODS
         .iter()
         .map(|(n, _, _)| *n)
+        .filter(|n| super::pure::shown_method(n) == *n)
         .chain(super::pure::STRING_ARRAY_METHODS.iter().copied());
     for n in names {
         if let Some((_, params, ret)) = super::pure::string_method(n) {
@@ -331,13 +332,14 @@ impl Scopes {
                     self.locals.push(Local {
                         name: var.name.clone(),
                         decl: var.span,
-                        ty: Some(Ty::Int),
+                        ty: Some(if features::modern() { Ty::I32 } else { Ty::Int }),
                         kind: LocalKind::Loop,
                         visible: (end.span.end, body.close.end),
                         func,
                     });
                     self.block(body, func);
                 }
+                Stmt::Checked(b) => self.block(b, func),
                 Stmt::While { cond, body, .. } => {
                     self.expr(cond);
                     self.block(body, func);
@@ -442,7 +444,13 @@ impl Scopes {
             }
             ExprKind::Field { recv, .. }
             | ExprKind::Try { expr: recv, .. }
+            | ExprKind::NonNull { expr: recv }
+            | ExprKind::Is { expr: recv, .. }
+            | ExprKind::Copy { expr: recv, .. }
             | ExprKind::Inout { expr: recv } => self.expr(recv),
+            ExprKind::Null => {}
+            // The names in a lambda are not indexed yet.
+            ExprKind::Lambda { .. } => {}
             ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {}
         }
     }
@@ -474,10 +482,14 @@ fn signature(f: &FnDecl, name: &str) -> String {
         .collect();
     let public = if f.public.is_some() { "public " } else { "" };
     // `<A, B> Pair<B, A> swap(...)`; a method shares its type's parameters.
-    let tparams = if f.tparams.is_empty() || f.method.is_some() {
+    let own = match f.method {
+        Some(_) => f.own_tparams(),
+        None => &f.tparams,
+    };
+    let tparams = if own.is_empty() {
         String::new()
     } else {
-        let names: Vec<&str> = f.tparams.iter().map(|p| p.name.as_str()).collect();
+        let names: Vec<&str> = own.iter().map(|p| p.name.as_str()).collect();
         format!("<{}> ", names.join(", "))
     };
     format!(
@@ -497,6 +509,7 @@ fn import_prefix(segments: &[String]) -> String {
 
 fn parse(src: &str) -> Option<Program> {
     let mut p = parser::parse(lexer::lex(src).ok()?).ok()?;
+    p.inherit();
     p.lift_methods();
     Some(p)
 }
@@ -536,15 +549,23 @@ pub struct Analysis {
     // Every reachable module after linking (qualified names), if linking succeeded.
     linked: Option<Program>,
     diags: Vec<Diagnostic>,
+    // The document is in the 2026 edition.
+    modern: bool,
 }
 
 /// Runs the same front end as `qxide check` (lexing, linking, static checks) on `input`.
 pub fn analyze(input: &Input) -> Analysis {
+    features::with_edition(input.modern(), || analyze_in_edition(input))
+}
+
+fn analyze_in_edition(input: &Input) -> Analysis {
     let src = strip_bom(input.src);
     let (map, linked) = link::link(input.name, src, input.project, input.read, &input.perms);
     let (linked, diags) = match linked {
         Ok(program) => {
-            let (mut errors, inferred) = check::check_infer(&program, !input.is_library());
+            let (mut errors, inferred) = features::with_classes(program.has_classes(), || {
+                check::check_infer(&program, !input.is_library())
+            });
             // Value semantics: what the instances of generic code decide, as `check` reports it.
             if errors.is_empty() {
                 errors = super::instance_errors(&program, &inferred, !input.is_library());
@@ -561,6 +582,7 @@ pub fn analyze(input: &Input) -> Analysis {
         bom: input.src.len() - src.len(),
         map,
         entry: parse(src),
+        modern: features::modern(),
         linked,
         diags,
     }
@@ -844,6 +866,10 @@ impl Analysis {
     /// Markdown for the position `at`: the `qxide explain` entry of each error there, then the
     /// declaration or signature of the name under the cursor.
     pub fn hover(&self, at: usize) -> Option<String> {
+        features::with_edition(self.modern, || self.hover_in_edition(at))
+    }
+
+    fn hover_in_edition(&self, at: usize) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
         let mut codes: Vec<&str> = Vec::new();
         for d in self.diags.iter().filter(|d| self.in_entry(d.span)) {
@@ -883,6 +909,10 @@ impl Analysis {
     /// Completion candidates at `at`: `BitReg` methods after a `.`, otherwise keywords, types,
     /// built-ins, constants, the document's and imported functions, and the local names in scope.
     pub fn completions(&self, at: usize) -> Vec<Item> {
+        features::with_edition(self.modern, || self.completions_in_edition(at))
+    }
+
+    fn completions_in_edition(&self, at: usize) -> Vec<Item> {
         let src = self.src();
         let at = at.min(src.len());
         let word_start = src[..at]

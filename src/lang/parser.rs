@@ -36,6 +36,8 @@ pub struct Parser {
     tparams: Vec<String>,
     // Numbers the hidden variables of `for x in xs` loops.
     fresh: usize,
+    // The `p` of each `x instanceof T p` in the statement being parsed.
+    binds: Vec<(Ty, Ident)>,
 }
 
 type PResult<T> = Result<T, Diagnostic>;
@@ -59,7 +61,7 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
                 depth = depth.saturating_sub(1);
                 continue;
             }
-            Tok::Struct if depth == 0 => &mut structs,
+            Tok::Struct | Tok::Class if depth == 0 => &mut structs,
             Tok::Enum if depth == 0 => &mut enums,
             Tok::Ident(w) if depth == 0 && w == INTERFACE => &mut ifaces,
             _ => continue,
@@ -104,6 +106,7 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
         generics,
         tparams: Vec::new(),
         fresh: 0,
+        binds: Vec::new(),
     };
     let mut imports = Vec::new();
     while p.peek() == &Tok::Import {
@@ -121,12 +124,14 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
                 msg::misplaced_import(),
             ));
         }
-        if p.peek() == &Tok::Struct {
+        if matches!(p.peek(), Tok::Struct | Tok::Class) {
             structs.push(p.struct_decl()?);
         } else if p.peek() == &Tok::Enum {
             enums.push(p.enum_decl()?);
         } else if p.at_interface() {
             ifaces.push(p.iface_decl()?);
+        } else if p.at_constant() {
+            fns.push(p.constant()?);
         } else if p.at_extern() {
             let (wrapper, stub) = p.extern_decl()?;
             fns.push(wrapper);
@@ -141,6 +146,7 @@ pub fn parse(toks: Vec<Token>) -> PResult<Program> {
         enums,
         ifaces,
         fns,
+        consts: Default::default(),
     })
 }
 
@@ -152,6 +158,8 @@ const INOUT: &str = "inout";
 const EXTERN: &str = "extern";
 const IMPLEMENTS: &str = "implements";
 const EXTENDS: &str = "extends";
+// Before an interface method with a body (2026 edition).
+const DEFAULT: &str = "default";
 
 impl Parser {
     fn peek(&self) -> &Tok {
@@ -345,17 +353,38 @@ impl Parser {
                     end = close;
                 }
                 // `int[]`, `double[][]`: each `[]` wraps the type in an array.
-                while self.peek() == &Tok::LBracket && self.peek_at(1) == &Tok::RBracket {
-                    self.enter()?;
-                    self.bump();
-                    end = self.bump().span;
-                    t = Ty::array_of(t);
+                // `Body?`: or `null`.
+                let mut wraps = 0;
+                loop {
+                    if self.peek() == &Tok::LBracket && self.peek_at(1) == &Tok::RBracket {
+                        self.enter()?;
+                        self.bump();
+                        end = self.bump().span;
+                        t = Ty::array_of(t);
+                    } else if self.at_nullable() {
+                        self.enter()?;
+                        end = self.bump().span;
+                        t = Ty::opt_of(t);
+                    } else {
+                        break;
+                    }
+                    wraps += 1;
                 }
-                self.depth -= array_depth(t);
+                self.depth -= wraps;
                 Ok((t, span.to(end)))
             }
             t => Err(self.unexpected(msg::expected_type(&t.describe()))),
         }
+    }
+
+    // A word of the 2026 edition that is a name elsewhere.
+    fn at_word(&self, word: &str) -> bool {
+        features::modern() && matches!(self.peek(), Tok::Ident(n) if n == word)
+    }
+
+    // The `?` of a type in the 2026 edition.
+    fn at_nullable(&self) -> bool {
+        self.peek() == &Tok::Question && features::modern()
     }
 
     // `<int, String>`: type arguments, through the closing `>`.
@@ -388,7 +417,6 @@ impl Parser {
     // parameter is in scope from its own bound on (`<T extends Ordered<T>>`).
     fn bounded_type_params(&mut self) -> PResult<(Vec<Ident>, Vec<Bound>)> {
         let (mut params, mut bounds) = (Vec::new(), Vec::new());
-        self.tparams.clear();
         if self.eat(&Tok::Lt) {
             loop {
                 let p = self.name()?;
@@ -435,24 +463,56 @@ impl Parser {
         Ok(out)
     }
 
-    // `interface Name<T> { Ret method(Type a); ... }`
+    // `interface Name<T> { Ret method(Type a); ... }`; in the 2026 edition also `extends A, B` and
+    // `default Ret method(Type a) { ... }`.
     fn iface_decl(&mut self) -> PResult<IfaceDecl> {
         self.bump();
         let name = self.name()?;
         let params = self.type_params()?;
         self.tparams = params.iter().map(|p| p.name.clone()).collect();
+        let mut extends = Vec::new();
+        if features::modern() && self.eat_word(EXTENDS) {
+            extends.push(self.ty()?);
+            while self.eat(&Tok::Comma) {
+                extends.push(self.ty()?);
+            }
+        }
         self.expect(Tok::LBrace)?;
-        let mut methods = Vec::new();
+        let (mut methods, mut defaults) = (Vec::new(), Vec::new());
         while self.peek() != &Tok::RBrace {
+            // `default` is an ordinary name elsewhere, even of a type.
+            let default = features::modern()
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && !matches!(self.peek_at(2), Tok::LParen)
+                && self.eat_word(DEFAULT);
             let (ret, ret_span) = self.ty()?;
             let name = self.name()?;
+            if default {
+                let f = self.method(None, ret, ret_span, name.clone())?;
+                methods.push(MethodSig {
+                    name,
+                    params: f.params.clone(),
+                    ret,
+                    ret_span,
+                    default,
+                    from: None,
+                });
+                defaults.push(f);
+                continue;
+            }
             let params = self.params()?;
+            if features::modern() && self.peek() == &Tok::LBrace {
+                let e = self.unexpected(msg::expected_token("`;`", "`{`"));
+                return Err(e.with_help(msg::help_default_method()));
+            }
             self.expect(Tok::Semi)?;
             methods.push(MethodSig {
                 name,
                 params,
                 ret,
                 ret_span,
+                default,
+                from: None,
             });
         }
         self.expect(Tok::RBrace)?;
@@ -461,6 +521,109 @@ impl Parser {
             name,
             params,
             methods,
+            extends,
+            above: Vec::new(),
+            defaults,
+        })
+    }
+
+    // `x ->`, `() ->` or `(x, y) ->` in the 2026 edition.
+    fn at_lambda(&self) -> bool {
+        if !features::modern() {
+            return false;
+        }
+        if matches!(self.peek(), Tok::Ident(_)) {
+            return self.peek_at(1) == &Tok::Arrow;
+        }
+        let mut i = 1;
+        while matches!(self.peek_at(i), Tok::Ident(_) | Tok::Comma) {
+            i += 1;
+        }
+        self.peek_at(i) == &Tok::RParen && self.peek_at(i + 1) == &Tok::Arrow
+    }
+
+    fn lambda(&mut self) -> PResult<Expr> {
+        let start = self.span();
+        let mut params = Vec::new();
+        if self.eat(&Tok::LParen) {
+            while self.peek() != &Tok::RParen {
+                params.push(self.name()?);
+                if self.peek() != &Tok::RParen {
+                    self.expect(Tok::Comma)?;
+                }
+            }
+            self.expect(Tok::RParen)?;
+        } else {
+            params.push(self.name()?);
+        }
+        self.expect(Tok::Arrow)?;
+        let value = self.peek() != &Tok::LBrace;
+        let body = if value {
+            let outer = std::mem::take(&mut self.binds);
+            let e = self.expr()?;
+            let span = e.span;
+            let mut stmts = self.bind_decls();
+            self.binds = outer;
+            stmts.push(Stmt::Return {
+                value: Some(e),
+                span,
+            });
+            Block { stmts, close: span }
+        } else {
+            self.block()?
+        };
+        Ok(Expr {
+            span: start.to(body.close),
+            kind: ExprKind::Lambda {
+                params,
+                body,
+                value,
+            },
+        })
+    }
+
+    // `final` or `public final` between declarations of the 2026 edition.
+    fn at_constant(&self) -> bool {
+        features::modern()
+            && (self.peek() == &Tok::Final
+                || (self.peek() == &Tok::Public && self.peek_at(1) == &Tok::Final))
+    }
+
+    // `public final int SEA = 63;`
+    fn constant(&mut self) -> PResult<FnDecl> {
+        let public = (self.peek() == &Tok::Public).then(|| self.bump().span);
+        let start = self.expect(Tok::Final)?;
+        let (ret, ret_span) = self.ty()?;
+        let name = self.name()?;
+        self.expect(Tok::Eq)?;
+        if self.peek() == &Tok::LBrace {
+            return Err(Diagnostic::new(
+                Code::BadConst,
+                ret_span,
+                msg::constant_type(ret.name()),
+            ));
+        }
+        let value = self.expr()?;
+        let close = self.expect(Tok::Semi)?;
+        Ok(FnDecl {
+            public,
+            tparams: Vec::new(),
+            bounds: Vec::new(),
+            name,
+            params: Vec::new(),
+            ret,
+            ret_span,
+            body: Block {
+                stmts: vec![Stmt::Return {
+                    value: Some(value),
+                    span: start.to(close),
+                }],
+                close,
+            },
+            method: None,
+            mutating: None,
+            modern: true,
+            constant: true,
         })
     }
 
@@ -513,7 +676,7 @@ impl Parser {
             }]
         };
         let default = match ret {
-            Ty::Int => Some(ExprKind::Int(0)),
+            t if t.is_int() => Some(ExprKind::Int(0)),
             Ty::Double => Some(ExprKind::Double(0.0)),
             _ => None,
         };
@@ -540,6 +703,8 @@ impl Parser {
             },
             method: None,
             mutating: None,
+            modern: features::modern(),
+            constant: false,
         };
         let wrapper = FnDecl {
             public: None,
@@ -555,6 +720,8 @@ impl Parser {
             },
             method: None,
             mutating: None,
+            modern: features::modern(),
+            constant: false,
         };
         Ok((wrapper, stub))
     }
@@ -599,6 +766,8 @@ impl Parser {
         let params = self.params()?;
         let body = self.block()?;
         Ok(FnDecl {
+            modern: features::modern(),
+            constant: false,
             public: None,
             tparams: Vec::new(),
             bounds: Vec::new(),
@@ -753,15 +922,32 @@ impl Parser {
     // `struct Name<A, B> implements I { Type field; ... Ret method(...) { ... } ... }`: fields
     // and methods, in any order.
     fn struct_decl(&mut self) -> PResult<StructDecl> {
-        self.bump();
+        let class = self.bump().tok == Tok::Class;
         let name = self.name()?;
         let params = self.type_params()?;
         self.tparams = params.iter().map(|p| p.name.clone()).collect();
+        let parent = if class && self.eat_word("extends") {
+            Some(self.ty()?)
+        } else {
+            None
+        };
         let implements = self.implements()?;
         self.expect(Tok::LBrace)?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         while self.peek() != &Tok::RBrace {
+            // `<U> List<U> map(Fn<T, U> f) { ... }` of the 2026 edition.
+            if features::modern() && self.peek() == &Tok::Lt {
+                let owner = self.tparams.len();
+                let (tparams, bounds) = self.bounded_type_params()?;
+                let (ty, ty_span) = self.ty()?;
+                let name = self.name()?;
+                let mut f = self.method(None, ty, ty_span, name)?;
+                (f.tparams, f.bounds) = (tparams, bounds);
+                methods.push(f);
+                self.tparams.truncate(owner);
+                continue;
+            }
             let mutating = self.inout_word();
             let (ty, ty_span) = self.ty()?;
             let name = self.name()?;
@@ -776,7 +962,10 @@ impl Parser {
         self.tparams.clear();
         Ok(StructDecl {
             name,
+            class,
+            value: !class && features::modern(),
             params,
+            parent,
             implements,
             fields,
             methods,
@@ -871,7 +1060,7 @@ impl Parser {
         self.expect(Tok::LBrace)?;
         let mut arms = Vec::new();
         while self.peek() != &Tok::RBrace {
-            let pat = self.pattern()?;
+            let pat = self.patterns()?;
             self.expect(Tok::FatArrow)?;
             let body = self.block()?;
             arms.push(Arm { pat, body });
@@ -886,6 +1075,23 @@ impl Parser {
         })
     }
 
+    // A pattern, or in the 2026 edition several for one arm: `1 | 2`.
+    fn patterns(&mut self) -> PResult<Pattern> {
+        let first = self.pattern()?;
+        if !features::modern() || self.peek() != &Tok::Pipe {
+            return Ok(first);
+        }
+        let start = first.span;
+        let mut all = vec![first];
+        while self.eat(&Tok::Pipe) {
+            all.push(self.pattern()?);
+        }
+        Ok(Pattern {
+            kind: PatKind::Or(all),
+            span: start.to(self.prev_span()),
+        })
+    }
+
     // `_`, a literal (`-1`, `"a"`, `true`), or a variant with bindings: `Shape.Rect(w, _)`.
     fn pattern(&mut self) -> PResult<Pattern> {
         let start = self.span();
@@ -895,13 +1101,13 @@ impl Parser {
                     self.bump();
                     PatKind::Wild
                 }
-                Tok::Int(n) => {
+                Tok::Int(n) | Tok::Long(n) => {
                     self.bump();
                     PatKind::Int(n)
                 }
-                Tok::Minus if matches!(self.peek_at(1), Tok::Int(_)) => {
+                Tok::Minus if matches!(self.peek_at(1), Tok::Int(_) | Tok::Long(_)) => {
                     self.bump();
-                    let Tok::Int(n) = self.bump().tok else {
+                    let (Tok::Int(n) | Tok::Long(n)) = self.bump().tok else {
                         unreachable!("checked above")
                     };
                     PatKind::Int(-n)
@@ -953,6 +1159,7 @@ impl Parser {
         } else {
             None
         };
+        self.tparams.clear();
         let (tparams, bounds) = self.bounded_type_params()?;
         let (ret, ret_span) = self.ty()?;
         let name = self.name()?;
@@ -970,21 +1177,58 @@ impl Parser {
             body,
             method: None,
             mutating: None,
+            modern: features::modern(),
+            constant: false,
         })
+    }
+
+    // `new Point(1, 2).show();`. Only `new Point =` declares a variable, of a type named `new`.
+    fn at_new(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "new")
+            && matches!(self.peek_at(1), Tok::Ident(t) if self.is_type_name(t))
+            && self.peek_at(2) != &Tok::Eq
+    }
+
+    // `Body? x =` or `Body?[] xs =`: `e?` as a statement never goes on like that.
+    fn at_nullable_decl(&self) -> bool {
+        features::modern()
+            && self.peek_at(1) == &Tok::Question
+            && matches!(self.peek_at(2), Tok::Ident(_) | Tok::LBracket)
+    }
+
+    // The declarations of the `instanceof` variables read since the last call.
+    fn bind_decls(&mut self) -> Vec<Stmt> {
+        let decl = |(ty, name): (Ty, Ident)| Stmt::Decl {
+            ty: Some(Ty::opt_of(ty)),
+            ty_span: name.span,
+            is_final: false,
+            init: Expr {
+                kind: ExprKind::Null,
+                span: name.span,
+            },
+            name,
+        };
+        self.binds.drain(..).map(decl).collect()
     }
 
     fn block(&mut self) -> PResult<Block> {
         self.enter()?;
         self.expect(Tok::LBrace)?;
         let mut stmts = Vec::new();
+        let outer = std::mem::take(&mut self.binds);
+        let mut at = 0;
         loop {
+            let binds = self.bind_decls();
+            stmts.splice(at..at, binds);
+            at = stmts.len();
             match self.peek() {
                 Tok::RBrace => break,
                 Tok::Final | Tok::Var => stmts.push(self.decl()?),
                 // `Type name = ...`: two identifiers in a row start a declaration, as does
                 // `Type[]`.
                 Tok::Ident(n)
-                    if matches!(self.peek_at(1), Tok::Ident(_))
+                    if (matches!(self.peek_at(1), Tok::Ident(_)) && !self.at_new())
+                        || self.at_nullable_decl()
                         || (self.peek_at(1) == &Tok::LBracket
                             && self.peek_at(2) == &Tok::RBracket)
                         || (self.peek_at(1) == &Tok::Lt
@@ -1004,6 +1248,13 @@ impl Parser {
                         msg::no_do_while(),
                     )
                     .with_help(msg::help_do_while()));
+                }
+                Tok::Ident(n)
+                    if n == "checked" && self.peek_at(1) == &Tok::LBrace && features::modern() =>
+                {
+                    self.bump();
+                    let body = self.body("checked", "checked { total += n; }")?;
+                    stmts.push(Stmt::Checked(body));
                 }
                 Tok::While => {
                     let span = self.bump().span;
@@ -1089,6 +1340,7 @@ impl Parser {
                                 index: *index,
                                 op,
                                 value,
+                                index_first: false,
                                 span: e.span.to(end),
                             });
                         }
@@ -1101,6 +1353,7 @@ impl Parser {
             }
         }
         let close = self.expect(Tok::RBrace)?;
+        self.binds = outer;
         self.depth -= 1;
         Ok(Block { stmts, close })
     }
@@ -1139,7 +1392,18 @@ impl Parser {
         let then = self.body("if", "if x > 0 { println(\"positive\"); }")?;
         let els = if self.eat(&Tok::Else) {
             if self.peek() == &Tok::If {
-                Some(Else::If(Box::new(self.if_stmt()?)))
+                // `else if x instanceof Cat c`: a `c` of its own, inside the `else`.
+                let outer = std::mem::take(&mut self.binds);
+                let inner = self.if_stmt()?;
+                let mut stmts = self.bind_decls();
+                self.binds = outer;
+                if stmts.is_empty() {
+                    Some(Else::If(Box::new(inner)))
+                } else {
+                    let close = inner.then.close;
+                    stmts.push(Stmt::If(inner));
+                    Some(Else::Block(Block { stmts, close }))
+                }
             } else {
                 Some(Else::Block(self.block()?))
             }
@@ -1261,6 +1525,24 @@ impl Parser {
         // interpreter recurse through, so it counts against the nesting limit too.
         let mut grown = 0;
         loop {
+            if level == 2 && self.at_word("instanceof") {
+                self.bump();
+                let (ty, end) = self.ty()?;
+                let bind = match self.peek() {
+                    Tok::Ident(_) => Some(self.name()?),
+                    _ => None,
+                };
+                self.binds.extend(bind.clone().map(|b| (ty, b)));
+                lhs = Expr {
+                    span: lhs.span.to(bind.as_ref().map_or(end, |b| b.span)),
+                    kind: ExprKind::Is {
+                        expr: Box::new(lhs),
+                        ty,
+                        bind,
+                    },
+                };
+                continue;
+            }
             let op = match (level, self.peek()) {
                 (0, Tok::OrOr) => BinOp::Or,
                 (1, Tok::AndAnd) => BinOp::And,
@@ -1323,8 +1605,14 @@ impl Parser {
 
     // `(Type) expr`: binds like a unary operator, as in Java.
     fn is_cast(&self) -> bool {
+        // `(Player) x`: two operands in a row are nothing else.
+        let object = |n: &String| {
+            features::modern()
+                && (self.structs.contains(n) || self.ifaces.contains(n))
+                && matches!(self.peek_at(3), Tok::Ident(_) | Tok::LParen)
+        };
         self.peek() == &Tok::LParen
-            && matches!(self.peek_at(1), Tok::Ident(n) if Ty::from_name(n).is_some())
+            && matches!(self.peek_at(1), Tok::Ident(n) if Ty::from_name(n).is_some() || object(n))
             && self.peek_at(2) == &Tok::RParen
     }
 
@@ -1362,10 +1650,17 @@ impl Parser {
         {
             let start = self.bump().span;
             let span = start.to(self.bump().span);
-            return Ok(Expr {
-                kind: ExprKind::Int(i64::MIN),
-                span,
-            });
+            return Ok(int_expr(i64::MIN, span, features::modern()));
+        }
+        // `-2147483648` in the 2026 edition, likewise.
+        if self.peek() == &Tok::Minus
+            && self.peek_at(1) == &Tok::Int(INT32_MIN_ABS)
+            && features::modern()
+            && !matches!(self.peek_at(2), Tok::Dot | Tok::LBracket)
+        {
+            let start = self.bump().span;
+            let span = start.to(self.bump().span);
+            return Ok(int_expr(-INT32_MIN_ABS, span, false));
         }
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
@@ -1433,6 +1728,14 @@ impl Parser {
                     },
                     span,
                 };
+            } else if self.peek() == &Tok::Bang && features::modern() {
+                self.enter()?;
+                grown += 1;
+                let span = e.span.to(self.bump().span);
+                e = Expr {
+                    kind: ExprKind::NonNull { expr: Box::new(e) },
+                    span,
+                };
             } else if self.peek() == &Tok::Question {
                 let op = self.bump().span;
                 let span = e.span.to(op);
@@ -1457,10 +1760,42 @@ impl Parser {
 
     fn primary(&mut self) -> PResult<Expr> {
         let span = self.span();
+        // `super.tick()` is a call on `this` that starts at the class above.
+        if self.at_word("super") && self.peek_at(1) == &Tok::Dot {
+            if let (Tok::Ident(m), Tok::LParen) = (self.peek_at(2).clone(), self.peek_at(3)) {
+                self.bump();
+                self.toks[self.pos + 1].tok = Tok::Ident(format!("super.{m}"));
+                return Ok(Expr {
+                    kind: ExprKind::Var("this".to_string()),
+                    span,
+                });
+            }
+        }
         let kind = match self.peek().clone() {
+            Tok::Int(INT32_MIN_ABS) if features::modern() => {
+                return Err(Diagnostic::new(
+                    Code::IntTooLarge,
+                    span,
+                    msg::int32_too_large(),
+                ))
+            }
             Tok::Int(n) => {
                 self.bump();
                 ExprKind::Int(n)
+            }
+            Tok::Long(n) => {
+                self.bump();
+                int_expr(n, span, true).kind
+            }
+            Tok::Float(bits) => {
+                self.bump();
+                ExprKind::Cast {
+                    ty: Ty::F32,
+                    expr: Box::new(Expr {
+                        kind: ExprKind::Double(f64::from_bits(bits)),
+                        span,
+                    }),
+                }
             }
             Tok::IntMinAbs => return Err(int_min_abs(span)),
             Tok::Double(bits) => {
@@ -1481,6 +1816,14 @@ impl Parser {
                     parse_format(&s)
                         .ok_or_else(|| Diagnostic::new(Code::BadFormat, span, msg::bad_format()))?,
                 )
+            }
+            Tok::LParen | Tok::Ident(_) if self.at_lambda() => return self.lambda(),
+            Tok::Null => {
+                self.bump();
+                return Ok(Expr {
+                    kind: ExprKind::Null,
+                    span,
+                });
             }
             Tok::LParen => {
                 self.bump();
@@ -1589,6 +1932,27 @@ impl Parser {
 }
 
 /// `9223372036854775808` without the unary minus that would make it `i64::MIN`.
+// 2^31, which the 2026 edition accepts as an `int` only after `-`.
+const INT32_MIN_ABS: i64 = 1 << 31;
+
+// An integer literal; `long` for one that is a `long` whatever its value (2026 edition).
+fn int_expr(n: i64, span: Span, long: bool) -> Expr {
+    let lit = Expr {
+        kind: ExprKind::Int(n),
+        span,
+    };
+    if !long {
+        return lit;
+    }
+    Expr {
+        kind: ExprKind::Cast {
+            ty: Ty::Int,
+            expr: Box::new(lit),
+        },
+        span,
+    }
+}
+
 fn int_min_abs(span: Span) -> Diagnostic {
     Diagnostic::new(Code::IntTooLarge, span, msg::int_too_large())
 }

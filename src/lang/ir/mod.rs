@@ -11,7 +11,12 @@ use super::diag::{Diagnostic, Span};
 use super::machine::{Gate1, Rot};
 
 pub mod exec;
+#[cfg(test)]
+mod heap_tests;
 pub mod lower;
+pub mod objects;
+#[cfg(test)]
+mod random_tests;
 pub mod verify;
 
 #[cfg(test)]
@@ -48,13 +53,16 @@ pub enum IrTy {
     Iface(TyId),
     // A `List`, `Map` or `Random` (src/lang/native.rs).
     Native(TyId),
+    // A reference or `null` (`Value::Unit`). Native code leaves functions that hold one to the
+    // interpreter.
+    Opt(TyId),
 }
 
 impl IrTy {
     pub fn of(t: Ty) -> IrTy {
         match t {
-            Ty::Int => IrTy::I64,
-            Ty::Double => IrTy::F64,
+            Ty::Int | Ty::I32 | Ty::I16 | Ty::I8 => IrTy::I64,
+            Ty::Double | Ty::F32 => IrTy::F64,
             Ty::Boolean => IrTy::Bool,
             Ty::String => IrTy::Str,
             Ty::Bit => IrTy::Bit,
@@ -65,6 +73,7 @@ impl IrTy {
             Ty::QReg => IrTy::QReg,
             Ty::Array(id) => IrTy::Array(id),
             Ty::Struct(id) => IrTy::Struct(id),
+            Ty::Opt(id) => IrTy::Opt(id),
             Ty::Enum(id) => IrTy::Enum(id),
             Ty::Iface(id) => IrTy::Iface(id),
             Ty::Native(id) => IrTy::Native(id),
@@ -99,6 +108,7 @@ impl IrTy {
             IrTy::Enum(id) => Ty::Enum(id).name(),
             IrTy::Iface(id) => Ty::Iface(id).name(),
             IrTy::Native(id) => Ty::Native(id).name(),
+            IrTy::Opt(id) => Ty::Opt(id).name(),
         }
     }
 
@@ -159,6 +169,27 @@ pub enum Inst {
         src: Reg,
     },
     /// A struct or enum value used where an interface is expected: the same value.
+    // `null`, `x!` (`Q0423`), and `==` or `!=` of references.
+    Null {
+        dst: Reg,
+    },
+    NonNull {
+        dst: Reg,
+        src: Reg,
+        span: Span,
+    },
+    // The object if it is a `ty`, else `null`.
+    As {
+        dst: Reg,
+        src: Reg,
+        ty: Ty,
+    },
+    Same {
+        op: BinOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
     Upcast {
         dst: Reg,
         src: Reg,
@@ -264,10 +295,12 @@ pub enum Inst {
         src: Reg,
         span: Span,
     },
-    /// Payload field `index` of an enum value (of the variant a preceding test established).
+    /// Payload field `index` of an enum value of variant `tag`, which a preceding test
+    /// established.
     EnumField {
         dst: Reg,
         src: Reg,
+        tag: u32,
         index: u32,
         span: Span,
     },
@@ -395,6 +428,20 @@ pub enum Inst {
         dst: Reg,
         args: Box<[Reg]>,
         span: Span,
+    },
+    // Where the code of a call begins and ends that native code copied into its caller
+    // (jit/inline.rs), `level` calls deep after each. No lowered program has them. `Leave` empties
+    // the callee's slots `clear` and moves the result from its slot.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    Enter {
+        level: u32,
+        span: Span,
+    },
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    Leave {
+        level: u32,
+        clear: Box<[SlotId]>,
+        result: Option<(Reg, SlotId)>,
     },
     /// `if` on a measured bit: records the regions as conditional blocks of the circuit.
     /// Each region is a sub-graph entered at its block and left by `Term::RegionEnd`.
@@ -524,6 +571,8 @@ fn op_name(op: BinOp) -> &'static str {
         BinOp::Div => "div",
         BinOp::Rem => "rem",
         BinOp::Eq => "eq",
+        BinOp::Same => "same",
+        BinOp::NotSame => "notsame",
         BinOp::Ne => "ne",
         BinOp::Lt => "lt",
         BinOp::Le => "le",
@@ -537,6 +586,34 @@ fn op_name(op: BinOp) -> &'static str {
         BinOp::Shl => "shl",
         BinOp::Shr => "shr",
         BinOp::UShr => "ushr",
+        BinOp::In(num, a) => {
+            const NAMES: [[&str; 8]; 6] = [
+                [
+                    "add.i64", "sub.i64", "mul.i64", "div.i64", "rem.i64", "shl.i64", "shr.i64",
+                    "ushr.i64",
+                ],
+                [
+                    "add.i32", "sub.i32", "mul.i32", "div.i32", "rem.i32", "shl.i32", "shr.i32",
+                    "ushr.i32",
+                ],
+                [
+                    "add.c32", "sub.c32", "mul.c32", "div.c32", "rem.c32", "shl.c32", "shr.c32",
+                    "ushr.c32",
+                ],
+                [
+                    "add.c16", "sub.c16", "mul.c16", "div.c16", "rem.c16", "shl.c16", "shr.c16",
+                    "ushr.c16",
+                ],
+                [
+                    "add.c8", "sub.c8", "mul.c8", "div.c8", "rem.c8", "shl.c8", "shr.c8", "ushr.c8",
+                ],
+                [
+                    "add.f32", "sub.f32", "mul.f32", "div.f32", "rem.f32", "shl.f32", "shr.f32",
+                    "ushr.f32",
+                ],
+            ];
+            NAMES[num as usize][a as usize]
+        }
     }
 }
 
@@ -600,6 +677,12 @@ impl Func {
             Inst::Load { dst, slot } => format!("{} = load {}", r(*dst), self.slot(*slot)),
             Inst::Store { slot, src } => format!("store {}, {}", self.slot(*slot), r(*src)),
             Inst::Widen { dst, src } => format!("{} = widen {}", r(*dst), r(*src)),
+            Inst::Null { dst } => format!("{} = null", r(*dst)),
+            Inst::NonNull { dst, src, .. } => format!("{} = nonnull {}", r(*dst), r(*src)),
+            Inst::As { dst, src, ty } => format!("{} = as {} {}", r(*dst), ty.name(), r(*src)),
+            Inst::Same { op, dst, a, b } => {
+                format!("{} = {} {}, {}", r(*dst), op_name(*op), r(*a), r(*b))
+            }
             Inst::Upcast { dst, src } => format!("{} = upcast {}", r(*dst), r(*src)),
             Inst::IntOp { op, dst, a, b, .. } => {
                 format!("{} = {}.i64 {}, {}", r(*dst), op_name(*op), r(*a), r(*b))
@@ -696,8 +779,12 @@ impl Func {
             }
             Inst::EnumTag { dst, src, .. } => format!("{} = tag {}", r(*dst), r(*src)),
             Inst::EnumField {
-                dst, src, index, ..
-            } => format!("{} = payload {}.{index}", r(*dst), r(*src)),
+                dst,
+                src,
+                tag,
+                index,
+                ..
+            } => format!("{} = payload {}.{tag}.{index}", r(*dst), r(*src)),
             Inst::GetField {
                 dst, recv, index, ..
             } => format!("{} = field {}.{index}", r(*dst), r(*recv)),
@@ -783,6 +870,11 @@ impl Func {
                     format!("{} = call.dyn {method}({})", r(*dst), args.join(", "))
                 }
             }
+            Inst::Enter { level, .. } => format!("enter {level}"),
+            Inst::Leave { level, result, .. } => match result {
+                Some((dst, s)) => format!("{} = leave {level} {}", r(*dst), self.slot(*s)),
+                None => format!("leave {level}"),
+            },
             Inst::IfBit { bit, then, els, .. } => match els {
                 Some(e) => format!("if.bit {} then bb{then} else bb{e}", r(*bit)),
                 None => format!("if.bit {} then bb{then}", r(*bit)),

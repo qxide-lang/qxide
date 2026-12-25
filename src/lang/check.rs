@@ -9,7 +9,7 @@ use super::msg;
 use super::names;
 use super::native;
 use super::pure;
-use super::{features, values};
+use super::{aliases, constants, features, lambdas, numbers, values};
 
 pub const BUILTINS: &[&str] = &[
     "qubit", "qreg", "h", "x", "z", "s", "sdg", "t", "tdg", "reset", "rx", "ry", "rz", "cx", "ccx",
@@ -61,6 +61,8 @@ struct IfaceMethod {
     name: String,
     params: Vec<(Ty, bool)>,
     ret: Ty,
+    // It has a body in this interface or one above it.
+    default: bool,
 }
 
 impl IfaceMethod {
@@ -111,7 +113,19 @@ pub struct Inferred {
     /// With `--experimental value-semantics`: the type of every checked expression (by span)
     /// and of every declared variable (by the span of its name), for `values::check`.
     pub values: Option<values::Types>,
+    /// Types in the functions of the 2026 edition, for `numbers::lower`.
+    pub numbers: numbers::Types,
+    /// Names that stand for a constant: the `Program::consts` no variable hides.
+    pub consts: constants::Uses,
+    pub lambdas: lambdas::Lambdas,
+    /// Uses of `T?` variables that cannot be `null` there, by span.
+    pub nonnull: HashSet<(usize, usize)>,
+    /// Reads of stored values that a value struct may need a copy of.
+    pub copies: super::copies::Copies,
 }
+
+type LambdaKey = ((usize, usize), Vec<Ty>);
+type LambdaResult = (Option<Ty>, Vec<Diagnostic>);
 
 fn key(s: Span) -> (usize, usize) {
     (s.start, s.end)
@@ -125,12 +139,31 @@ fn shape_ok(mut t: Ty) -> bool {
     t.is_element()
 }
 
+// The type a lambda `x -> new T(...)` returns.
+fn made_by(e: &Expr) -> Option<Ty> {
+    let ExprKind::Lambda { body, .. } = &e.kind else {
+        return None;
+    };
+    match body.stmts.last()? {
+        Stmt::Return { value: Some(v), .. } => match &v.kind {
+            // `new List()` leaves its own arguments open.
+            ExprKind::NewStruct { ty, .. }
+                if !matches!(ty, Ty::Native(_)) || ty.generic_args().is_some() =>
+            {
+                Some(*ty)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 // Does type parameter `p` occur in `t`?
 fn mentions(t: Ty, p: Ty) -> bool {
     if t == p {
         return true;
     }
-    if let Some(e) = t.elem() {
+    if let Some(e) = t.elem().or_else(|| t.opt()) {
         return mentions(e, p);
     }
     t.generic_args()
@@ -138,19 +171,25 @@ fn mentions(t: Ty, p: Ty) -> bool {
 }
 
 // Binds the type parameters in `pat` (a callee's or a generic type's field type) by matching it
-// against the type `act` of a value. The first binding wins, except that `int` widens to
-// `double` (`pick(1, 2.5)` picks `double`).
+// against the type `act` of a value. The first binding wins, except that numbers
+// widen (`pick(1, 2.5)` picks `double`).
 fn unify(pat: Ty, act: Ty, map: &mut HashMap<Ty, Ty>) {
     match pat {
         Ty::Param(_) if act != Ty::Error => {
             let slot = map.entry(pat).or_insert(act);
-            if *slot == Ty::Int && act == Ty::Double {
-                *slot = Ty::Double;
+            if act.widens_from(*slot) {
+                *slot = act;
             }
         }
         Ty::Array(_) => {
             if let (Some(p), Some(a)) = (pat.elem(), act.elem()) {
                 unify(p, a, map);
+            }
+        }
+        // A `T?` parameter takes a `T` as well as a `T?`.
+        Ty::Opt(_) => {
+            if let Some(p) = pat.opt() {
+                unify(p, act.opt().unwrap_or(act), map);
             }
         }
         _ => {
@@ -206,10 +245,42 @@ struct Callee {
 // Built-ins that cannot run inside a conditional block.
 const NOT_CONDITIONAL: &[&str] = &["qubit", "qreg", "measure", "discard", "println"];
 
+// The type parameters and the field types of a struct.
+type StructShape = (Vec<Ty>, Vec<Ty>);
+
+// The variables assigned in `b`, nested blocks included.
+fn assigned_names<'b>(b: &'b Block, out: &mut HashSet<&'b str>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Assign { name, .. } => {
+                out.insert(&name.name);
+            }
+            Stmt::If(i) => {
+                let mut next = Some(i);
+                while let Some(i) = next.take() {
+                    assigned_names(&i.then, out);
+                    match &i.els {
+                        Some(Else::Block(b)) => assigned_names(b, out),
+                        Some(Else::If(inner)) => next = Some(inner),
+                        None => {}
+                    }
+                }
+            }
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Checked(body) => {
+                assigned_names(body, out)
+            }
+            Stmt::Match { arms, .. } => arms.iter().for_each(|a| assigned_names(&a.body, out)),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct Scan {
     op: Option<(Span, String)>,
     calls: Vec<(String, Span)>,
+    // The bodies of the lambdas written here, which run only when called.
+    lambdas: Vec<Scan>,
 }
 
 fn scan_block(b: &Block, out: &mut Scan) {
@@ -225,6 +296,7 @@ fn scan_block(b: &Block, out: &mut Scan) {
                 scan_expr(end, out);
                 scan_block(body, out);
             }
+            Stmt::Checked(b) => scan_block(b, out),
             Stmt::While { cond, body, .. } => {
                 scan_expr(cond, out);
                 scan_block(body, out);
@@ -332,7 +404,16 @@ fn scan_expr(e: &Expr, out: &mut Scan) {
         }
         ExprKind::Field { recv, .. }
         | ExprKind::Try { expr: recv, .. }
+        | ExprKind::NonNull { expr: recv }
+        | ExprKind::Is { expr: recv, .. }
+        | ExprKind::Copy { expr: recv, .. }
         | ExprKind::Inout { expr: recv } => scan_expr(recv, out),
+        ExprKind::Null => {}
+        ExprKind::Lambda { body, .. } => {
+            let mut inner = Scan::default();
+            scan_block(body, &mut inner);
+            out.lambdas.push(inner);
+        }
         ExprKind::Int(_)
         | ExprKind::Double(_)
         | ExprKind::Bool(_)
@@ -373,6 +454,11 @@ struct Checker {
     // The interfaces each struct and enum implements (keyed by the generic base; they may
     // mention its type parameters).
     impls: HashMap<Ty, Vec<Ty>>,
+    // The interfaces above each interface (keyed by the base; they may mention its parameters).
+    iface_above: HashMap<Ty, Vec<Ty>>,
+    // The methods each type takes from its interfaces, and those of two it cannot choose from.
+    defaults: Defaults,
+    unclear: HashSet<(Ty, String)>,
     // Bounds of the type parameters of the function being checked.
     bounds: HashMap<Ty, Ty>,
     // Method functions by method name: `len` -> [`Vec2.len`, ...].
@@ -396,6 +482,43 @@ struct Checker {
     loops: Vec<Loop>,
     ret: Ty,
     errors: Vec<Diagnostic>,
+    // The function being checked is written in the 2026 edition.
+    modern: bool,
+    // The lambdas around the current expression: the first variable that is their own, their
+    // span. Variables captured (with a use) and assigned in the function, by index.
+    in_lambdas: Vec<(usize, (usize, usize))>,
+    // Type parameters and field types of every struct, where structs can be `Map` keys.
+    key_structs: Option<HashMap<Ty, StructShape>>,
+    // `T?` variables known not to be `null` here.
+    narrow: HashSet<usize>,
+    // `class` types (generic ones by their base).
+    classes: HashSet<Ty>,
+    // Value structs (generic ones by their base).
+    values: HashSet<Ty>,
+    // The classes above each class, nearest first.
+    above: HashMap<Ty, Vec<Ty>>,
+    // Variables an `instanceof` declares.
+    patterns: HashSet<usize>,
+    // The variables of `for x in xs`.
+    each: HashSet<usize>,
+    // The type expected of the call being checked.
+    ret_hint: Option<Ty>,
+    captured: Vec<(usize, Span)>,
+    assigned: HashSet<usize>,
+    // `Program::consts`, and the qualified names of the constants, which are no functions to call.
+    consts: constants::Uses,
+    constant_fns: HashSet<String>,
+    // Values of the `int` literals of its body, by span: they may initialize a `short` or `byte`.
+    ints: HashMap<(usize, usize), i64>,
+    // The next lambda is checked only to learn what it returns (`lambda_result`).
+    asked: bool,
+    // Inside such a lambda: nothing found there is final.
+    trying: bool,
+    // The types returned so far by the innermost lambda, if it was asked for them.
+    returned: Option<Vec<Ty>>,
+    // What asked lambdas return, by span and parameter types, and the errors in them. Without
+    // it, each level of nested lambdas would double the work.
+    results: HashMap<LambdaKey, LambdaResult>,
 }
 
 /// `require_main: false` checks a library module, which has no `main`.
@@ -427,8 +550,14 @@ pub fn check_infer(p: &Program, require_main: bool) -> (Vec<Diagnostic>, Inferre
         .filter(|e| e.prelude)
         .map(|e| Ty::enum_named(&e.name.name))
         .collect();
+    c.consts = p.consts.clone();
+    let constants = p.fns.iter().filter(|f| f.constant);
+    c.constant_fns = constants.map(|f| f.name.name.clone()).collect();
+    c.above = p.ancestors();
+    c.defaults = p.defaults();
     c.struct_decls(p);
     c.signatures(p, require_main);
+    c.inheritance(p);
     c.conformance(p);
     c.conditional_safety(p);
     for (i, f) in p.fns.iter().enumerate() {
@@ -445,6 +574,10 @@ pub fn check_infer(p: &Program, require_main: bool) -> (Vec<Diagnostic>, Inferre
             c.inferred.warnings.extend(warnings);
         }
     }
+    if c.errors.is_empty() {
+        let found = aliases::check(p, &c.inferred.numbers.exprs, &c.inferred.copies);
+        c.inferred.warnings.extend(found);
+    }
     c.errors.sort_by_key(|d| (d.span.start, d.code.as_str()));
     (c.errors, c.inferred)
 }
@@ -459,6 +592,9 @@ impl Checker {
             declared: HashSet::new(),
             ifaces: HashMap::new(),
             impls: HashMap::new(),
+            iface_above: HashMap::new(),
+            defaults: Defaults::default(),
+            unclear: HashSet::new(),
             bounds: HashMap::new(),
             method_fns: HashMap::new(),
             hint: None,
@@ -473,6 +609,25 @@ impl Checker {
             loops: Vec::new(),
             ret: Ty::Void,
             errors: Vec::new(),
+            modern: false,
+            consts: HashMap::new(),
+            constant_fns: HashSet::new(),
+            in_lambdas: Vec::new(),
+            key_structs: None,
+            narrow: HashSet::new(),
+            classes: HashSet::new(),
+            values: HashSet::new(),
+            above: HashMap::new(),
+            patterns: HashSet::new(),
+            each: HashSet::new(),
+            ret_hint: None,
+            captured: Vec::new(),
+            assigned: HashSet::new(),
+            ints: HashMap::new(),
+            asked: false,
+            trying: false,
+            returned: None,
+            results: HashMap::new(),
         }
     }
 
@@ -503,6 +658,25 @@ impl Checker {
     // Struct names are unique, fields are unique and of build-time classical types, and no
     // struct contains itself (directly or through arrays): there is no `null` to end a chain.
     fn struct_decls(&mut self, p: &Program) {
+        // Structs as `Map` keys belong to the 2026 edition; a field may name a later struct.
+        if features::modern() || p.fns.iter().any(|f| f.modern) {
+            let fields = p.structs.iter().map(|s| {
+                let params = s.params.iter().map(|p| Ty::param_named(&p.name));
+                let tys = s.fields.iter().map(|f| f.ty);
+                let t = Ty::struct_named(&s.name.name);
+                (t, (params.collect(), tys.collect()))
+            });
+            // An enum without payloads compares by its variant, like a struct without fields.
+            let plain = p
+                .enums
+                .iter()
+                .filter(|e| e.variants.iter().all(|v| v.fields.is_empty()));
+            let plain = plain.map(|e| {
+                let params = e.params.iter().map(|p| Ty::param_named(&p.name));
+                (Ty::enum_named(&e.name.name), (params.collect(), Vec::new()))
+            });
+            self.key_structs = Some(fields.chain(plain).collect());
+        }
         let types: HashSet<&str> = p
             .structs
             .iter()
@@ -531,6 +705,16 @@ impl Checker {
                 self.gparams.entry(ty).or_insert(tys);
             }
         }
+        // A field may name a later class.
+        for s in &p.structs {
+            let ty = Ty::struct_named(&s.name.name);
+            if s.class {
+                self.classes.insert(ty);
+            }
+            if s.value {
+                self.values.insert(ty);
+            }
+        }
         // Structs and enums share one namespace of type names.
         let mut names = HashSet::new();
         for s in &p.structs {
@@ -554,10 +738,7 @@ impl Checker {
                     );
                     continue;
                 }
-                let mut inner = f.ty;
-                while let Some(e) = inner.elem() {
-                    inner = e;
-                }
+                let inner = f.ty.innermost();
                 let ty = if !inner.is_element() {
                     self.err(
                         Code::BadFieldType,
@@ -643,7 +824,12 @@ impl Checker {
                 continue;
             }
             let mut methods: Vec<IfaceMethod> = Vec::new();
+            self.extends(d);
             for m in &d.methods {
+                if m.from.is_some() {
+                    methods.push(self.iface_sig(d, m));
+                    continue;
+                }
                 if methods.iter().any(|x| x.name == m.name.name) {
                     self.err(
                         Code::Duplicate,
@@ -677,18 +863,11 @@ impl Checker {
                     }
                 }
                 self.array_ty_ok(m.ret, m.ret_span);
-                methods.push(IfaceMethod {
-                    name: m.name.name.clone(),
-                    params: m
-                        .params
-                        .iter()
-                        .map(|q| (q.ty, q.consume.is_some() && q.ty.is_quantum()))
-                        .collect(),
-                    ret: m.ret,
-                });
+                methods.push(self.iface_sig(d, m));
             }
             self.ifaces.insert(Ty::iface_named(&d.name.name), methods);
         }
+        self.same_methods(p);
         let owners = p
             .structs
             .iter()
@@ -718,6 +897,107 @@ impl Checker {
         }
     }
 
+    fn iface_sig(&self, d: &IfaceDecl, m: &MethodSig) -> IfaceMethod {
+        let quantum = |q: &Param| q.consume.is_some() && q.ty.is_quantum();
+        IfaceMethod {
+            name: m.name.name.clone(),
+            params: m.params.iter().map(|q| (q.ty, quantum(q))).collect(),
+            ret: m.ret,
+            default: self
+                .defaults
+                .get(Ty::iface_named(&d.name.name), &m.name.name)
+                .is_some(),
+        }
+    }
+
+    // `interface A extends B, C<int>`: interfaces, each once, without cycles.
+    fn extends(&mut self, d: &IfaceDecl) {
+        let t = Ty::iface_named(&d.name.name);
+        self.iface_above.insert(t, d.above.clone());
+        let mut seen = Vec::new();
+        for &(up, at) in &d.extends {
+            if !matches!(up, Ty::Iface(_)) {
+                self.err(Code::Interface, at, msg::not_an_interface(up.name()));
+            } else if self.generic_ok(up, at) {
+                if seen.contains(&up) {
+                    self.err(Code::Duplicate, at, msg::duplicate_def(up.name()));
+                }
+                seen.push(up);
+            }
+        }
+        if let (true, Some((_, at))) = (d.above.iter().any(|u| base_of(*u) == t), d.extends.first())
+        {
+            self.err(Code::Interface, *at, msg::parent_cycle(&d.name.name));
+        }
+    }
+
+    // A method that an interface has from several places, itself or the ones above, has one
+    // signature; and of two bodies it must choose by its own.
+    fn same_methods(&mut self, p: &Program) {
+        for d in &p.ifaces {
+            let own = Ty::iface_named(&d.name.name);
+            let Some(&(_, at)) = d.extends.first() else {
+                continue;
+            };
+            let mut seen: HashSet<String> = HashSet::new();
+            for &up in &d.above {
+                for m in self.iface_methods(up).unwrap_or_default() {
+                    let mine = self.ifaces.get(&own).into_iter().flatten();
+                    let mut mine = mine.filter(|x| x.name == m.name);
+                    let wrong = mine.any(|x| x.params != m.params || x.ret != m.ret);
+                    if wrong && seen.insert(m.name.clone()) {
+                        let decl = d.methods.iter().find(|x| x.name.name == m.name);
+                        let decl = decl.filter(|x| x.from.is_none());
+                        let at = decl.map_or(at, |x| x.name.span);
+                        let text = msg::iface_method_mismatch(&m.name, up.name(), &m.text());
+                        self.err(Code::Interface, at, text);
+                    }
+                }
+            }
+        }
+        for (t, m, a, b) in std::mem::take(&mut self.defaults.unclear) {
+            let named = |n: &Ident, of: fn(&str) -> Ty| of(&n.name) == t;
+            let structs = p
+                .structs
+                .iter()
+                .map(|s| (&s.name, named(&s.name, Ty::struct_named)));
+            let enums = p
+                .enums
+                .iter()
+                .map(|e| (&e.name, named(&e.name, Ty::enum_named)));
+            let ifaces = p
+                .ifaces
+                .iter()
+                .map(|i| (&i.name, named(&i.name, Ty::iface_named)));
+            let mut all = structs.chain(enums).chain(ifaces);
+            let at = all
+                .find(|(_, is)| *is)
+                .map_or(Span::default(), |(n, _)| n.span);
+            // Its interface has the same trouble and the error.
+            let above = |i: Ty| self.unclear.contains(&(i, m.clone()));
+            let mut list = p
+                .structs
+                .iter()
+                .filter(|s| Ty::struct_named(&s.name.name) == t)
+                .flat_map(|s| &s.implements);
+            let known = list.any(|(i, _)| above(base_of(*i)));
+            self.unclear.insert((t, m.clone()));
+            if !known {
+                let text = msg::unclear_default(t.name(), &m, a.name(), b.name());
+                self.err(Code::Interface, at, text).help = Some(msg::help_unclear_default(&m));
+            }
+        }
+    }
+
+    // Every interface above the interface `t`.
+    fn above_iface(&self, t: Ty) -> Vec<Ty> {
+        let args = t.generic_args().map_or(Vec::new(), |(_, a)| a);
+        let params = self.gparams.get(&base_of(t)).cloned().unwrap_or_default();
+        let map: HashMap<Ty, Ty> = params.into_iter().zip(args).collect();
+        let above = self.iface_above.get(&base_of(t)).into_iter().flatten();
+        above.map(|u| u.subst(&|p| map.get(&p).copied())).collect()
+    }
+
     // The methods an interface (or interface instance) requires, its type arguments substituted.
     fn iface_methods(&self, t: Ty) -> Option<Vec<IfaceMethod>> {
         if let Some(ms) = self.ifaces.get(&t) {
@@ -733,9 +1013,17 @@ impl Checker {
                     name: m.name.clone(),
                     params: m.params.iter().map(|&(t, c)| (sub(t), c)).collect(),
                     ret: sub(m.ret),
+                    default: m.default,
                 })
                 .collect(),
         )
+    }
+
+    // Those of them without a body: a lambda stands for an interface that has one.
+    fn open_methods(&self, t: Ty) -> Option<Vec<IfaceMethod>> {
+        let mut all = self.iface_methods(t)?;
+        all.retain(|m| !m.default);
+        Some(all)
     }
 
     // Whether a value of type `t` may be used where the interface `want` is expected: `t` is
@@ -745,8 +1033,15 @@ impl Checker {
             return true;
         }
         match t {
-            Ty::Param(_) => self.bounds.get(&t) == Some(&want),
+            Ty::Param(_) => {
+                let bound = self.bounds.get(&t).copied();
+                bound.is_some_and(|b| b == want || self.above_iface(b).contains(&want))
+            }
+            Ty::Iface(_) => self.above_iface(t).contains(&want),
             Ty::Struct(_) | Ty::Enum(_) => {
+                if self.above.get(&t).is_some_and(|a| a.contains(&want)) {
+                    return true;
+                }
                 if let Some(list) = self.impls.get(&t) {
                     return list.contains(&want);
                 }
@@ -762,6 +1057,156 @@ impl Checker {
         }
     }
 
+    // What `t` is where a type like `want` is expected: for `Fn<int, C>`, the `Fn<..>` that the
+    // struct, class or enum `t` implements. `t` itself if there is none.
+    fn seen_as(&self, t: Ty, want: Ty) -> Ty {
+        let act = t.opt().unwrap_or(t);
+        let base = |t: Ty| t.generic_args().map(|(b, _)| b);
+        let want = base(want.opt().unwrap_or(want));
+        if want.is_none() || base(act) == want {
+            return t;
+        }
+        let up = match act {
+            Ty::Struct(_) | Ty::Enum(_) => None,
+            Ty::Param(_) => self.bounds.get(&act).copied(),
+            _ => Some(act),
+        };
+        if let Some(i) = up {
+            let mut all = std::iter::once(i).chain(self.above_iface(i));
+            return all.find(|i| base(*i) == want).unwrap_or(t);
+        }
+        let above = self.above.get(&act).into_iter().flatten().copied();
+        let own = self.impls.get(&act).into_iter().flatten().copied();
+        if let Some(i) = above.chain(own).find(|i| base(*i) == want) {
+            return i;
+        }
+        let Some((of, map)) = self.inst(act) else {
+            return t;
+        };
+        let mut list = self.impls.get(&of).into_iter().flatten();
+        list.find(|i| base(**i) == want)
+            .map_or(t, |i| i.subst(&|p| map.get(&p).copied()))
+    }
+
+    // Whether `l == r` compares references: two that can be the same object, or `null`.
+    fn references(&self, l: Ty, r: Ty) -> bool {
+        if !features::classes() || (l.opt().is_none() && r.opt().is_none()) {
+            let object = |t| self.is_class(t) || matches!(t, Ty::Iface(_));
+            if !features::classes() || !object(l) || !object(r) {
+                return false;
+            }
+        }
+        let (a, b) = (l.opt().unwrap_or(l), r.opt().unwrap_or(r));
+        a == Ty::Error || b == Ty::Error || self.implements(a, b) || self.implements(b, a)
+    }
+
+    fn is_value(&self, t: Ty) -> bool {
+        let base = t.generic_args().map_or(t, |(b, _)| b);
+        matches!(t, Ty::Struct(_)) && self.values.contains(&base)
+    }
+
+    // Records that `e`, of type `ty`, reads something stored, if `t` may be a value struct.
+    fn copied(&mut self, e: &Expr, t: Ty, ty: Ty) {
+        if features::classes() && (matches!(t, Ty::Param(_)) || self.is_value(t)) {
+            self.inferred.copies.exprs.insert(numbers::key(e), ty);
+        }
+    }
+
+    // Whether storing to a field of `e` changes only a copy: `f().x = 1`, `xs.get(0).pos.x = 1`,
+    // `for x in xs { x.y = 1; }`.
+    fn is_copy(&self, e: &Expr) -> bool {
+        let mut e = e;
+        loop {
+            // The checker recorded the types of the parts.
+            let t = self.inferred.numbers.exprs.get(&numbers::key(e));
+            if t.is_none_or(|t| !self.is_value(*t)) {
+                return false;
+            }
+            match &e.kind {
+                ExprKind::Field { recv, .. } => e = recv,
+                ExprKind::Index { .. } => return false,
+                // The copy a loop took of an element.
+                ExprKind::Var(n) => {
+                    return self.lookup(n).is_some_and(|id| self.each.contains(&id));
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    fn is_class(&self, t: Ty) -> bool {
+        let base = t.generic_args().map_or(t, |(b, _)| b);
+        matches!(t, Ty::Struct(_)) && self.classes.contains(&base)
+    }
+
+    // The type of a value that is used: a `T?` must be tested first (`Q0236`).
+    fn used(&mut self, at: Span, t: Ty) -> Ty {
+        if t.opt().is_none() {
+            return t;
+        }
+        self.err(Code::NullableUse, at, msg::maybe_null(t.name()))
+            .help = Some(msg::help_maybe_null());
+        Ty::Error
+    }
+
+    // The variables a condition shows not to be `null`: where it is true, and where it is false.
+    fn null_facts(&self, cond: &Expr) -> (Vec<usize>, Vec<usize>) {
+        match &cond.kind {
+            ExprKind::Is { expr, bind, .. } => {
+                let mut yes: Vec<usize> =
+                    bind.iter().filter_map(|p| self.lookup(&p.name)).collect();
+                if let ExprKind::Var(n) = &expr.kind {
+                    yes.extend(self.lookup(n));
+                }
+                (yes, Vec::new())
+            }
+            ExprKind::Unary {
+                op: UnOp::Not,
+                expr,
+            } => {
+                let (yes, no) = self.null_facts(expr);
+                (no, yes)
+            }
+            ExprKind::Binary { op, lhs, rhs } => match (op, &lhs.kind, &rhs.kind) {
+                (BinOp::Eq | BinOp::Ne, ExprKind::Var(n), ExprKind::Null)
+                | (BinOp::Eq | BinOp::Ne, ExprKind::Null, ExprKind::Var(n)) => {
+                    let ids: Vec<usize> = self.lookup(n).into_iter().collect();
+                    if *op == BinOp::Ne {
+                        (ids, Vec::new())
+                    } else {
+                        (Vec::new(), ids)
+                    }
+                }
+                (BinOp::And, ..) => {
+                    let (mut a, b) = (self.null_facts(lhs).0, self.null_facts(rhs).0);
+                    a.extend(b);
+                    (a, Vec::new())
+                }
+                (BinOp::Or, ..) => {
+                    let (mut a, b) = (self.null_facts(lhs).1, self.null_facts(rhs).1);
+                    a.extend(b);
+                    (Vec::new(), a)
+                }
+                _ => (Vec::new(), Vec::new()),
+            },
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    // Forgets what is known of the variables `blocks` assign: they run again, or maybe not.
+    fn forget_assigned<'b>(&mut self, blocks: impl IntoIterator<Item = &'b Block>) {
+        if self.narrow.is_empty() {
+            return;
+        }
+        let mut names = HashSet::new();
+        for b in blocks {
+            assigned_names(b, &mut names);
+        }
+        let vars = &self.vars;
+        self.narrow
+            .retain(|&id| !names.contains(vars[id].name.as_str()));
+    }
+
     // Whether `new T[n]` can fill elements of type `t`: interface values have no default, and
     // neither has a struct with such a field or an enum whose first variant holds one.
     fn has_default(&self, t: Ty, depth: usize) -> bool {
@@ -771,6 +1216,7 @@ impl Checker {
         }
         match t {
             Ty::Iface(_) => false,
+            Ty::Struct(_) if self.is_class(t) => false,
             Ty::Native(_) => native::kind(t).is_none_or(|(b, _)| native::has_default(b)),
             Ty::Struct(_) => self
                 .field_types(t)
@@ -781,6 +1227,103 @@ impl Checker {
             }),
             _ => true,
         }
+    }
+
+    // The function of method `name` of the type `t`: its own or the nearest class's above.
+    fn method_fn(&self, t: Ty, name: &str) -> Option<String> {
+        let base = t.generic_args().map_or(t, |(b, _)| b);
+        let above = self.above.get(&base).into_iter().flatten().copied();
+        std::iter::once(base)
+            .chain(above)
+            .map(|c| format!("{}.{name}", c.name()))
+            .find(|f| self.fns.contains_key(f))
+    }
+
+    // Whether a class below `t` replaces the method `name`, or takes another default for it.
+    fn replaced(&self, t: Ty, name: &str) -> bool {
+        let of = |t: Ty| self.defaults.get(t, name).map(|m| (&m.func, m.iface));
+        self.above.iter().any(|(c, above)| {
+            above.contains(&t)
+                && (self.fns.contains_key(&format!("{}.{name}", c.name())) || of(*c) != of(t))
+        })
+    }
+
+    // `extends`: a class above, without cycles, whose replaced methods keep their signatures.
+    fn inheritance(&mut self, p: &Program) {
+        for s in &p.structs {
+            let Some((parent, at)) = s.parent else {
+                continue;
+            };
+            let t = Ty::struct_named(&s.name.name);
+            let plain = |t: Ty| {
+                let mut all = p.structs.iter();
+                all.any(|s| s.class && s.params.is_empty() && Ty::struct_named(&s.name.name) == t)
+            };
+            if !plain(parent) || !s.params.is_empty() {
+                self.err(Code::Inheritance, at, msg::bad_parent(parent.name()));
+                continue;
+            }
+            if self.above.get(&t).is_none_or(Vec::is_empty) {
+                // The class above it has the error, unless the parents form a cycle.
+                let mut seen = vec![t];
+                let mut next = Some(parent);
+                while let Some(n) = next.filter(|n| !seen.contains(n)) {
+                    seen.push(n);
+                    let of = |s: &&StructDecl| Ty::struct_named(&s.name.name) == n;
+                    next = p
+                        .structs
+                        .iter()
+                        .find(of)
+                        .and_then(|s| s.parent)
+                        .map(|q| q.0);
+                }
+                if next.is_some() {
+                    self.err(Code::Inheritance, at, msg::parent_cycle(&s.name.name));
+                }
+                continue;
+            }
+            for f in &p.fns {
+                let (Some(m), true) = (&f.method, f.params.first().is_some_and(|q| q.ty == t))
+                else {
+                    continue;
+                };
+                let Some(over) = self.method_fn(parent, m) else {
+                    continue;
+                };
+                let (new, old) = (&self.fns[&f.name.name], &self.fns[&over]);
+                if new.params.get(1..) != old.params.get(1..)
+                    || new.ret != old.ret
+                    || !new.tparams.is_empty()
+                    || !old.tparams.is_empty()
+                {
+                    let owner = over.split('.').next().unwrap_or_default().to_string();
+                    let generic = !new.tparams.is_empty() || !old.tparams.is_empty();
+                    let text = msg::override_mismatch(m, &owner);
+                    let d = self.err(Code::Inheritance, f.name.span, text);
+                    if generic {
+                        d.help = Some(msg::help_generic_override());
+                    }
+                }
+            }
+        }
+    }
+
+    // `x instanceof T` and `(T) x`: whether an object of type `from` may be a `to`.
+    fn may_be(&mut self, at: Span, from: Ty, to: Ty) -> bool {
+        if from == Ty::Error {
+            return true;
+        }
+        let f = from.opt().unwrap_or(from);
+        let object = |t| matches!(t, Ty::Iface(_)) || self.is_class(t);
+        let ok = match (f, to) {
+            (Ty::Iface(_), Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_)) => true,
+            (_, Ty::Iface(_)) => object(f),
+            _ => object(f) && object(to) && (self.implements(f, to) || self.implements(to, f)),
+        };
+        if !ok {
+            self.err(Code::InvalidCast, at, msg::never_is(from.name(), to.name()));
+        }
+        ok
     }
 
     // Every struct and enum has each method of the interfaces it implements, with the same
@@ -797,6 +1340,7 @@ impl Checker {
             );
         for (ty, name, list) in owners {
             let valid = self.impls.get(&ty).cloned().unwrap_or_default();
+            let mut missing = HashSet::new();
             for &(i, at) in list {
                 if !valid.contains(&i) {
                     continue;
@@ -810,7 +1354,19 @@ impl Checker {
                         }
                         None => format!("{name}.{}", m.name),
                     };
+                    let fname = if self.fns.contains_key(&fname) {
+                        fname
+                    } else {
+                        self.method_fn(ty, &m.name).unwrap_or(fname)
+                    };
                     let Some(sig) = self.fns.get(&fname) else {
+                        // Interfaces that both declare it have the same signature or an error.
+                        if self.defaults.get(ty, &m.name).is_some()
+                            || self.unclear.contains(&(base_of(ty), m.name.clone()))
+                            || !missing.insert(m.name.clone())
+                        {
+                            continue;
+                        }
                         self.err(
                             Code::Interface,
                             at,
@@ -818,7 +1374,12 @@ impl Checker {
                         );
                         continue;
                     };
-                    if sig.params.get(1..) != Some(&m.params[..]) || sig.ret != m.ret {
+                    // A generic method cannot be called through an interface.
+                    let own = self.gparams.get(&ty).map_or(0, Vec::len);
+                    if sig.params.get(1..) != Some(&m.params[..])
+                        || sig.ret != m.ret
+                        || sig.tparams.len() > own
+                    {
                         let decl = p
                             .fns
                             .iter()
@@ -844,6 +1405,14 @@ impl Checker {
     //   cycle never freed). One error per such strongly connected component.
     fn struct_cycles(&mut self, p: &Program) {
         let ns = p.structs.len();
+        // Objects may refer to each other (docs/design/classes.md): only a value that would
+        // contain itself directly is left.
+        let shared: HashSet<Ty> = if features::classes() {
+            let classes = p.structs.iter().filter(|s| s.class);
+            classes.map(|s| Ty::struct_named(&s.name.name)).collect()
+        } else {
+            HashSet::new()
+        };
         // Interfaces are nodes too (after the structs and enums), linked to every type that
         // implements them: a struct can reach itself through an interface-typed field.
         let typed = ns + p.enums.len();
@@ -865,8 +1434,11 @@ impl Checker {
             let mut out = Vec::new();
             let mut stack = vec![(f.ty, false)];
             while let Some((mut t, mut array)) = stack.pop() {
-                while let Some(e) = t.elem() {
+                while let Some(e) = t.elem().or_else(|| t.opt()) {
                     t = e;
+                    array = true;
+                }
+                if shared.contains(&t.generic_args().map_or(t, |(b, _)| b)) {
                     array = true;
                 }
                 // A monomorphized program declares its instances: they are nodes themselves.
@@ -894,12 +1466,15 @@ impl Checker {
             .map(|fs| {
                 fs.iter()
                     .flat_map(edge)
-                    .filter(|&(v, _, _)| v < typed)
+                    .filter(|&(v, _, through)| v < typed && !(through && features::classes()))
                     .map(|(v, s, _)| (v, s))
                     .collect()
             })
             .collect();
         let reported = self.default_cycles(p, &edges);
+        if features::classes() {
+            return;
+        }
         let all: Vec<Vec<(usize, Span, bool)>> = p
             .structs
             .iter()
@@ -925,6 +1500,10 @@ impl Checker {
                     .chain(p.enums.iter().map(|e| &e.implements));
                 let mut out = Vec::new();
                 for (u, list) in owners.enumerate() {
+                    // A lambda holds only values made before it, so it never contains itself.
+                    if p.structs.get(u).is_some_and(lambdas::is_lambda) {
+                        continue;
+                    }
                     for &(i, at) in list {
                         if i.generic_args().map_or(i, |(b, _)| b) == iface {
                             out.push((u, at, false));
@@ -1067,9 +1646,17 @@ impl Checker {
             if name == "main" {
                 main = Some(f);
             }
-            let tparams = self.type_params(&f.tparams, &type_names);
+            // The first type parameter of a default method is `this`; a call always knows them.
+            let of_iface =
+                f.method.is_some() && matches!(f.params.first().map(|q| q.ty), Some(Ty::Param(_)));
+            let tparams = if of_iface {
+                let all = f.tparams.iter().map(|p| Ty::param_named(&p.name));
+                all.collect()
+            } else {
+                self.type_params(&f.tparams, &type_names)
+            };
             // Type arguments are inferred from the arguments only.
-            for (p, t) in f.tparams.iter().zip(&tparams) {
+            for (p, t) in f.tparams.iter().zip(&tparams).filter(|_| !of_iface) {
                 if !f.params.iter().any(|q| mentions(q.ty, *t)) {
                     self.err(
                         Code::TypeArgs,
@@ -1100,7 +1687,7 @@ impl Checker {
             }
             // `void main()`, `int main()` (the exit code), optionally with `String[] args`.
             Some(f)
-                if !matches!(f.ret, Ty::Void | Ty::Int)
+                if f.ret != Ty::Void && !f.ret.is_int()
                     || f.params.len() > 1
                     || f.params.first().is_some_and(|p| {
                         p.ty != Ty::array_of(Ty::String) || p.consume.is_some()
@@ -1116,6 +1703,8 @@ impl Checker {
     // reason or calls an unconditional function.
     fn conditional_safety(&mut self, p: &Program) {
         let mut edges = Vec::new();
+        // The lambdas of the program, as functions of made-up names.
+        let mut bodies: Vec<String> = Vec::new();
         for f in &p.fns {
             let mut scan = Scan::default();
             scan_block(&f.body, &mut scan);
@@ -1138,12 +1727,36 @@ impl Checker {
                 self.unconditional.entry(f.name.name.clone()).or_insert(d);
             }
             edges.push((f.name.name.clone(), scan.calls));
+            let mut found = scan.lambdas;
+            while let Some(mut l) = found.pop() {
+                let name = format!("lambda:{}", bodies.len());
+                if let Some((at, op)) = l.op {
+                    let d = (at, Unconditional::Op(op));
+                    self.unconditional.insert(name.clone(), d);
+                }
+                found.append(&mut l.lambdas);
+                edges.push((name.clone(), l.calls));
+                bodies.push(name);
+            }
         }
         // A method call `.m` stands for a call of every method named `m`.
         let mut by_method: HashMap<&str, Vec<&str>> = HashMap::new();
         for f in &p.fns {
             if let Some(m) = &f.method {
                 by_method.entry(m).or_default().push(&f.name.name);
+            }
+        }
+        // Which interface a lambda implements is not known yet: it may be any with one method.
+        for i in &p.ifaces {
+            let t = Ty::iface_named(&i.name.name);
+            let own = |m: &&MethodSig| self.defaults.get(t, &m.name.name).is_none();
+            let open: Vec<&MethodSig> = i.methods.iter().filter(own).collect();
+            if let [m] = open.as_slice() {
+                let all = by_method.entry(&m.name.name).or_default();
+                all.extend(bodies.iter().map(String::as_str));
+                // A call written in a measured `if` looks here (`iface_method`).
+                let fns = self.method_fns.entry(m.name.name.clone()).or_default();
+                fns.extend(bodies.iter().cloned());
             }
         }
         for (_, calls) in &mut edges {
@@ -1163,6 +1776,68 @@ impl Checker {
     }
 
     fn function(&mut self, f: &FnDecl) {
+        self.modern = f.modern;
+        self.narrow.clear();
+        self.patterns.clear();
+        self.each.clear();
+        self.ints.clear();
+        self.results.clear();
+        features::with_edition(f.modern, || {
+            if f.constant {
+                self.constant_decl(f);
+            }
+            self.function_body(f)
+        });
+    }
+
+    // `final T NAME = value;` at the top level: a number, `boolean` or `String` made of literals,
+    // operators and other constants.
+    fn constant_decl(&mut self, f: &FnDecl) {
+        if !f.ret.is_numeric() && !matches!(f.ret, Ty::Boolean | Ty::String) {
+            let text = msg::constant_type(f.ret.name());
+            self.err(Code::BadConst, f.ret_span, text);
+        }
+        if f.name.name == "main" {
+            self.err(Code::BadConst, f.name.span, msg::constant_main());
+        }
+        if let Some(at) = constants::init(f).and_then(|e| self.not_constant(e)) {
+            self.err(Code::BadConst, at, msg::not_constant());
+        }
+    }
+
+    // The first part of `e` that is not constant.
+    fn not_constant(&self, e: &Expr) -> Option<Span> {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Double(_) | ExprKind::Bool(_) | ExprKind::Str(_) => None,
+            // Anything else named here is reported as unknown.
+            ExprKind::Var(_) => None,
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => self.not_constant(expr),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.not_constant(lhs).or_else(|| self.not_constant(rhs))
+            }
+            _ => Some(e.span),
+        }
+    }
+
+    // The type of lengths and positions: `int` in either edition.
+    fn length_ty(&self) -> Ty {
+        if self.modern {
+            Ty::I32
+        } else {
+            Ty::Int
+        }
+    }
+
+    // The type arithmetic on `l` and `r` is done in. The first edition knows only 64-bit numbers.
+    fn promoted(&self, l: Ty, r: Ty) -> Ty {
+        match numbers::promote(l, r) {
+            t if self.modern => t,
+            Ty::F32 | Ty::Double => Ty::Double,
+            _ => Ty::Int,
+        }
+    }
+
+    fn function_body(&mut self, f: &FnDecl) {
         self.vars.clear();
         self.loops.clear();
         self.scopes = vec![Vec::new()];
@@ -1216,6 +1891,13 @@ impl Checker {
                     .push(note(f.body.close, msg::note_scope_ends()));
             }
         }
+        for (id, at) in std::mem::take(&mut self.captured) {
+            if self.assigned.contains(&id) {
+                let text = msg::lambda_reassigned(&self.vars[id].name);
+                self.err(Code::BadLambda, at, text);
+            }
+        }
+        self.assigned.clear();
         if !diverges && !matches!(f.ret, Ty::Void | Ty::Error) {
             self.err(
                 Code::MissingReturn,
@@ -1225,10 +1907,12 @@ impl Checker {
         }
     }
 
-    // A quantum variable this function owns and has not consumed yet.
+    // A quantum variable this function (or the lambda being checked) owns and has not consumed
+    // yet.
     fn owned_live(&self, id: usize) -> bool {
         let v = &self.vars[id];
-        v.ty.is_quantum() && v.state == State::Live && v.borrowed.is_none()
+        let own = self.in_lambdas.last().is_none_or(|(first, _)| id >= *first);
+        own && v.ty.is_quantum() && v.state == State::Live && v.borrowed.is_none()
     }
 
     // Reports consuming a borrowed parameter; the variable stays live so errors do not cascade.
@@ -1256,6 +1940,10 @@ impl Checker {
             v.vars
                 .insert((v.current, name.span.start, name.span.end), ty);
         }
+        if features::classes() && (matches!(ty, Ty::Param(_)) || self.is_value(ty)) {
+            let key = (name.span.start, name.span.end);
+            self.inferred.copies.binds.insert(key, ty);
+        }
         self.vars.push(Var {
             name: name.name.clone(),
             ty,
@@ -1267,6 +1955,168 @@ impl Checker {
         });
         let id = self.vars.len() - 1;
         self.scopes.last_mut().unwrap().push(id);
+    }
+
+    // Records a use of the variable `id` in every lambda it is outside of.
+    fn capture(&mut self, id: usize, name: &str, at: Span) {
+        let ty = self.vars[id].ty;
+        for (first, key) in &self.in_lambdas {
+            if id >= *first {
+                continue;
+            }
+            let l = self.inferred.lambdas.entry(*key).or_default();
+            if !l.captures.iter().any(|(n, ..)| n == name) {
+                l.captures.push((name.to_string(), ty, at));
+            }
+            l.uses.insert((at.start, at.end));
+            self.captured.push((id, at));
+        }
+    }
+
+    // A lambda where a value of type `hint` is expected.
+    fn lambda(
+        &mut self,
+        at: Span,
+        params: &[Ident],
+        body: &Block,
+        value: bool,
+        hint: Option<Ty>,
+    ) -> Ty {
+        let asked = std::mem::take(&mut self.asked);
+        let iface = hint.filter(|t| matches!(t, Ty::Iface(_)));
+        let methods = iface.and_then(|t| self.open_methods(t));
+        let (Some(iface), Some([m])) = (iface, methods.as_deref()) else {
+            if hint != Some(Ty::Error) {
+                self.err(Code::BadLambda, at, msg::lambda_target(hint.map(Ty::name)));
+            }
+            return Ty::Error;
+        };
+        if m.params.len() != params.len() {
+            let text = msg::arity(&m.name, m.params.len(), params.len());
+            self.err(Code::BadLambda, at, text);
+            return Ty::Error;
+        }
+        // The body would have to consume it on every path, which is a function's rule.
+        if m.params.iter().any(|(_, consume)| *consume) {
+            self.err(Code::BadLambda, at, msg::lambda_consume(&m.name));
+            return Ty::Error;
+        }
+        let key = (at.start, at.end);
+        let l = self.inferred.lambdas.entry(key).or_default();
+        l.iface = Some(iface);
+        l.method = m.name.clone();
+        l.params = m.params.iter().map(|(t, _)| *t).collect();
+        l.ret = Some(m.ret);
+        // The body is another function: it sees the classical variables around it, and none of
+        // the qubits and measurement results, whose names are hidden meanwhile.
+        let quantum = |t: Ty| {
+            let e = t.elem().unwrap_or(t);
+            e.is_quantum() || matches!(e, Ty::Bit | Ty::BitReg)
+        };
+        let mut hidden = Vec::new();
+        for (id, v) in self.vars.iter_mut().enumerate() {
+            if quantum(v.ty) {
+                hidden.push((id, std::mem::replace(&mut v.name, "\0".to_string())));
+            }
+        }
+        let first = self.vars.len();
+        self.in_lambdas.push((first, key));
+        // Anything may be returned where the question is what.
+        let result = if asked { Ty::Error } else { m.ret };
+        let ret = std::mem::replace(&mut self.ret, result);
+        let returned = std::mem::replace(&mut self.returned, asked.then(Vec::new));
+        let loops = std::mem::take(&mut self.loops);
+        let bit_ifs = std::mem::take(&mut self.bit_ifs);
+        let held = std::mem::take(&mut self.held);
+        // What the body learns about `null` is not so where the lambda is made.
+        let known = self.narrow.clone();
+        let errors = self.errors.len();
+        self.scopes.push(Vec::new());
+        for (p, (t, _)) in params.iter().zip(&m.params) {
+            self.declare(p, *t, true);
+            if t.is_quantum() {
+                self.vars.last_mut().unwrap().borrowed = Some(p.span);
+            }
+        }
+        let done = match body.stmts.as_slice() {
+            [Stmt::Return { value: Some(e), .. }] if value && result == Ty::Void => {
+                self.expr(e);
+                true
+            }
+            _ => self.block(body),
+        };
+        self.scopes.pop();
+        self.narrow = known;
+        self.held = held;
+        self.bit_ifs = bit_ifs;
+        self.loops = loops;
+        self.ret = ret;
+        // `lambda_result` takes the types, then puts those of the enclosing lambda back.
+        if !asked {
+            self.returned = returned;
+        }
+        self.in_lambdas.pop();
+        for (id, name) in hidden {
+            let unknown = msg::unknown_var(&name);
+            for d in &mut self.errors[errors..] {
+                if d.code == Code::UnknownVar && d.message == unknown {
+                    d.code = Code::BadLambda;
+                    d.message = msg::lambda_quantum(&name);
+                }
+            }
+            self.vars[id].name = name;
+        }
+        if !done && !matches!(result, Ty::Void | Ty::Error) {
+            let text = msg::missing_return(&m.name, m.ret.name());
+            self.err(Code::MissingReturn, body.close, text);
+        }
+        iface
+    }
+
+    // The type that the lambda `e` returns when its parameters have the types `params`: its body is
+    // checked once for that, and again when the type is known. `None` if it returns nothing or
+    // the types do not agree; the errors are those of the body.
+    fn lambda_result(&mut self, e: &Expr, iface: Ty, params: Vec<Ty>) -> LambdaResult {
+        let at = (key(e.span), params);
+        if let Some(known) = self.results.get(&at) {
+            return known.clone();
+        }
+        let errors = self.errors.len();
+        let captured = self.captured.len();
+        let not_iterable = self.for_each_bad.clone();
+        let outer = self.returned.take();
+        let trying = std::mem::replace(&mut self.trying, true);
+        self.asked = true;
+        self.expr_hint(e, iface);
+        self.asked = false;
+        self.trying = trying;
+        let all = std::mem::replace(&mut self.returned, outer);
+        self.for_each_bad = not_iterable;
+        self.captured.truncate(captured);
+        let errors = self.errors.split_off(errors);
+        let found = self.common_type(&all.unwrap_or_default());
+        let result = (found, errors);
+        self.results.insert(at, result.clone());
+        result
+    }
+
+    // The type that holds every value of the types `all`, one of which it is, or its `T?`.
+    fn common_type(&self, all: &[Ty]) -> Option<Ty> {
+        let mut nullable = false;
+        let mut found: Option<Ty> = None;
+        for &t in all.iter().filter(|t| !matches!(t, Ty::Error | Ty::Void)) {
+            if t == Ty::null() {
+                nullable = true;
+                continue;
+            }
+            nullable |= t.opt().is_some();
+            let t = t.opt().unwrap_or(t);
+            found = match found {
+                Some(f) if !t.widens_from(f) && !self.implements(f, t) => Some(f),
+                _ => Some(t),
+            };
+        }
+        found.map(|t| if nullable { Ty::opt_of(t) } else { t })
     }
 
     fn lookup(&self, name: &str) -> Option<usize> {
@@ -1318,13 +2168,29 @@ impl Checker {
                 name,
                 init,
             } => {
+                // `x instanceof V v`: `null` where the test fails is what a value cannot be.
+                if matches!(init.kind, ExprKind::Null) && init.span == name.span {
+                    let value = |t: &Ty| self.is_value(*t) || matches!(t, Ty::Enum(_));
+                    if let Some(t) = ty.and_then(Ty::opt).filter(value) {
+                        let text = msg::no_value_pattern(t.name());
+                        self.err(Code::NullableUse, name.span, text).help =
+                            Some(msg::help_no_value_pattern(t.name()));
+                        self.declare(name, Ty::Error, false);
+                        return false;
+                    }
+                }
                 self.hint = *ty;
                 let found = self.let_init(init);
                 self.hint = None;
                 let var_ty = match *ty {
                     // `var` infers classical types only; quantum and per-shot values need a type.
                     None => match found {
+                        t if t.is_numeric() && !self.modern => self.promoted(t, t),
                         Ty::Int
+                        | Ty::I32
+                        | Ty::I16
+                        | Ty::I8
+                        | Ty::F32
                         | Ty::Double
                         | Ty::Boolean
                         | Ty::String
@@ -1335,6 +2201,11 @@ impl Checker {
                         | Ty::Iface(_)
                         | Ty::Native(_)
                         | Ty::Error => found,
+                        Ty::Opt(_) if found == Ty::null() => {
+                            self.err(Code::NullableUse, init.span, msg::null_needs_type());
+                            Ty::Error
+                        }
+                        Ty::Opt(_) => found,
                         other => {
                             self.err(Code::VarInfer, *ty_span, msg::var_infer(other.name()));
                             Ty::Error
@@ -1375,7 +2246,26 @@ impl Checker {
                     // Already reported; do not report the leak again at scope end.
                     self.vars[id].state = State::Consumed(name.span);
                 }
+                // `var x = #it0[#i0];`, which starts the body of `for x in xs`.
+                if let ExprKind::Index { base, .. } = &init.kind {
+                    if matches!(&base.kind, ExprKind::Var(n) if n.starts_with("#it")) {
+                        self.each.insert(self.vars.len());
+                    }
+                }
+                // The parser's declaration of an `instanceof` variable.
+                if matches!(init.kind, ExprKind::Null) && init.span == name.span {
+                    if self
+                        .lookup(&name.name)
+                        .is_some_and(|v| !self.patterns.contains(&v))
+                    {
+                        self.err(Code::Duplicate, name.span, msg::bind_shadows(&name.name));
+                    }
+                    self.patterns.insert(self.vars.len());
+                }
                 self.declare(name, var_ty, !is_final);
+                if var_ty.opt().is_some() && found.opt().is_none() {
+                    self.narrow.insert(self.vars.len() - 1);
+                }
                 false
             }
             Stmt::Assign { name, value } => {
@@ -1395,6 +2285,12 @@ impl Checker {
                     }
                     return false;
                 };
+                self.assigned.insert(id);
+                if found.opt().is_some() {
+                    self.narrow.remove(&id);
+                } else if self.vars[id].ty.opt().is_some() {
+                    self.narrow.insert(id);
+                }
                 let (ty, mutable, depth) = {
                     let v = &self.vars[id];
                     (v.ty, v.mutable, v.bit_if_depth)
@@ -1423,7 +2319,7 @@ impl Checker {
                     )
                     .notes
                     .push(note(at, msg::note_bit_if_here()));
-                } else {
+                } else if !(numbers::is_compound(name, value) && self.narrows(ty, found)) {
                     self.expect_ty(value.span, ty, found);
                 }
                 false
@@ -1435,15 +2331,22 @@ impl Checker {
                 end,
                 body,
             } => {
+                let mut var_ty = self.length_ty();
                 for e in [start, end] {
                     let t = self.expr(e);
                     self.expect_ty(e.span, Ty::Int, t);
+                    if t == Ty::Int {
+                        var_ty = Ty::Int;
+                    }
                 }
                 let before = self.states();
                 self.enter_loop(before.clone());
                 self.scopes.push(Vec::new());
-                self.declare(var, Ty::Int, false);
+                self.declare(var, var_ty, false);
+                self.forget_assigned([body]);
+                let known = self.narrow.clone();
                 let diverges = self.block(body);
+                self.narrow = known;
                 self.scopes.pop();
                 self.loops.pop();
                 if !diverges {
@@ -1453,9 +2356,11 @@ impl Checker {
                 self.restore(&before);
                 false
             }
+            Stmt::Checked(b) => self.block(b),
             Stmt::While { cond, body, .. } => {
                 // The condition runs on every iteration, so it belongs to the loop.
                 let before = self.states();
+                self.forget_assigned([body]);
                 let t = self.expr(cond);
                 if !matches!(t, Ty::Boolean | Ty::Error) {
                     self.err(
@@ -1465,8 +2370,15 @@ impl Checker {
                     );
                 }
                 self.enter_loop(before.clone());
+                let known = self.narrow.clone();
+                let (yes, no) = self.null_facts(cond);
+                self.narrow.extend(yes);
                 let diverges = self.block(body);
+                self.narrow = known;
                 let breaks = self.loops.pop().is_some_and(|l| l.breaks);
+                if !breaks {
+                    self.narrow.extend(no);
+                }
                 if !diverges {
                     self.consumed_in_loop(&before);
                 }
@@ -1480,6 +2392,7 @@ impl Checker {
                 op,
                 value,
                 span,
+                ..
             } => {
                 self.set_index(base, index, *op, value, *span);
                 false
@@ -1521,6 +2434,9 @@ impl Checker {
                     None => Ty::Void,
                 };
                 self.expect_ty(value.as_ref().map_or(*span, |e| e.span), want, found);
+                if let Some(all) = &mut self.returned {
+                    all.push(found);
+                }
                 let live: Vec<usize> = self
                     .scopes
                     .iter()
@@ -1642,15 +2558,25 @@ impl Checker {
                     );
                 }
                 let before = self.states();
+                let known = self.narrow.clone();
+                let (yes, no) = self.null_facts(&i.cond);
+                self.narrow.extend(yes);
                 let d1 = self.block(&i.then);
                 let s1 = self.states();
                 self.restore(&before);
+                let after_then = std::mem::replace(&mut self.narrow, known);
+                self.narrow.extend(no);
                 let d2 = match &i.els {
                     Some(Else::Block(b)) => self.block(b),
                     Some(Else::If(inner)) => self.if_stmt(inner),
                     None => false,
                 };
                 let s2 = self.states();
+                if d2 {
+                    self.narrow = after_then;
+                } else if !d1 {
+                    self.narrow.retain(|id| after_then.contains(id));
+                }
                 match (d1, d2) {
                     (true, false) => self.restore(&s2),
                     (false, true) | (true, true) => self.restore(&s1),
@@ -1750,12 +2676,27 @@ impl Checker {
     }
 
     fn expect_ty(&mut self, at: Span, want: Ty, found: Ty) {
+        // The first edition has only `int` (64 bits) and `double`, so what it gives to a function,
+        // field or collection of a package in the 2026 edition is converted there: a `double` is
+        // rounded to a `float`, and an integer that does not fit is `Q0401`.
+        let old = !self.modern
+            && ((want.is_int() && found.is_int() && found.widens_from(want))
+                || (want == Ty::F32 && found == Ty::Double));
+        if (old || (want == Ty::F32 && found.is_int())) && !self.trying {
+            let convert = &mut self.inferred.numbers.convert;
+            convert.insert((at.start, at.end), want);
+        }
+        if old {
+            return;
+        }
         // Java-style widening: an `int` is accepted where a `double` is expected.
         if want == found
             || want == Ty::Error
             || found == Ty::Error
-            || (want == Ty::Double && found == Ty::Int)
-            || (matches!(want, Ty::Iface(_)) && self.implements(found, want))
+            || want.widens_from(found)
+            || (self.modern && found == Ty::I32 && self.const_fits(at, want))
+            || (matches!(want, Ty::Iface(_) | Ty::Struct(_)) && self.implements(found, want))
+            || self.fits_nullable(want, found)
         {
             return;
         }
@@ -1771,7 +2712,44 @@ impl Checker {
                 at,
                 msg::type_mismatch(want.name(), found.name()),
             );
+            if self.modern && want.is_numeric() && found.is_numeric() {
+                if let Some(d) = self.errors.last_mut() {
+                    d.help = Some(match (want, found) {
+                        (Ty::F32, Ty::Double) => msg::help_float_literal(),
+                        _ => msg::help_narrow(want.name()),
+                    });
+                }
+            }
         }
+    }
+
+    // `T?` takes `null` and what `T` takes.
+    fn fits_nullable(&self, want: Ty, found: Ty) -> bool {
+        let Some(w) = want.opt() else { return false };
+        let f = found.opt().unwrap_or(found);
+        f == w
+            || f == Ty::Error
+            || (matches!(w, Ty::Iface(_) | Ty::Struct(_)) && self.implements(f, w))
+    }
+
+    // Whether the expression at `at` is an `int` constant that a `short` or `byte` can hold.
+    fn const_fits(&self, at: Span, want: Ty) -> bool {
+        let Some(&n) = self.ints.get(&(at.start, at.end)) else {
+            return false;
+        };
+        match want {
+            Ty::I16 => i16::try_from(n).is_ok(),
+            Ty::I8 => i8::try_from(n).is_ok(),
+            _ => false,
+        }
+    }
+
+    // `slot op= v` converts a result of type `found` back to the type of `slot` (2026 edition).
+    // A real number is not cut down to an integer silently.
+    fn narrows(&self, slot: Ty, found: Ty) -> bool {
+        self.modern
+            && ((slot.is_int() && found.is_int())
+                || (slot == Ty::F32 && matches!(found, Ty::F32 | Ty::Double)))
     }
 
     // A quantum value that is only read (indexed, `len`) must live in a variable, or it is lost.
@@ -1788,6 +2766,46 @@ impl Checker {
         }
         self.expect_ty(at, Ty::Int, t);
         false
+    }
+
+    // `==` or `<` on two values of one type that has no such comparison: one error that names the
+    // operator and says what to write instead.
+    fn no_comparison(&mut self, at: Span, op: BinOp, l: Ty, r: Ty) -> bool {
+        use BinOp::*;
+        let sign = match op {
+            Eq => "==",
+            Ne => "!=",
+            Lt => "<",
+            Le => "<=",
+            Gt => ">",
+            Ge => ">=",
+            _ => return false,
+        };
+        if l != r || l.is_numeric() || l == Ty::Error {
+            return false;
+        }
+        let help = if matches!(op, Eq | Ne) {
+            let plain = self.modern && self.plain_enum(l);
+            if matches!(l, Ty::Boolean | Ty::String) || self.references(l, r) || plain {
+                return false;
+            }
+            if self.variants_of(l).is_some() {
+                msg::help_compare_enum()
+            } else if l.elem().is_some() {
+                msg::help_compare_array()
+            } else if matches!(l, Ty::Struct(_)) {
+                msg::help_compare_struct()
+            } else {
+                return false;
+            }
+        } else if l == Ty::String {
+            msg::help_order_string()
+        } else {
+            return false;
+        };
+        self.err(Code::TypeMismatch, at, msg::no_comparison(sign, l.name()))
+            .help = Some(help);
+        true
     }
 
     fn forbid_in_bit_if(&mut self, at: Span, op: &str) {
@@ -1845,7 +2863,8 @@ impl Checker {
         }
         seen.push(t);
         let found = match t {
-            Ty::Int | Ty::Double | Ty::Boolean | Ty::String | Ty::Param(_) => None,
+            Ty::Boolean | Ty::String | Ty::Param(_) => None,
+            t if t.is_numeric() => None,
             Ty::Array(_) => t.elem().and_then(|e| self.uncopyable(e, seen)),
             Ty::Struct(_) => self
                 .field_types(t)
@@ -1880,7 +2899,8 @@ impl Checker {
             .flat_map(|(_, tys)| tys)
             .collect();
         let ok = payload.into_iter().all(|p| match p {
-            Ty::Int | Ty::Double | Ty::Boolean | Ty::String => true,
+            Ty::Boolean | Ty::String => true,
+            p if p.is_numeric() => true,
             Ty::Enum(_) => self.frozen_enum(p, seen),
             Ty::Native(_) => native::kind(p).is_some_and(|(k, _)| k == "Json"),
             _ => false,
@@ -1903,16 +2923,61 @@ impl Checker {
         if let Some(v) = &mut self.inferred.values {
             v.exprs.insert((v.current, e.span.start, e.span.end), t);
         }
+        let stored = matches!(
+            e.kind,
+            ExprKind::Var(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Try { .. }
+                | ExprKind::Cast { .. }
+        );
+        if stored {
+            self.copied(e, t, t);
+        }
+        if self.modern {
+            self.inferred.numbers.exprs.insert(numbers::key(e), t);
+        }
         t
     }
 
     fn expr_kind(&mut self, e: &Expr) -> Ty {
-        let hint = self.hint.take();
+        // Where `T?` is expected, a new value is a `T`.
+        let hint = self.hint.take().map(|t| t.opt().unwrap_or(t));
         match &e.kind {
+            // `copies::mark` runs later.
+            ExprKind::Copy { expr, .. } => self.expr(expr),
+            ExprKind::Null => Ty::null(),
+            ExprKind::Is { expr, ty, bind } => {
+                let t = self.expr(expr);
+                if self.generic_ok(*ty, e.span) {
+                    self.may_be(e.span, t, *ty);
+                }
+                if let Some(id) = bind.as_ref().and_then(|p| self.lookup(&p.name)) {
+                    self.narrow.remove(&id);
+                }
+                Ty::Boolean
+            }
+            ExprKind::NonNull { expr } => {
+                let t = self.expr(expr);
+                if t == Ty::null() {
+                    self.err(Code::NullableUse, e.span, msg::null_needs_type());
+                    return Ty::Error;
+                }
+                t.opt().unwrap_or(t)
+            }
             // `f(inout x)` (`--experimental value-semantics`): `values::check` checks the place.
+            ExprKind::Lambda {
+                params,
+                body,
+                value,
+            } => self.lambda(e.span, params, body, *value, hint),
             ExprKind::Inout { expr } => {
                 self.hint = hint;
                 self.expr(expr)
+            }
+            ExprKind::Int(n) if self.modern => {
+                self.ints.insert((e.span.start, e.span.end), *n);
+                Ty::I32
             }
             ExprKind::Int(_) => Ty::Int,
             ExprKind::Double(_) => Ty::Double,
@@ -1927,10 +2992,25 @@ impl Checker {
             }
             ExprKind::Var(name) => match self.lookup(name) {
                 Some(id) => {
+                    self.capture(id, name, e.span);
                     if self.vars[id].ty.is_quantum() {
                         self.use_var(id, e.span);
                     }
-                    self.vars[id].ty
+                    let t = self.vars[id].ty;
+                    match t.opt() {
+                        Some(inner) if self.narrow.contains(&id) => {
+                            self.inferred.nonnull.insert((e.span.start, e.span.end));
+                            inner
+                        }
+                        _ => t,
+                    }
+                }
+                None if self.consts.contains_key(&(e.span.start, e.span.end)) => {
+                    let at = (e.span.start, e.span.end);
+                    let q = self.consts[&at].clone();
+                    let t = self.fns.get(&q).map_or(Ty::Error, |f| f.ret);
+                    self.inferred.consts.insert(at, q);
+                    t
                 }
                 None if constant(name).is_some() => Ty::Double,
                 None => {
@@ -1938,9 +3018,13 @@ impl Checker {
                     Ty::Error
                 }
             },
-            ExprKind::Call { name, args } => self.call(name, args, e.span),
+            ExprKind::Call { name, args } => {
+                self.ret_hint = hint;
+                self.call(name, args, e.span)
+            }
             ExprKind::Index { base, index } => {
                 let b = self.expr(base);
+                let b = self.used(base.span, b);
                 self.forbid_temp(base, b);
                 let i = self.expr(index);
                 self.expect_ty(index.span, Ty::Int, i);
@@ -1976,6 +3060,12 @@ impl Checker {
                 for _ in 0..dims.len() {
                     elem = elem.elem().unwrap_or(Ty::Error);
                 }
+                if self.is_class(elem) {
+                    let text = msg::no_default_class(elem.name());
+                    self.err(Code::BadArrayElement, e.span, text).help =
+                        Some(msg::help_no_default_class(elem.name()));
+                    return Ty::Error;
+                }
                 if !self.has_default(elem, 0) {
                     self.err(Code::BadArrayElement, e.span, msg::no_default(elem.name()))
                         .help = Some(msg::help_no_default());
@@ -1988,16 +3078,24 @@ impl Checker {
             ExprKind::Variant { ty, name, args } => self.variant(*ty, name, args, e.span, hint),
             ExprKind::Field { recv, name } => {
                 let t = self.expr(recv);
+                let t = self.used(recv.span, t);
                 self.field_ty(t, name)
             }
             ExprKind::Try { expr, op } => self.try_expr(expr, *op),
             ExprKind::Method { recv, name, args } => {
                 let t = self.expr(recv);
+                let t = self.used(recv.span, t);
                 if let Some(copied) = self.copy_method(t, name, args) {
                     return copied;
                 }
                 match t {
-                    Ty::Native(_) => return self.native_method(t, name, args, e.span),
+                    Ty::Native(_) => {
+                        let r = self.native_method(t, name, args, e.span);
+                        // New arrays of the stored elements, or a stored element.
+                        let fresh = matches!(name.name.as_str(), "toArray" | "keys" | "values");
+                        self.copied(e, r.elem().filter(|_| fresh).unwrap_or(r), r);
+                        return r;
+                    }
                     Ty::Struct(_) | Ty::Enum(_) => {
                         return self.user_method(t, recv.span, name, args, e.span)
                     }
@@ -2021,6 +3119,13 @@ impl Checker {
                 }
                 if t == Ty::String {
                     return self.string_method(name, args, e.span);
+                }
+                // What is wrong with the receiver is reported already.
+                if t == Ty::Error {
+                    for a in args {
+                        self.expr(a);
+                    }
+                    return Ty::Error;
                 }
                 if !args.is_empty() {
                     self.err(Code::Arity, e.span, msg::arity(&name.name, 0, args.len()));
@@ -2054,8 +3159,18 @@ impl Checker {
                 if self.param_op(expr.span, &[t]) {
                     return Ty::Error;
                 }
+                if matches!(ty, Ty::Struct(_) | Ty::Iface(_)) {
+                    if !self.generic_ok(*ty, e.span) || !self.may_be(e.span, t, *ty) {
+                        return Ty::Error;
+                    }
+                    return if t.opt().is_some() {
+                        Ty::opt_of(*ty)
+                    } else {
+                        *ty
+                    };
+                }
                 match (t, ty) {
-                    (_, Ty::Int | Ty::Double) if t.is_numeric() || t == Ty::Error => *ty,
+                    _ if ty.is_numeric() && (t.is_numeric() || t == Ty::Error) => *ty,
                     (Ty::Error, _) => Ty::Error,
                     _ if t.is_shot_time() => {
                         self.err(
@@ -2112,11 +3227,14 @@ impl Checker {
                             );
                         }
                         self.numeric(expr.span, t);
-                        if t == Ty::Double {
-                            Ty::Double
-                        } else {
-                            Ty::Int
+                        if let Some(&n) = self
+                            .ints
+                            .get(&(expr.span.start, expr.span.end))
+                            .filter(|_| self.modern)
+                        {
+                            self.ints.insert((e.span.start, e.span.end), -n);
                         }
+                        self.promoted(t, t)
                     }
                     UnOp::Not => {
                         self.expect_ty(expr.span, Ty::Boolean, t);
@@ -2124,14 +3242,24 @@ impl Checker {
                     }
                     UnOp::BitNot => {
                         self.expect_ty(expr.span, Ty::Int, t);
-                        Ty::Int
+                        if t.is_int() {
+                            self.promoted(t, t)
+                        } else {
+                            self.length_ty()
+                        }
                     }
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.expr(lhs);
                 let r = if matches!(op, BinOp::And | BinOp::Or) {
-                    self.short_circuit_rhs(*op, rhs)
+                    // The right side runs only if the left one did not decide.
+                    let known = self.narrow.clone();
+                    let (yes, no) = self.null_facts(lhs);
+                    self.narrow.extend(if *op == BinOp::And { yes } else { no });
+                    let r = self.short_circuit_rhs(*op, rhs);
+                    self.narrow = known;
+                    r
                 } else {
                     self.expr(rhs)
                 };
@@ -2142,14 +3270,14 @@ impl Checker {
                 // `+` with a `String` on either side concatenates any build-time value.
                 if *op == Add && (l == Ty::String || r == Ty::String) {
                     for (side, t) in [(lhs, l), (rhs, r)] {
-                        if !matches!(
-                            t,
-                            Ty::Int | Ty::Double | Ty::Boolean | Ty::String | Ty::Error
-                        ) {
+                        if !t.is_numeric() && !matches!(t, Ty::Boolean | Ty::String | Ty::Error) {
                             self.expect_ty(side.span, Ty::String, t);
                         }
                     }
                     return Ty::String;
+                }
+                if self.no_comparison(e.span, *op, l, r) {
+                    return Ty::Boolean;
                 }
                 match op {
                     Add | Sub | Mul | Div | Rem | Lt | Le | Gt | Ge => {
@@ -2157,10 +3285,8 @@ impl Checker {
                         self.numeric(rhs.span, r);
                         if matches!(op, Lt | Le | Gt | Ge) {
                             Ty::Boolean
-                        } else if l == Ty::Double || r == Ty::Double {
-                            Ty::Double
                         } else {
-                            Ty::Int
+                            self.promoted(l, r)
                         }
                     }
                     And | Or => {
@@ -2168,18 +3294,34 @@ impl Checker {
                         self.expect_ty(rhs.span, Ty::Boolean, r);
                         Ty::Boolean
                     }
+                    // Only `numbers::lower` makes these, after the check.
+                    In(..) | Same | NotSame => Ty::Error,
+                    // Both sides run, unlike with `&&` and `||`.
+                    BitAnd | BitOr | BitXor
+                        if self.modern && l == Ty::Boolean && r == Ty::Boolean =>
+                    {
+                        Ty::Boolean
+                    }
                     BitAnd | BitOr | BitXor | Shl | Shr | UShr => {
                         self.expect_ty(lhs.span, Ty::Int, l);
                         self.expect_ty(rhs.span, Ty::Int, r);
                         // One report per mistake: a wrong operand does not also mistype the result.
-                        if l == Ty::Int && r == Ty::Int {
-                            Ty::Int
+                        if l.is_int() && r.is_int() {
+                            let shift = matches!(op, Shl | Shr | UShr);
+                            self.promoted(l, if shift { l } else { r })
                         } else {
                             Ty::Error
                         }
                     }
                     Eq | Ne => {
-                        if matches!(l, Ty::Boolean | Ty::String) {
+                        if l == Ty::Boolean && r == Ty::Boolean {
+                            self.bits_beside_equality(e, lhs, rhs);
+                        }
+                        if self.references(l, r) {
+                            // The same object, or `null`.
+                        } else if self.modern && l == r && self.plain_enum(l) {
+                            // The same variant.
+                        } else if matches!(l, Ty::Boolean | Ty::String) {
                             self.expect_ty(rhs.span, l, r);
                         } else if r == Ty::String {
                             self.expect_ty(lhs.span, Ty::String, l);
@@ -2196,13 +3338,26 @@ impl Checker {
         }
     }
 
+    // `a == b & c` on `boolean`: `&`, `|` and `^` bind tighter than `==` here and looser in Java, so
+    // the same text would quietly mean something else. Parentheses are part of an operand's span.
+    fn bits_beside_equality(&mut self, e: &Expr, lhs: &Expr, rhs: &Expr) {
+        let bare = |x: &Expr| match &x.kind {
+            ExprKind::Binary { op, lhs: a, rhs: b } => {
+                let bits = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+                bits && x.span.start == a.span.start && x.span.end == b.span.end
+            }
+            _ => false,
+        };
+        if self.modern && (bare(lhs) || bare(rhs)) {
+            self.err(Code::TypeMismatch, e.span, msg::bits_beside_equality())
+                .help = Some(msg::help_bits_beside_equality());
+        }
+    }
+
     // The right operand of `&&`/`||` may be skipped at run time, like a one-armed `if`.
     // Arrays hold build-time classical values only (`Q0225`); reported once at the type.
     fn array_ty_ok(&mut self, t: Ty, span: Span) -> bool {
-        let mut e = t;
-        while let Some(inner) = e.elem() {
-            e = inner;
-        }
+        let e = t.innermost();
         if t.elem().is_some() && !e.is_element() {
             self.err(
                 Code::BadArrayElement,
@@ -2218,7 +3373,16 @@ impl Checker {
     // type without them; reported once at the type (`Q0230`).
     fn generic_ok(&mut self, t: Ty, span: Span) -> bool {
         let mut t = t;
-        while let Some(e) = t.elem() {
+        while let Some(e) = t.elem().or_else(|| t.opt()) {
+            let object = match e {
+                Ty::Struct(_) => self.is_class(e),
+                Ty::Native(_) => native::kind(e).is_some_and(|(b, _)| b != "Json"),
+                _ => matches!(e, Ty::Iface(_) | Ty::Array(_) | Ty::String | Ty::Error),
+            };
+            if t.opt().is_some() && !object {
+                self.err(Code::NullableUse, span, msg::bad_nullable(e.name()));
+                return false;
+            }
             t = e;
         }
         if let Some((base, args)) = native::kind(t) {
@@ -2236,8 +3400,9 @@ impl Checker {
                 );
                 return false;
             }
-            if base == "Map" && !native::key_ok(args[0]) {
-                self.err(Code::TypeArgs, span, msg::map_key(args[0].name()));
+            if base == "Map" && !self.key_ok(args[0]) {
+                let text = msg::map_key(args[0].name(), self.key_structs.is_some());
+                self.err(Code::TypeArgs, span, text);
                 return false;
             }
             return args.into_iter().all(|a| self.type_arg_ok(a, span));
@@ -2269,11 +3434,8 @@ impl Checker {
     }
 
     fn type_arg_ok(&mut self, a: Ty, span: Span) -> bool {
-        let mut inner = a;
-        while let Some(e) = inner.elem() {
-            inner = e;
-        }
-        if !inner.is_element() {
+        let inner = a.innermost();
+        if !inner.is_element() || a == Ty::null() {
             self.err(Code::TypeArgs, span, msg::bad_type_arg(a.name()));
             return false;
         }
@@ -2296,6 +3458,32 @@ impl Checker {
         let (base, args) = t.generic_args()?;
         let params = self.gparams.get(&base)?;
         Some((base, params.iter().copied().zip(args).collect()))
+    }
+
+    // Whether `k` can be a `Map` key: a value that compares by value, an enum without payloads or a
+    // struct of them.
+    fn key_ok(&self, k: Ty) -> bool {
+        let Some(structs) = &self.key_structs else {
+            return native::key_ok(k);
+        };
+        let mut seen = HashSet::new();
+        let mut stack = vec![k];
+        while let Some(t) = stack.pop() {
+            if native::key_ok(t) || !seen.insert(t) {
+                continue;
+            }
+            // `Pair<int, Pair<...>>` of a wrong recursive type would grow forever.
+            if t.size() > 64 {
+                return false;
+            }
+            let (base, args) = t.generic_args().unwrap_or((t, Vec::new()));
+            let Some((params, fields)) = structs.get(&base) else {
+                return false;
+            };
+            let map: HashMap<Ty, Ty> = params.iter().copied().zip(args).collect();
+            stack.extend(fields.iter().map(|f| f.subst(&|p| map.get(&p).copied())));
+        }
+        true
     }
 
     // Field types of a struct (or struct instance) in declaration order.
@@ -2323,6 +3511,12 @@ impl Checker {
     }
 
     // Variants of an enum (or enum instance): (name, payload types).
+    // An enum none of whose variants holds values.
+    fn plain_enum(&self, t: Ty) -> bool {
+        let variants = self.variants_of(t);
+        variants.is_some_and(|v| v.iter().all(|(_, tys)| tys.is_empty()))
+    }
+
     fn variants_of(&self, t: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
         if let Some(vs) = self.enums.get(&t) {
             return Some(vs.clone());
@@ -2350,6 +3544,7 @@ impl Checker {
         args: &[Expr],
         span: Span,
         hint: Option<Ty>,
+        variant: Option<&str>,
     ) -> Ty {
         let params = self.gparams.get(&base).cloned().unwrap_or_default();
         let mut map = HashMap::new();
@@ -2379,8 +3574,24 @@ impl Checker {
         let targs: Option<Vec<Ty>> = params.iter().map(|p| map.get(p).copied()).collect();
         let Some(targs) = targs else {
             if !found.contains(&Ty::Error) {
+                // What the values gave, and an example for the rest.
+                let named: Vec<&str> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        map.get(p)
+                            .map_or(msg::example_arg(base.name(), i), |t| t.name())
+                    })
+                    .collect();
+                let ty = format!("{}<{}>", base.name(), named.join(", "));
+                let call = if args.is_empty() { "()" } else { "(...)" };
+                let example = match variant {
+                    Some(v) if args.is_empty() => format!("{ty}.{v}"),
+                    Some(v) => format!("{ty}.{v}{call}"),
+                    None => format!("new {ty}{call}"),
+                };
                 self.err(Code::TypeArgs, span, msg::cannot_infer(base.name()))
-                    .help = Some(msg::help_cannot_infer(base.name()));
+                    .help = Some(msg::help_cannot_infer(&example));
             }
             return Ty::Error;
         };
@@ -2418,7 +3629,7 @@ impl Checker {
             return Ty::Error;
         };
         if generic {
-            return self.infer(ty, &fields, args, span, hint);
+            return self.infer(ty, &fields, args, span, hint, None);
         }
         for (a, want) in args.iter().zip(fields) {
             let found = self.expr_hint(a, want);
@@ -2486,7 +3697,19 @@ impl Checker {
                 return;
             }
         };
+        self.replaces(elem, op, span);
         self.store(elem, op, v, value);
+    }
+
+    // `place = v` for a value struct: `copies` needs to know the place's type.
+    fn replaces(&mut self, slot: Ty, op: Option<BinOp>, span: Span) {
+        if op.is_none()
+            && features::classes()
+            && (matches!(slot, Ty::Param(_)) || self.is_value(slot))
+        {
+            let stores = &mut self.inferred.copies.stores;
+            stores.insert((span.start, span.end), slot);
+        }
     }
 
     // The type `p.f` has, or `Q0226`.
@@ -2542,7 +3765,7 @@ impl Checker {
             return Ty::Error;
         }
         if generic {
-            return self.infer(ty, &tys, args, span, hint);
+            return self.infer(ty, &tys, args, span, hint, Some(&name.name));
         }
         for (a, want) in args.iter().zip(tys) {
             let found = self.expr_hint(a, want);
@@ -2609,11 +3832,45 @@ impl Checker {
 
     // Arms run like the branches of an `if`/`else if` chain: qubit states merge the same way,
     // and the statement diverges only if it is exhaustive and every arm diverges.
+    // A pattern that is the name of a constant which may equal a value of type `t`. Its value is
+    // not known yet: `constants::inline` finds the arms it makes unreachable.
+    fn constant_pattern(&mut self, p: &Pattern, t: Ty) -> bool {
+        let at = (p.span.start, p.span.end);
+        let (true, Some(name)) = (self.modern, p.as_name()) else {
+            return false;
+        };
+        if self.lookup(&name.name).is_some() {
+            return false;
+        }
+        let Some(q) = self.consts.get(&at).cloned() else {
+            return false;
+        };
+        let of = self.fns.get(&q).map_or(Ty::Error, |f| f.ret);
+        // As in Java, an `int` constant may stand for a `byte`, and a `long` one not for an `int`.
+        let fits = match t {
+            Ty::I32 | Ty::I16 | Ty::I8 => of.is_int() && of != Ty::Int,
+            Ty::Int => of.is_int(),
+            Ty::Error => true,
+            _ => of == t,
+        };
+        if fits {
+            self.inferred.consts.insert(at, q);
+        }
+        fits
+    }
+
     fn match_stmt(&mut self, scrutinee: &Expr, arms: &[Arm], span: Span) -> bool {
         let t = self.expr(scrutinee);
         let kind_ok = matches!(
             t,
-            Ty::Enum(_) | Ty::Int | Ty::String | Ty::Boolean | Ty::Error
+            Ty::Enum(_)
+                | Ty::Int
+                | Ty::I32
+                | Ty::I16
+                | Ty::I8
+                | Ty::String
+                | Ty::Boolean
+                | Ty::Error
         );
         if !kind_ok {
             self.err(
@@ -2634,89 +3891,115 @@ impl Checker {
         // States after each arm that falls through.
         let mut ends: Vec<Vec<State>> = Vec::new();
         let mut first_end: Option<Vec<State>> = None;
+        // Each arm starts from what was known not to be `null` before the `match`; after it, only
+        // what every arm that falls through knows is known.
+        let known = self.narrow.clone();
+        let mut after: Option<HashSet<usize>> = None;
         for arm in arms {
-            let p = &arm.pat;
-            let unreachable = wild;
             let mut binds: Vec<(&Ident, Ty)> = Vec::new();
-            let mut fits = kind_ok && t != Ty::Error;
-            let dup = match &p.kind {
-                PatKind::Wild => {
-                    wild = true;
-                    false
-                }
-                PatKind::Int(n) if matches!(t, Ty::Int | Ty::Error) => !ints.insert(*n),
-                PatKind::Bool(b) if matches!(t, Ty::Boolean | Ty::Error) => {
-                    std::mem::replace(&mut bools[usize::from(*b)], true)
-                }
-                PatKind::Str(pieces) if matches!(t, Ty::String | Ty::Error) => {
-                    if pieces.contains(&FmtPiece::Hole) {
-                        self.err(Code::StringNotAllowed, p.span, msg::string_not_allowed());
+            let several = matches!(arm.pat.kind, PatKind::Or(_));
+            for p in arm.pat.choices() {
+                let unreachable = wild;
+                let mut fits = kind_ok && t != Ty::Error;
+                let dup = match &p.kind {
+                    PatKind::Wild => {
+                        wild = true;
                         false
-                    } else {
-                        !texts.insert(format!("{pieces:?}"))
                     }
-                }
-                PatKind::Variant {
-                    qual,
-                    name,
-                    binds: names,
-                } if matches!(t, Ty::Enum(_)) => {
-                    let qual_ok = qual.as_ref().is_none_or(|q| q.name == enum_name);
-                    match variants.iter().position(|(n, _)| *n == name.name) {
-                        Some(tag) if qual_ok => {
-                            let tys = &variants[tag].1;
-                            if tys.len() != names.len() {
-                                self.err(
-                                    Code::BadPattern,
-                                    p.span,
-                                    msg::pattern_arity(&name.name, tys.len(), names.len()),
-                                );
-                            }
-                            for (i, b) in names.iter().enumerate() {
-                                binds.push((b, tys.get(i).copied().unwrap_or(Ty::Error)));
-                            }
-                            std::mem::replace(&mut covered[tag], true)
-                        }
-                        Some(_) => {
-                            self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
-                            fits = false;
+                    PatKind::Int(n) if t.is_int() || t == Ty::Error => !ints.insert(*n),
+                    PatKind::Bool(b) if matches!(t, Ty::Boolean | Ty::Error) => {
+                        std::mem::replace(&mut bools[usize::from(*b)], true)
+                    }
+                    PatKind::Str(pieces) if matches!(t, Ty::String | Ty::Error) => {
+                        if pieces.contains(&FmtPiece::Hole) {
+                            self.err(Code::StringNotAllowed, p.span, msg::string_not_allowed());
                             false
+                        } else {
+                            !texts.insert(format!("{pieces:?}"))
                         }
-                        None => {
-                            if qual_ok {
-                                self.err(
-                                    Code::BadPattern,
-                                    name.span,
-                                    msg::unknown_variant(&name.name, t.name()),
-                                );
-                            } else {
+                    }
+                    PatKind::Variant {
+                        qual,
+                        name,
+                        binds: names,
+                    } if matches!(t, Ty::Enum(_)) => {
+                        let qual_ok = qual.as_ref().is_none_or(|q| q.name == enum_name);
+                        match variants.iter().position(|(n, _)| *n == name.name) {
+                            Some(tag) if qual_ok => {
+                                let tys = &variants[tag].1;
+                                if tys.len() != names.len() {
+                                    self.err(
+                                        Code::BadPattern,
+                                        p.span,
+                                        msg::pattern_arity(&name.name, tys.len(), names.len()),
+                                    );
+                                }
+                                for (i, b) in names.iter().enumerate() {
+                                    binds.push((b, tys.get(i).copied().unwrap_or(Ty::Error)));
+                                }
+                                std::mem::replace(&mut covered[tag], true)
+                            }
+                            Some(_) => {
                                 self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
+                                fits = false;
+                                false
                             }
-                            fits = false;
-                            false
+                            None => {
+                                if qual_ok {
+                                    self.err(
+                                        Code::BadPattern,
+                                        name.span,
+                                        msg::unknown_variant(&name.name, t.name()),
+                                    );
+                                } else {
+                                    self.err(
+                                        Code::BadPattern,
+                                        p.span,
+                                        msg::pattern_mismatch(t.name()),
+                                    );
+                                }
+                                fits = false;
+                                false
+                            }
                         }
                     }
-                }
-                PatKind::Variant { binds: names, .. } => {
-                    if fits {
-                        self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
+                    PatKind::Variant { .. } if self.constant_pattern(p, t) => false,
+                    PatKind::Variant { binds: names, .. } => {
+                        if fits {
+                            let named = p.as_name().filter(|_| self.modern).map(|n| n.name.clone());
+                            let help = named.map(|n| match self.lookup(&n) {
+                                Some(_) => msg::help_pattern_variable(&n),
+                                None => msg::help_pattern_constant(&n),
+                            });
+                            let d =
+                                self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
+                            d.help = help.or(d.help.take());
+                        }
+                        for b in names {
+                            binds.push((b, Ty::Error));
+                        }
+                        fits = false;
+                        false
                     }
-                    for b in names {
-                        binds.push((b, Ty::Error));
+                    _ => {
+                        if fits {
+                            self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
+                        }
+                        fits = false;
+                        false
                     }
-                    fits = false;
-                    false
+                };
+                if fits && (unreachable || dup) {
+                    self.err(Code::BadPattern, p.span, msg::unreachable_arm());
                 }
-                _ => {
-                    if fits {
-                        self.err(Code::BadPattern, p.span, msg::pattern_mismatch(t.name()));
-                    }
-                    fits = false;
-                    false
+                if let (true, Some(b)) = (several, binds.iter().find(|(b, _)| b.name != "_")) {
+                    self.err(
+                        Code::BadPattern,
+                        b.0.span,
+                        msg::binding_in_choice(&b.0.name),
+                    );
+                    binds.clear();
                 }
-            };
-            if fits && (unreachable || dup) {
-                self.err(Code::BadPattern, p.span, msg::unreachable_arm());
             }
             self.restore(&before);
             self.scopes.push(Vec::new());
@@ -2741,9 +4024,17 @@ impl Checker {
             if first_end.is_none() {
                 first_end = Some(end.clone());
             }
+            let learned = std::mem::replace(&mut self.narrow, known.clone());
             if !diverges {
                 ends.push(end);
+                match &mut after {
+                    Some(all) => all.retain(|id| learned.contains(id)),
+                    None => after = Some(learned),
+                }
             }
+        }
+        if let Some(after) = after {
+            self.narrow = after;
         }
         let missing: Vec<String> = match t {
             _ if wild => Vec::new(),
@@ -2758,7 +4049,7 @@ impl Checker {
                 .filter(|b| !bools[usize::from(*b)])
                 .map(|b| format!("`{b}`"))
                 .collect(),
-            Ty::Int | Ty::String => vec!["`_`".to_string()],
+            Ty::Int | Ty::I32 | Ty::I16 | Ty::I8 | Ty::String => vec!["`_`".to_string()],
             _ => Vec::new(),
         };
         let exhaustive = missing.is_empty();
@@ -2816,6 +4107,7 @@ impl Checker {
         span: Span,
     ) {
         let b = self.expr(base);
+        let b = self.used(base.span, b);
         self.hint = self.field_named(b, &name.name);
         let v = self.expr(value);
         self.hint = None;
@@ -2830,6 +4122,15 @@ impl Checker {
             return;
         }
         let ft = self.field_ty(b, name);
+        if self.modern && self.is_copy(base) {
+            self.err(Code::StoreToCopy, span, msg::store_to_copy(b.name()))
+                .help = Some(msg::help_store_to_copy());
+        }
+        if self.modern {
+            let slot = numbers::key(&numbers::slot_marker(name));
+            self.inferred.numbers.exprs.insert(slot, ft);
+        }
+        self.replaces(ft, op, span);
         self.store(ft, op, v, value);
     }
 
@@ -2842,9 +4143,14 @@ impl Checker {
             None => v,
             Some(_) if v == Ty::Error || elem == Ty::Error => Ty::Error,
             Some(BinOp::Add) if elem == Ty::String => Ty::String,
+            Some(BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+                if self.modern && elem == Ty::Boolean =>
+            {
+                v
+            }
             Some(op) if op.is_bitwise() => {
                 self.expect_ty(value.span, Ty::Int, v);
-                if elem != Ty::Int {
+                if !elem.is_int() {
                     self.err(
                         Code::TypeMismatch,
                         value.span,
@@ -2854,11 +4160,11 @@ impl Checker {
                 return;
             }
             Some(_) if elem.is_numeric() && v.is_numeric() => {
-                if elem == Ty::Double || v == Ty::Double {
-                    Ty::Double
-                } else {
-                    Ty::Int
+                let t = self.promoted(elem, v);
+                if self.narrows(elem, t) {
+                    return;
                 }
+                t
             }
             Some(_) => {
                 self.err(
@@ -2896,8 +4202,12 @@ impl Checker {
                     from_hint = true;
                 }
                 None => {
+                    let named: Vec<&str> = (0..native::arity(base))
+                        .map(|i| msg::example_arg(base, i))
+                        .collect();
+                    let example = format!("new {base}<{}>()", named.join(", "));
                     self.err(Code::TypeArgs, span, msg::cannot_infer(base)).help =
-                        Some(msg::help_cannot_infer(base));
+                        Some(msg::help_cannot_infer(&example));
                     for a in args {
                         self.expr(a);
                     }
@@ -2962,9 +4272,11 @@ impl Checker {
             }
             return Ty::Error;
         };
+        let mut long = false;
         for (a, want) in args.iter().zip(params) {
             let found = self.expr_hint(a, want);
             self.expect_ty(a.span, want, found);
+            long |= found == Ty::Int;
         }
         if mutates && !self.bit_ifs.is_empty() {
             self.err(
@@ -2989,25 +4301,41 @@ impl Checker {
                 return Ty::Error;
             }
         }
+        // Lengths, and random numbers below an `int`, are `int`.
+        if self.modern && (name.name == "size" || name.name == "nextInt" && !long) {
+            return Ty::I32;
+        }
         ret
     }
 
     // `s.substring(0, 3)` and the other methods of `String` (src/lang/pure.rs).
     fn string_method(&mut self, name: &Ident, args: &[Expr], span: Span) -> Ty {
+        // In the 2026 edition `tryParseInt` gives an `int` or an error, and never a `long`.
+        if self.modern && matches!(name.name.as_str(), "tryParseInt" | "try_parse_int") {
+            if name.name == "try_parse_int" {
+                self.deprecated(name, "tryParseInt", None);
+            }
+            let mut id = name.clone();
+            id.name = pure::TRY_PARSE_I32.to_string();
+            let at = (name.span.start, name.span.end);
+            self.inferred.renames.insert(at, id.name.clone());
+            return self.string_method(&id, args, span);
+        }
         if pure::string_method(&name.name).is_none() {
             if let Some(new) = names::canonical("String", &name.name) {
                 let id = self.deprecated(name, new, None);
                 return self.string_method(&id, args, span);
             }
         }
-        let sig = pure::string_method(&name.name);
+        let known = self.modern || !pure::modern_method(&name.name);
+        let sig = pure::string_method(&name.name).filter(|_| known);
         let Some((_, params, ret)) = sig.clone().filter(|(_, p, _)| p.len() == args.len()) else {
             match sig {
                 Some((_, params, _)) => {
                     self.err(
                         Code::Arity,
                         span,
-                        msg::arity(&name.name, params.len(), args.len()),
+                        msg::arity(pure::shown_method(&name.name), params.len(), args.len()),
                     );
                 }
                 None => {
@@ -3036,10 +4364,13 @@ impl Checker {
                 self.err(
                     Code::BadTry,
                     name.span,
-                    msg::try_parse_needs_result(&name.name),
+                    msg::try_parse_needs_result(pure::shown_method(&name.name)),
                 );
                 return Ty::Error;
             }
+        }
+        if self.modern && matches!(name.name.as_str(), "length" | "indexOf" | "parseInt") {
+            return Ty::I32;
         }
         ret
     }
@@ -3077,11 +4408,26 @@ impl Checker {
     // `v.m(args)` on a struct or enum: a call of its method function `Type.m` with `v` first.
     fn user_method(&mut self, t: Ty, at: Span, name: &Ident, args: &[Expr], span: Span) -> Ty {
         let base = t.generic_args().map_or(t, |(b, _)| b);
-        let fname = format!("{}.{}", base.name(), name.name);
+        // `super.m()`: the parser's name cannot be written in a program.
+        let above = name.name.strip_prefix("super.");
+        let own = format!("{}.{}", base.name(), name.name);
+        let fname = match above {
+            Some(m) => {
+                let parent = self.above.get(&base).and_then(|a| a.first().copied());
+                parent.and_then(|p| self.method_fn(p, m))
+            }
+            None => self.method_fn(base, &name.name),
+        }
+        .unwrap_or(own);
         if !self.fns.contains_key(&fname) && self.prelude.contains(&base) {
             if let Some(new) = names::canonical(base.name(), &name.name) {
                 let id = self.deprecated(name, new, None);
                 return self.user_method(t, at, &id, args, span);
+            }
+        }
+        if !self.fns.contains_key(&fname) {
+            if let Some(ret) = self.default_method(t, at, name, args, span) {
+                return ret;
             }
         }
         let Some(sig) = self.fns.get(&fname) else {
@@ -3095,17 +4441,57 @@ impl Checker {
             }
             return Ty::Error;
         };
-        let call = Callee {
+        let mut call = Callee {
             params: sig.params.clone(),
             ret: sig.ret,
             tparams: sig.tparams.clone(),
             bounds: sig.bounds.clone(),
             uncond: self.unconditional.get(&fname).cloned(),
         };
-        self.inferred
-            .methods
-            .insert(key(span), MethodCall::Static(fname.clone()));
+        let how = if above.is_none() && self.replaced(base, &name.name) {
+            // The object's own class decides: any method of that name may run.
+            let fns = self.method_fns.get(&name.name).into_iter().flatten();
+            call.uncond = fns
+                .filter_map(|f| self.unconditional.get(f).cloned())
+                .next();
+            MethodCall::Dynamic
+        } else {
+            MethodCall::Static(fname.clone())
+        };
+        self.inferred.methods.insert(key(span), how);
         self.call_sig(&fname, name, call, Some((t, at)), args, span)
+    }
+
+    // `v.m(args)` where the type of `v` takes `m` from an interface; `None` if it does not.
+    fn default_method(
+        &mut self,
+        t: Ty,
+        at: Span,
+        name: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        let base = base_of(t);
+        let above = name.name.strip_prefix("super.");
+        let (of, m) = match above {
+            Some(m) => (self.above.get(&base)?.first().copied()?, m),
+            None => (base, name.name.as_str()),
+        };
+        let found = self.defaults.get(of, m)?.clone();
+        let map = self.inst(t).map_or(HashMap::new(), |(_, map)| map);
+        let iface = found.iface.subst(&|p| map.get(&p).copied());
+        let how = if above.is_none() && self.replaced(base, m) {
+            MethodCall::Dynamic
+        } else {
+            MethodCall::Static(found.func)
+        };
+        let mut id = name.clone();
+        id.name = m.to_string();
+        let ret = self.iface_method(t, iface, at, &id, args, span, how);
+        let mut tys = vec![if above.is_some() { of } else { t }];
+        tys.extend(iface.generic_args().map_or(Vec::new(), |(_, a)| a));
+        self.inferred.calls.insert(key(span), tys);
+        Some(ret)
     }
 
     // `v.m(args)` on an interface value or a value of a type parameter bounded by `iface`.
@@ -3165,8 +4551,12 @@ impl Checker {
                 self.deprecated(name, &short, Some(new));
             }
         }
-        let Some(sig) = self.fns.get(n) else {
-            self.err(Code::UnknownFn, name.span, msg::unknown_fn(n));
+        let known = !self.constant_fns.contains(n);
+        let Some(sig) = self.fns.get(n).filter(|_| known) else {
+            let d = self.err(Code::UnknownFn, name.span, msg::unknown_fn(n));
+            if let Some(help) = msg::help_missing_gate(n) {
+                d.help = Some(help);
+            }
             for a in args {
                 self.expr(a);
             }
@@ -3203,6 +4593,8 @@ impl Checker {
         // Generic calls: type parameters bound from the arguments, then their types checked.
         let mut map = HashMap::new();
         let mut deferred = Vec::new();
+        let ret_hint = self.ret_hint.take();
+        let mut later = Vec::new();
         if let Some(&cond) = self.bit_ifs.last() {
             if let Some((at, why)) = uncond {
                 let d = self.err(Code::ConditionalCall, span, msg::conditional_call(n));
@@ -3218,7 +4610,7 @@ impl Checker {
         let skip = usize::from(recv.is_some());
         if let (Some((t, at)), Some(&(want, _))) = (recv, params.first()) {
             if want.has_param() {
-                unify(want, t, &mut map);
+                unify(want, self.seen_as(t, want), &mut map);
                 deferred.push((at, want, t));
             } else {
                 self.expect_ty(at, want, t);
@@ -3234,9 +4626,11 @@ impl Checker {
                 .enumerate()
             {
                 if !want.is_quantum() {
-                    if want.has_param() {
+                    if want.has_param() && matches!(a.kind, ExprKind::Lambda { .. }) {
+                        later.push((a, want));
+                    } else if want.has_param() {
                         let t = self.expr(a);
-                        unify(want, t, &mut map);
+                        unify(want, self.seen_as(t, want), &mut map);
                         deferred.push((a.span, want, t));
                     } else {
                         let t = self.expr_hint(a, want);
@@ -3265,6 +4659,55 @@ impl Checker {
                 } else {
                     self.borrow(a, want);
                 }
+            }
+        }
+        // A lambda takes its types from the other arguments and the expected result.
+        if !later.is_empty() {
+            if let Some(t) = ret_hint {
+                let mut more = HashMap::new();
+                unify(ret, t, &mut more);
+                for (p, t) in more {
+                    map.entry(p).or_insert(t);
+                }
+            }
+            // Whether `t` waits for a type parameter of the callee. The types that take their
+            // place may mention the caller's own parameters, even one of the same name.
+            let open = |t: Ty, map: &HashMap<Ty, Ty>| {
+                let mut unknown = tparams.iter().filter(|p| !map.contains_key(*p));
+                unknown.any(|p| mentions(t, *p))
+            };
+            for (a, want) in later {
+                let methods = self.open_methods(want).unwrap_or_default();
+                if let ([m], true) = (&methods[..], open(want, &map)) {
+                    let mut errors = Vec::new();
+                    // `var ds = map(xs, x -> x * 2)`: what its body comes to.
+                    if open(m.ret, &map) && !m.params.iter().any(|(t, _)| open(*t, &map)) {
+                        let known = |t: Ty| t.subst(&|p| map.get(&p).copied());
+                        let params = m.params.iter().map(|(t, _)| known(*t)).collect();
+                        let (made, wrong) = self.lambda_result(a, known(want), params);
+                        errors = wrong;
+                        if let Some(t) = made {
+                            unify(m.ret, self.seen_as(t, m.ret), &mut map);
+                        }
+                    }
+                    // `x -> new Body(1)` says it even where the type of `x` is not known.
+                    if open(m.ret, &map) {
+                        if let Some(made) = made_by(a).filter(|t| !self.gparams.contains_key(t)) {
+                            unify(m.ret, made, &mut map);
+                        }
+                    }
+                    if open(m.ret, &map) && !errors.is_empty() {
+                        self.errors.extend(errors);
+                        continue;
+                    }
+                }
+                if open(want, &map) {
+                    self.err(Code::BadLambda, a.span, msg::lambda_unknown());
+                    continue;
+                }
+                let want = want.subst(&|p| map.get(&p).copied());
+                let t = self.expr_hint(a, want);
+                self.expect_ty(a.span, want, t);
             }
         }
         self.release(mark);
@@ -3355,6 +4798,7 @@ impl Checker {
             "len" => {
                 if self.arity(name, args, 1, span) {
                     let t = self.expr(&args[0]);
+                    let t = self.used(args[0].span, t);
                     self.forbid_temp(&args[0], t);
                     let list = native::kind(t).is_some_and(|(k, _)| k == "List");
                     // `for x in xs` reads `len(#it)` of a hidden variable (`parser::for_stmt`).
@@ -3379,7 +4823,7 @@ impl Checker {
                         );
                     }
                 }
-                Ty::Int
+                self.length_ty()
             }
             "println" => {
                 self.forbid_in_bit_if(span, "println");
@@ -3410,6 +4854,10 @@ impl Checker {
                     if !matches!(
                         t,
                         Ty::Int
+                            | Ty::I32
+                            | Ty::I16
+                            | Ty::I8
+                            | Ty::F32
                             | Ty::Double
                             | Ty::Boolean
                             | Ty::String

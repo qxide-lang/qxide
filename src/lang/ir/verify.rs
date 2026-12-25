@@ -155,7 +155,7 @@ impl Checker<'_> {
     fn numeric_op(op: BinOp) -> bool {
         matches!(
             op,
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::In(..)
         )
     }
 
@@ -194,9 +194,28 @@ impl Checker<'_> {
                 self.want(*src, IrTy::I64)?;
                 self.want(*dst, IrTy::F64)?;
             }
+            Inst::Null { dst } | Inst::NonNull { src: dst, .. } => {
+                if !matches!(self.ty(*dst)?, IrTy::Opt(_)) {
+                    return Err(format!("%{dst} is not nullable"));
+                }
+            }
+            Inst::Same { dst, .. } => self.want(*dst, IrTy::Bool)?,
+            // A reference where `null` could stand.
+            Inst::As { dst, src, .. } => {
+                self.ty(*src)?;
+                if !matches!(self.ty(*dst)?, IrTy::Opt(_)) {
+                    return Err(format!("%{dst} is not nullable"));
+                }
+            }
+            // An object as one of a class above it.
+            Inst::Upcast { dst, src }
+                if matches!(self.ty(*src)?, IrTy::Struct(_))
+                    && matches!(self.ty(*dst)?, IrTy::Struct(_)) => {}
+            Inst::Upcast { dst, .. } if matches!(self.ty(*dst)?, IrTy::Opt(_)) => {}
             Inst::Upcast { dst, src } => {
-                if !matches!(self.ty(*src)?, IrTy::Struct(_) | IrTy::Enum(_)) {
-                    return Err(format!("%{src} is not a struct or enum"));
+                let from = self.ty(*src)?;
+                if !matches!(from, IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Iface(_)) {
+                    return Err(format!("%{src} is not a struct, enum or interface"));
                 }
                 if !matches!(self.ty(*dst)?, IrTy::Iface(_)) {
                     return Err(format!("%{dst} is not an interface"));
@@ -242,8 +261,8 @@ impl Checker<'_> {
                 self.want(*a, IrTy::Bool)?;
                 self.want(*b, IrTy::Bool)?;
                 self.want(*dst, IrTy::Bool)?;
-                if !matches!(op, BinOp::Eq | BinOp::Ne) {
-                    return Err("boolean op other than == or !=".into());
+                if !BinOp::on_booleans(*op) {
+                    return Err("boolean op other than ==, !=, &, | or ^".into());
                 }
             }
             Inst::StrOp { a, b, .. } => {
@@ -431,6 +450,7 @@ impl Checker<'_> {
                 }
                 self.want(*dst, callee.ret)?;
             }
+            Inst::Enter { .. } | Inst::Leave { .. } => return Err("a copied call".into()),
             Inst::IfBit { bit, then, els, .. } => {
                 self.want(*bit, IrTy::Bit)?;
                 self.block(*then)?;

@@ -88,27 +88,52 @@ pub struct Usage {
 }
 
 // Registers share their storage, so reading a variable or indexing `r[i]` copies no qubit list (B-09).
+//
+// `repr(u8)` fixes the layout (the tag byte, then the payload at its alignment), which native code
+// relies on to read values in place (src/lang/jit/layout.rs). The size is part of the step budget
+// (`array::elem_bytes`), so it must not change.
 #[derive(Debug, Clone)]
+#[repr(u8)]
 pub enum Value {
-    Int(i64),
-    Double(f64),
-    Bool(bool),
+    Int(i64) = value_tag::INT,
+    Double(f64) = value_tag::DOUBLE,
+    Bool(bool) = value_tag::BOOL,
     Str(Rc<str>),
     Bit(Bit),
     Bits(Rc<[Bit]>),
-    ShotView(Rc<[Bit]>, BitsFmt),
+    ShotView(BitsFmt, Rc<[Bit]>),
     Qubit(usize),
     QReg(Rc<[usize]>),
     // Shared and mutable, like a Java array reference (src/lang/array.rs).
-    Array(super::array::ArrayRef),
+    Array(super::array::ArrayRef) = value_tag::ARRAY,
     // Shared and mutable, like a Java object reference (src/lang/record.rs).
-    Struct(Rc<super::record::StructVal>),
+    Struct(Rc<super::record::StructVal>) = value_tag::STRUCT,
     // `List`, `Map` and `Random`: shared references (src/lang/native.rs).
-    Native(Rc<super::native::NativeVal>),
+    Native(Rc<super::native::NativeVal>) = value_tag::NATIVE,
     // Immutable: a variant tag and its payload (src/lang/record.rs).
-    Enum(Rc<super::record::EnumVal>),
-    Unit,
+    Enum(Rc<super::record::EnumVal>) = value_tag::ENUM,
+    Unit = value_tag::UNIT,
+    // An object of the traced heap (src/lang/heap), only in the frames of the `ir` engine.
+    Obj(super::heap::Ref) = value_tag::OBJ,
+    // A value struct inside an array of that heap, only there too.
+    Part(super::heap::Part),
 }
+
+/// The tag bytes native code compares with.
+pub mod value_tag {
+    pub const INT: u8 = 0;
+    pub const DOUBLE: u8 = 1;
+    pub const BOOL: u8 = 2;
+    pub const ARRAY: u8 = 32;
+    pub const STRUCT: u8 = 33;
+    pub const NATIVE: u8 = 34;
+    pub const ENUM: u8 = 35;
+    pub const UNIT: u8 = 36;
+    pub const OBJ: u8 = 37;
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Value>() == 24);
 
 enum Flow {
     Next,
@@ -205,16 +230,16 @@ pub fn elaborate_call(
     } else {
         args
     };
-    let ret = it.call_fn(&mut c, f, args, f.name.span)?;
+    let ret = it
+        .call_fn(&mut c, f, args, f.name.span)
+        .map_err(|d| it.m.stopped(d))?;
     Ok((it.m.finish(c), ret))
 }
 
 /// Method functions by (receiver type, method name): a method's first parameter is `this`.
 pub fn method_table(p: &Program) -> HashMap<(Ty, &str), &FnDecl> {
-    p.fns
-        .iter()
-        .filter_map(|f| Some(((f.params.first()?.ty, f.method.as_deref()?), f)))
-        .collect()
+    let table = p.dispatch();
+    table.into_iter().map(|(k, i)| (k, &p.fns[i])).collect()
 }
 
 /// The run-time type of a struct or enum value, which picks the method an interface call runs.
@@ -295,14 +320,19 @@ impl<'p> Interp<'p, '_> {
                 end,
                 body,
             } => self.for_stmt(c, f, var, start, end, body),
+            Stmt::Checked(b) => self.block(c, f, b),
             Stmt::While { cond, body, span } => self.while_stmt(c, f, cond, body, *span),
             Stmt::SetIndex {
                 base,
                 index,
                 op,
                 value,
+                index_first,
                 span,
-            } => self.set_index(c, f, base, index, *op, value, *span),
+            } => {
+                let first = *index_first;
+                self.set_index(c, f, (base, index, first), *op, value, *span)
+            }
             Stmt::SetField {
                 base,
                 name,
@@ -486,6 +516,20 @@ impl<'p> Interp<'p, '_> {
             ExprKind::Try { expr, .. } => self.try_expr(c, f, expr, e.span),
             // `values::lower` removes `inout` markers; an argument is its place.
             ExprKind::Inout { expr } => self.expr(c, f, expr),
+            ExprKind::Lambda { .. } => Err(machine::internal(e.span)),
+            ExprKind::Null => Ok(Value::Unit),
+            // `mono` makes calls of these.
+            ExprKind::Copy { .. } => Err(machine::internal(e.span)),
+            ExprKind::Is { expr, ty, bind } => {
+                let v = self.expr(c, f, expr)?;
+                let yes = self.m.layouts().is(&v, *ty);
+                if let Some(p) = bind {
+                    let scanned = f.set(&p.name, if yes { v } else { Value::Unit });
+                    self.m.charge(scanned, p.span)?;
+                }
+                Ok(Value::Bool(yes))
+            }
+            ExprKind::NonNull { expr } => machine::non_null(self.expr(c, f, expr)?, e.span),
         }
     }
 
@@ -549,8 +593,15 @@ impl<'p> Interp<'p, '_> {
     ) -> R<Flow> {
         let v = self.expr(c, f, scrutinee)?;
         for arm in arms {
-            self.m.charge(1, arm.pat.span)?;
-            if !self.pat_matches(&v, &arm.pat)? {
+            let mut found = false;
+            for p in arm.pat.choices() {
+                self.m.charge(1, p.span)?;
+                if self.pat_matches(&v, p)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
                 continue;
             }
             f.scopes.push(Vec::new());
@@ -688,14 +739,18 @@ impl<'p> Interp<'p, '_> {
         &mut self,
         c: &mut Circuit,
         f: &mut Frame<'p>,
-        base: &'p Expr,
-        index: &'p Expr,
+        (base, index, index_first): (&'p Expr, &'p Expr, bool),
         op: Option<BinOp>,
         value: &'p Expr,
         span: Span,
     ) -> R<Flow> {
         let a = self.expr(c, f, base)?;
         let i = self.int(c, f, index)?;
+        // `a[i] op= v` reads `a[i]` before it evaluates `v` (JLS 15.26.2). `v` calls nothing that
+        // could change the element (`compound::lower`), so only the error of the read shows.
+        if let (true, Value::Array(a)) = (index_first, &a) {
+            machine::checked_index(i, a.borrow().len(), span)?;
+        }
         let v = self.expr(c, f, value)?;
         self.m.set_index(a, i, op, v, span)?;
         Ok(Flow::Next)
@@ -761,7 +816,7 @@ impl<'p> Interp<'p, '_> {
         span: Span,
     ) -> R<Value> {
         let v = self.expr(c, f, expr)?;
-        machine::cast(*ty, v, span)
+        self.m.cast(*ty, v, span)
     }
 
     fn unary(
@@ -793,6 +848,9 @@ impl<'p> Interp<'p, '_> {
             _ => {}
         }
         let r = self.expr(c, f, rhs)?;
+        if matches!(op, BinOp::Same | BinOp::NotSame) {
+            return Ok(machine::same(*op, &l, &r));
+        }
         if matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)) {
             return self.m.str_binary(*op, l, r, span);
         }
