@@ -519,3 +519,17 @@ void main() { println(\"{} {} {} {}\", wrapped(), negative(), half(), wide()); p
         assert!(out.contains("Q0401"), "{body}: {out}");
     }
 }
+
+#[test]
+fn only_numbers_parse_as_double() {
+    let out = run("double read(String s) {
+    match s.tryParseDouble() { Ok(v) => { return v; } Err(e) => { return -777.0; } }
+}
+void main() {
+    String[] good = {\"1\", \"-1.5\", \"+2.5e3\", \" 1E-2 \", \".5\", \"5.\"}; double s = 0.0; for t in good { s += read(t); } println(\"{}\", s);
+    String[] bad = {\"inf\", \"-Infinity\", \"nan\", \"NaN\", \"\", \"-\", \"e5\", \"1e\", \"1.2.3\", \"0x10\", \"1_0\", \"1f\"}; int n = 0; for t in bad { if read(t) == -777.0 { n += 1; } } println(\"{} of {}\", n, len(bad));
+}");
+    assert!(out.contains("2505.01\\n12 of 12"), "{out}");
+    let out = run("void main() { println(\"{}\", \"inf\".parseDouble()); }");
+    assert!(out.contains("Q0419"), "{out}");
+}

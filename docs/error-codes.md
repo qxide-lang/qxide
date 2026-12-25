@@ -2312,7 +2312,7 @@ void main() {
 
 ## Q0419: text is not a valid number
 
-The `String` method `parseInt()` or `parseDouble()` was called on text that is not a valid number of that type. This is a runtime error raised while the program runs rather than by `qxide check`. Leading and trailing whitespace is ignored; `parseInt()` accepts an optional sign and decimal digits that fit in a 64-bit `int`, while `parseDouble()` also accepts a fraction and an exponent such as `2.5e3`. Because the language has no recoverable errors yet, the program stops when parsing fails, so check the text first (for example with `contains` or `length`) when it may not be a number.
+The `String` method `parseInt()` or `parseDouble()` was called on text that is not a valid number of that type. This is a runtime error raised while the program runs rather than by `qxide check`. Leading and trailing whitespace is ignored; `parseInt()` accepts an optional sign and decimal digits that fit in a 64-bit `int`, while `parseDouble()` also accepts a fraction and an exponent such as `2.5e3`. Words such as `inf` and `nan` are not numbers. Because the language has no recoverable errors yet, the program stops when parsing fails, so check the text first (for example with `contains` or `length`) when it may not be a number.
 
 Erroneous code example:
 

@@ -15,6 +15,10 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 - **Garbage collection in `ir` and `jit`**: These engines now keep objects, strings, collections and JSON values in a collected heap, so objects that refer to each other are freed. Output, errors and step counts are unchanged. With `--engine jit --no-budget`, `entities` takes 37 ms instead of 437 ms, `binarytrees` 61 ms instead of 272 ms and `strings` 140 ms instead of 218 ms. Peak memory drops to about a third for large JSON documents but rises up to 1.4 times in some small programs (`tick`: 18 MB instead of 13 MB). With `--engine ir`, the same benchmarks take 9 to 47 % less time than before. `--experimental old-heap` or `QXIDE_EXPERIMENTAL=old-heap` goes back to reference counting. The default engine, `ast`, still counts references. So far this has been tested on Windows x86-64 only.
 - **mimalloc in the `qxide` command**: The command allocates with mimalloc, which needs a C compiler when building from source. It adds about 0.7 ms to each start. Build with `--no-default-features --features cli` to leave it out. The library and the WebAssembly build do not use it.
 
+### Fixed
+
+- **`inf` and `nan` are not numbers**: `parseDouble()` and `tryParseDouble()` accepted `"inf"`, `"infinity"` and `"nan"`. They now take only a sign, digits, a fraction and an exponent, as documented, and report anything else as `Q0419` or `Err`.
+
 ### Removed
 
 - **`qxide fix --experimental value-semantics`**: The command added `.copy()` where two names shared an array, which could change what a program prints. `qxide fix` now only takes `--classes`.

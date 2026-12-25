@@ -92,6 +92,14 @@ pub fn string_method(name: &str) -> Option<(&'static str, Vec<Ty>, Ty)> {
         })
 }
 
+// The number in `s`: a sign, digits with an optional fraction, and an exponent. Rust also reads
+// `inf` and `nan`, which are not numbers here.
+fn parse_double(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let digits = |b: u8| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E');
+    s.bytes().all(digits).then(|| s.parse().ok()).flatten()
+}
+
 fn num(v: &HostValue, span: Span) -> R<f64> {
     match v {
         HostValue::Double(x) => Ok(*x),
@@ -539,9 +547,9 @@ impl Machine<'_> {
                 .map_err(|_| {
                     Diagnostic::new(Code::ParseNumber, span, msg::parse_number(&shown(s), "int"))
                 }),
-            "parseDouble" => match s.trim().parse::<f64>() {
-                Ok(v) => Ok(Made::Plain(Value::Double(v))),
-                Err(_) => Err(Diagnostic::new(
+            "parseDouble" => match parse_double(s) {
+                Some(v) => Ok(Made::Plain(Value::Double(v))),
+                None => Err(Diagnostic::new(
                     Code::ParseNumber,
                     span,
                     msg::parse_number(&shown(s), "double"),
@@ -552,7 +560,7 @@ impl Machine<'_> {
                 let (ok, parsed) = if name == "tryParseInt" {
                     (Ty::Int, s.trim().parse::<i64>().ok().map(Value::Int))
                 } else {
-                    (Ty::Double, s.trim().parse::<f64>().ok().map(Value::Double))
+                    (Ty::Double, parse_double(s).map(Value::Double))
                 };
                 let made = match parsed {
                     Some(v) => Ok(v),
