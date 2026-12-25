@@ -49,11 +49,23 @@ const ALL: [T; 9] = [
 
 // Each function has the variables `i0`..`i2`, `l0`.. and so on, an array and a `List` of vectors
 // and of nodes, and two maps. `f` calls nothing below it, so programs end.
-const HEAD: &str = "struct Vec { int x; double y; String s; Vec moved(int k) { this.x += k; return this; } void grow() { this.x = this.x * 3 + 1; this.y += 0.5; } int sum() { return this.x + this.s.length(); } }
+const HEAD: &str = "struct Vec implements Scored { int x; double y; String s; int score() { this.x ^= 5; return this.x & 1023; } <U> U keep(U u, int k) { this.x += k; return u; } Vec moved(int k) { this.x += k; return this; } void grow() { this.x = this.x * 3 + 1; this.y += 0.5; } int sum() { return this.x + this.s.length(); } }
 struct Box { Vec a; byte b; Node? n; Vec c; void turn() { Vec t = this.a; this.a = this.c; this.c = t; this.b += 1; } }
-interface Sized { int size(int k); }
+interface Scored { int score(); default int bump(int k) { return k + this.score(); } default int twice() { return this.bump(1) * 2 + this.bump(2); } default Pick later(int k) { return a -> this.bump(a) + k; } }
+interface Pick { int of(int a); default Pick then(Pick p) { return a -> p.of(this.of(a)); } }
+interface Sized extends Scored { int size(int k); default int score() { return this.size(3) & 255; } }
+enum Hue { Red, Green, Blue, Gray }
+struct Spot { Hue h; int n; }
+class Shelf<T> { T kept; <U> U swap(T t, U u) { this.kept = t; return u; } <U> Shelf<U> with(U u) { return new Shelf(u); } }
+final int LOW = 2; final int HIGH = LOW * 3; final String KEY = \"k\" + LOW;
+Hue hue(int i) { match i & 7 { 0 | LOW => { return Hue.Red; } 1 | 3 | HIGH => { return Hue.Green; } 4 => { return Hue.Blue; } _ => { return Hue.Gray; } } }
+int warm(Hue h) { match h { Red | Gray => { return 1; } Blue | Green => { return 2; } } }
+int text(String s) { match s { KEY | \"k1\" => { return 5; } \"\" => { return 6; } _ => { return s.length(); } } }
+int hues(int a, int b) { Map<Hue, int> m = new Map(); Map<Spot, Hue> at = new Map(); for q in 0..12 { Hue h = hue(a + q * b); m.put(h, m.getOrDefault(h, q) + a); at.put(new Spot(h, q % 3), hue(b)); if at.getOrDefault(new Spot(Hue.Red, 1), h) == h { a += 1; } } int s = 0; for h in m.keys() { s = s * 7 + m.getOrDefault(h, 0) + warm(h); } return s + at.size(); }
+int scored(Scored s) { return s.twice() + s.bump(4); }
+<T extends Scored> int bound(T t, int k) { return t.twice() ^ t.later(k).then(a -> a * 3).of(k); }
 class Node implements Sized { int id; Vec at; Node? next; List<Node> kids; Vec[] path; int size(int k) { return this.id + k + this.at.x; } void link(Node o) { this.next = o; this.kids.add(o); if this.kids.size() > 4 { this.kids.clear(); } } }
-class Leaf extends Node { Box box; int size(int k) { this.box.turn(); return super.size(k) * 2 + this.box.a.x; } }
+class Leaf extends Node { Box box; int bump(int k) { return super.bump(k) - this.box.c.score(); } int size(int k) { this.box.turn(); return super.size(k) * 2 + this.box.a.x; } }
 enum Tag { None, Num(int n), Pair(Vec v, Node n), Text(String s) }
 String cut(String s) { if s.length() > 24 { return s.substring(3, 11); } return s; }
 int at(int i, int n) { return (i & 2147483647) % n; }
@@ -156,7 +168,26 @@ impl Gen {
                     let (a, b) = (self.expr(t, d), self.expr(t, d));
                     format!("mi.getOrDefault({a} % 16, {b})")
                 }
-                _ => match self.rng.below(4) {
+                _ => match self.rng.below(10) {
+                    4 => format!("{}.twice()", self.place(T::Vec)),
+                    5 => {
+                        let of = [T::Vec, T::Node][self.rng.below(2)];
+                        format!("scored({})", self.expr(of, d))
+                    }
+                    6 => {
+                        let of = [T::Vec, T::Node][self.rng.below(2)];
+                        let (a, k) = (self.expr(of, d), self.expr(t, d));
+                        format!("bound({a}, {k})")
+                    }
+                    7 => {
+                        let (a, b) = (self.expr(t, d), self.expr(t, d));
+                        format!("hues({a}, {b})")
+                    }
+                    8 => format!("text({})", self.expr(T::Text, d)),
+                    9 => {
+                        let (v, a, k) = (self.place(T::Vec), self.expr(t, d), self.expr(t, d));
+                        format!("{v}.keep({a}, {k})")
+                    }
                     0 => format!("tagged({})", self.expr(T::Tag, d)),
                     1 => format!("{}.length()", self.expr(T::Text, d)),
                     2 => format!("(int) {}", self.expr(T::Real, 0)),
@@ -194,6 +225,11 @@ impl Gen {
                 }
                 2 => format!("({} == {})", self.expr(T::Node, 0), self.expr(T::Node, d)),
                 3 => format!("({} == {})", self.expr(T::Text, d), self.expr(T::Text, d)),
+                4 if self.rng.below(2) == 0 => {
+                    let (a, b) = (self.expr(T::Int, d), self.expr(T::Int, d));
+                    let op = self.pick(&["==", "!="]);
+                    format!("(hue({a}) {op} hue({b}))")
+                }
                 4 => format!("({} instanceof Leaf)", self.expr(T::Node, d)),
                 5 => format!("mn.containsKey({})", self.expr(T::Text, d)),
                 6 => format!("!{}", self.expr(t, d)),
@@ -220,6 +256,10 @@ impl Gen {
                 3 => {
                     let (v, i) = (self.place(t), self.expr(T::Int, d));
                     format!("{v}.moved({i})")
+                }
+                4 if self.rng.below(2) == 0 => {
+                    let (n, a) = (self.expr(T::Node, d), self.expr(t, d));
+                    format!("new Shelf({n}).with(1).swap(2, {a})")
                 }
                 4 => {
                     let (a, b) = (self.expr(T::Int, d), self.expr(T::Real, d));
