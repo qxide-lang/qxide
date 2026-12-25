@@ -580,3 +580,81 @@ fn the_first_edition_parses_64_bits_and_has_no_parse_long() {
         }
     });
 }
+
+#[test]
+fn booleans_have_bitwise_operators() {
+    // JLS 15.22.2: both sides run.
+    let src = "class Flags { boolean on; int n; boolean hit() { this.n += 1; return true; } }
+void main() {
+    boolean[] of = new boolean[]{false, true};
+    for a in of { for b in of { println(\"{} {} {} {}\", a & b, a | b, a ^ b, !a & b | a ^ b); } }
+    Flags f = new Flags(true, 0);
+    boolean r = of[0] & f.hit() | f.hit();
+    boolean s = of[0] && f.hit() || of[1] || f.hit();
+    println(\"{} {} {}\", r, s, f.n);
+    boolean v = true; v &= f.hit(); v ^= of[1]; v |= of[0];
+    f.on &= v; f.on |= f.hit(); f.on ^= of[0];
+    of[0] |= f.on; of[1] ^= true; of[1] &= f.hit();
+    println(\"{} {} {} {} {}\", v, f.on, of[0], of[1], f.n);
+    println(\"{} {}\", (of[0] == of[1]) & of[1], of[0] == (of[1] & of[0]));
+    int q = 0; for i in 0..1000 { boolean odd = i % 2 == 1; if odd ^ (i > 500) { q += 1; } if odd & i % 3 == 0 { q += 1000; } }
+    println(\"{}\", q);
+}";
+    let src = src.replace("odd & i % 3 == 0", "odd & (i % 3 == 0)");
+    let out = run(&src);
+    let want = r"false false false false\nfalse true true true\nfalse true true true\ntrue true false false\ntrue true 2\nfalse true true false 5\nfalse false\n";
+    assert!(out.contains(want), "{out}");
+    let q: i64 = (0..1000)
+        .map(|i| i64::from((i % 2 == 1) ^ (i > 500)) + 1000 * i64::from(i % 2 == 1 && i % 3 == 0))
+        .sum();
+    assert!(out.contains(&format!("{q}")), "{q}: {out}");
+}
+
+#[test]
+fn bitwise_booleans_are_checked() {
+    let reports = |body: &str| {
+        run(&format!(
+            "void main() {{ boolean a = true; boolean b = false; int n = 1; {body} }}"
+        ))
+    };
+    for body in [
+        "boolean c = a & n;",
+        "boolean c = a << b;",
+        "boolean c = ~a;",
+        "int c = a & b;",
+        "a &= n;",
+        "n &= a;",
+        "a <<= b;",
+        // Java reads `(a == b) & a`.
+        "boolean c = a == b & a;",
+        "boolean c = a & b != a;",
+        "boolean c = a ^ b == a | b;",
+    ] {
+        let out = reports(body);
+        assert!(out.contains("Q0204"), "{body}: {out}");
+    }
+    for body in [
+        "boolean c = a == (b & a);",
+        "boolean c = (a ^ b) != a;",
+        "boolean c = a & b && a | b;",
+        "boolean c = n == (n & 3);",
+    ] {
+        let out = reports(body);
+        assert!(!out.contains("error"), "{body}: {out}");
+    }
+    features::with_edition(false, || {
+        for body in ["boolean c = a & b;", "a |= b;"] {
+            let out = on(
+                Engine::Ast,
+                &format!("void main() {{ boolean a = true; boolean b = false; {body} }}"),
+            );
+            assert!(out.contains("Q0204"), "{body}: {out}");
+        }
+    });
+}
+
+#[test]
+fn a_constant_may_combine_booleans() {
+    let out = run("final boolean A = true; final boolean B = A & false | A ^ false; void main() { println(\"{}\", B); }");
+    assert!(out.contains("true"), "{out}");
+}

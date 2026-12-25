@@ -198,7 +198,7 @@ impl Gen {
                 5 => format!("mn.containsKey({})", self.expr(T::Text, d)),
                 6 => format!("!{}", self.expr(t, d)),
                 _ => {
-                    let op = self.pick(&["&&", "||"]);
+                    let op = self.pick(&["&&", "||", "&", "|", "^"]);
                     let (a, b) = (self.expr(t, d), self.expr(t, d));
                     format!("({a} {op} {b})")
                 }

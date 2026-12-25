@@ -160,7 +160,7 @@ void main() {
     println("{} {} {}", len(parts), "-".join(parts), parts[1] == "");
     println("{} {} {}", "|".join(s.chars()), "|".join(" 한 글\tx ".splitWhitespace()), "|".join("a\r\n\nb".lines()));
     println("{} {} {}", s.toUpperCase(), "ß".toUpperCase(), "가a가".replace("가", "bc"));
-    println("{} {} {}", "é".repeat(3), show("12".tryParseInt()), show("나".tryParseInt()));
+    println("{} {} {}", "é".repeat(3), show("12".tryParseLong()), show("나".tryParseLong()));
     println("{} {} {} {}", 1 + "a", "a" + 1.5, "a" + true, path.fileName("x/가.qx"));
     String[] none = new String[3]; none[1] = none[1] + "z"; none[2] += "가" + 1;
     println("[{}] [{}] [{}]", none[0], none[1], none[2]);

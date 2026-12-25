@@ -1448,3 +1448,11 @@ pub fn help_copy_only(back: Option<String>) -> String {
 pub fn help_copy_dropped() -> String {
     "a `struct` of the 2026 edition is a value; keep it in a variable and store it again, or declare it as a `class` to share it as in Java".into()
 }
+
+pub fn bits_beside_equality() -> String {
+    "`&`, `|` and `^` next to `==` or `!=` need parentheses on `boolean`".into()
+}
+
+pub fn help_bits_beside_equality() -> String {
+    "they bind tighter than `==` here and looser in Java; write `(a == b) & c` for what Java reads, or `a == (b & c)`".into()
+}

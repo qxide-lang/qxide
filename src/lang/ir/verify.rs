@@ -260,8 +260,8 @@ impl Checker<'_> {
                 self.want(*a, IrTy::Bool)?;
                 self.want(*b, IrTy::Bool)?;
                 self.want(*dst, IrTy::Bool)?;
-                if !matches!(op, BinOp::Eq | BinOp::Ne) {
-                    return Err("boolean op other than == or !=".into());
+                if !BinOp::on_booleans(*op) {
+                    return Err("boolean op other than ==, !=, &, | or ^".into());
                 }
             }
             Inst::StrOp { a, b, .. } => {

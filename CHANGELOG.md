@@ -10,6 +10,7 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 - **Statements that begin with `new`**: `new Point(1, 2).show();` is now a statement in both editions. It used to report `Q0108`.
 - **Warning where a copied struct makes a difference** (`Q0804`, 2026 edition): a `struct` is copied where Java would share the object. The check points out changes that only reach a copy, such as `Vec v = e.pos; v.x = 1;`. The program runs as before.
 - **`tryParseLong()`** (2026 edition): gives a `Result<long, String>`. `tryParseInt()` now gives a `Result<int, String>` there, with `Err` for a number that does not fit 32 bits; the first edition keeps its 64-bit result.
+- **`&`, `|` and `^` on `boolean`** (2026 edition), also as `&=`, `|=` and `^=`. Both sides run, as in Java. Next to `==` or `!=` they need parentheses, because they bind tighter than comparisons here.
 
 ### Changed
 

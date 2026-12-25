@@ -2711,14 +2711,22 @@ impl Gen<'_, '_> {
                 let v = self.float_op(*op, x, y)?;
                 self.set(*dst, v)?;
             }
-            Inst::BoolOp { op, dst, a, b, .. } => {
+            Inst::BoolOp {
+                op,
+                dst,
+                a,
+                b,
+                span,
+            } => {
                 let (x, y) = (self.get(*a)?, self.get(*b)?);
-                let cc = match op {
-                    BinOp::Eq => IntCC::Equal,
-                    BinOp::Ne => IntCC::NotEqual,
+                let v = match op {
+                    BinOp::Eq => self.b.ins().icmp(IntCC::Equal, x, y),
+                    BinOp::Ne => self.b.ins().icmp(IntCC::NotEqual, x, y),
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                        self.int_op(*op, x, y, *span)?
+                    }
                     _ => return Err("boolean op".into()),
                 };
-                let v = self.b.ins().icmp(cc, x, y);
                 self.set(*dst, v)?;
             }
             Inst::Unary {
@@ -4203,7 +4211,7 @@ impl Gen<'_, '_> {
             Some(Some(BinOp::In(Num::F32, _))) => {}
             Some(Some(o)) if t == IrTy::I64 && !int_ops.contains(&o) => return Ok(false),
             Some(Some(o)) if t == IrTy::F64 && !float_ops.contains(&o) => return Ok(false),
-            Some(Some(_)) if t == IrTy::Bool => return Ok(false),
+            Some(Some(o)) if t == IrTy::Bool && !o.on_booleans() => return Ok(false),
             _ => {}
         }
         let Some((regs, dst, span)) = heap_operands(i) else {

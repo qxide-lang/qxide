@@ -1350,7 +1350,7 @@ impl<'p, 'a> FnLower<'p, 'a> {
             (Kind::Int, if cmp { IrTy::Bool } else { IrTy::I64 })
         } else if numeric(lt) && numeric(rt) {
             (Kind::Float, if cmp { IrTy::Bool } else { IrTy::F64 })
-        } else if lt == IrTy::Bool && rt == IrTy::Bool && matches!(op, Eq | Ne) {
+        } else if lt == IrTy::Bool && rt == IrTy::Bool && op.on_booleans() {
             (Kind::Bool, IrTy::Bool)
         } else {
             (Kind::Dyn, IrTy::Unit)

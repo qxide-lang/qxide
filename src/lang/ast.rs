@@ -934,6 +934,12 @@ impl BinOp {
         })
     }
 
+    /// An operation on two `boolean` values that runs both sides.
+    pub fn on_booleans(self) -> bool {
+        use BinOp::*;
+        matches!(self, Eq | Ne | BitAnd | BitOr | BitXor)
+    }
+
     pub fn is_bitwise(self) -> bool {
         matches!(
             self,

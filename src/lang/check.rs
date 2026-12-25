@@ -3125,6 +3125,12 @@ impl Checker {
                     }
                     // Only `numbers::lower` makes these, after the check.
                     In(..) | Same | NotSame => Ty::Error,
+                    // Both sides run, unlike with `&&` and `||`.
+                    BitAnd | BitOr | BitXor
+                        if self.modern && l == Ty::Boolean && r == Ty::Boolean =>
+                    {
+                        Ty::Boolean
+                    }
                     BitAnd | BitOr | BitXor | Shl | Shr | UShr => {
                         self.expect_ty(lhs.span, Ty::Int, l);
                         self.expect_ty(rhs.span, Ty::Int, r);
@@ -3137,6 +3143,9 @@ impl Checker {
                         }
                     }
                     Eq | Ne => {
+                        if l == Ty::Boolean && r == Ty::Boolean {
+                            self.bits_beside_equality(e, lhs, rhs);
+                        }
                         if self.references(l, r) {
                             // The same object, or `null`.
                         } else if matches!(l, Ty::Boolean | Ty::String) {
@@ -3153,6 +3162,22 @@ impl Checker {
                     }
                 }
             }
+        }
+    }
+
+    // `a == b & c` on `boolean`: `&`, `|` and `^` bind tighter than `==` here and looser in Java, so
+    // the same text would quietly mean something else. Parentheses are part of an operand's span.
+    fn bits_beside_equality(&mut self, e: &Expr, lhs: &Expr, rhs: &Expr) {
+        let bare = |x: &Expr| match &x.kind {
+            ExprKind::Binary { op, lhs: a, rhs: b } => {
+                let bits = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+                bits && x.span.start == a.span.start && x.span.end == b.span.end
+            }
+            _ => false,
+        };
+        if self.modern && (bare(lhs) || bare(rhs)) {
+            self.err(Code::TypeMismatch, e.span, msg::bits_beside_equality())
+                .help = Some(msg::help_bits_beside_equality());
         }
     }
 
@@ -3889,6 +3914,11 @@ impl Checker {
             None => v,
             Some(_) if v == Ty::Error || elem == Ty::Error => Ty::Error,
             Some(BinOp::Add) if elem == Ty::String => Ty::String,
+            Some(BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+                if self.modern && elem == Ty::Boolean =>
+            {
+                v
+            }
             Some(op) if op.is_bitwise() => {
                 self.expect_ty(value.span, Ty::Int, v);
                 if !elem.is_int() {
