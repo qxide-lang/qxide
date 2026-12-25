@@ -540,3 +540,43 @@ fn a_field_may_be_a_later_class_or_null() {
     let out = run(src);
     assert!(out.contains(r"true\n6\n"), "{out}");
 }
+
+#[test]
+fn try_parse_int_gives_an_int_and_try_parse_long_a_long() {
+    let src = "String i(String s) { match s.tryParseInt() { Ok(v) => { int n = v; return \"\" + (n + 1); } Err(e) => { return e; } } }
+String l(String s) { match s.tryParseLong() { Ok(v) => { long n = v; return \"\" + (n + 1); } Err(e) => { return e; } } }
+Result<int, String> twice(String s) { int n = s.tryParseInt()?; return Result.Ok(n * 2); }
+void main() { println(\"{};{};{};{}\", i(\" 41\"), i(\"2147483647\"), i(\"2147483648\"), i(\"x\")); println(\"{};{};{}\", l(\"2147483648\"), l(\"9223372036854775808\"), l(\"-5\")); println(\"{} {}\", twice(\"21\").orElse(0), twice(\"3000000000\").isErr()); println(\"{}\", \"77\".parseLong() + 1L); }";
+    let out = run(src);
+    for want in [
+        "42;-2147483648;cannot parse `2147483648` as `int`;cannot parse `x` as `int`",
+        "2147483649;cannot parse `9223372036854775808` as `long`;-4",
+        "42 true",
+        "78",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    let out = run("void main() { println(\"{}\", \"x\".parseLong()); }");
+    assert!(out.contains("Q0419") && out.contains("as `long`"), "{out}");
+    // An `int` is not a `long` in a `Result`.
+    let out = run("void main() { Result<long, String> r = \"1\".tryParseInt(); }");
+    assert!(out.contains("Q0204"), "{out}");
+}
+
+#[test]
+fn the_first_edition_parses_64_bits_and_has_no_parse_long() {
+    features::with_edition(false, || {
+        let out = on(
+            Engine::Ast,
+            "void main() { println(\"{}\", \"3000000000\".tryParseInt().orElse(0)); }",
+        );
+        assert!(out.contains("3000000000"), "{out}");
+        for m in ["parseLong", "tryParseLong"] {
+            let out = on(
+                Engine::Ast,
+                &format!("void main() {{ var x = \"1\".{m}(); }}"),
+            );
+            assert!(out.contains("Q0220"), "{m}: {out}");
+        }
+    });
+}

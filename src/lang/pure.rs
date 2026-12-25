@@ -50,16 +50,33 @@ pub const STRING_METHODS: &[(&str, &[Ty], Ty)] = &[
     ("replace", &[Ty::String, Ty::String], Ty::String),
     ("repeat", &[Ty::Int], Ty::String),
     ("parseInt", &[], Ty::Int),
+    ("parseLong", &[], Ty::Int),
     ("parseDouble", &[], Ty::Double),
     // Listed with their `Ok` type; they return `Result<int, String>` (`string_method`).
     ("tryParseInt", &[], Ty::Int),
+    (TRY_PARSE_I32, &[], Ty::I32),
+    ("tryParseLong", &[], Ty::Int),
     ("tryParseDouble", &[], Ty::Double),
 ];
 
-/// The `Ok` type of `tryParseInt` and `tryParseDouble`.
+/// What `tryParseInt` is in the 2026 edition, whose `int` has 32 bits; no program can write it.
+pub const TRY_PARSE_I32: &str = "tryParseInt:32";
+
+/// Methods the first edition does not have.
+pub fn modern_method(name: &str) -> bool {
+    matches!(name, "parseLong" | "tryParseLong" | TRY_PARSE_I32)
+}
+
+/// The name of a method as a program writes it.
+pub fn shown_method(name: &str) -> &str {
+    name.strip_suffix(":32").unwrap_or(name)
+}
+
+/// The `Ok` type of `tryParseInt` and the like.
 pub fn try_parse_ok(name: &str) -> Option<Ty> {
     match name {
-        "tryParseInt" => Some(Ty::Int),
+        "tryParseInt" | "tryParseLong" => Some(Ty::Int),
+        TRY_PARSE_I32 => Some(Ty::I32),
         "tryParseDouble" => Some(Ty::Double),
         _ => None,
     }
@@ -540,13 +557,14 @@ impl Machine<'_> {
                 self.charge_text(s.len().saturating_mul(k), span)?;
                 Ok(Made::Text(Cow::Owned(s.repeat(k))))
             }
-            "parseInt" => s
-                .trim()
-                .parse::<i64>()
-                .map(|n| Made::Plain(Value::Int(n)))
-                .map_err(|_| {
-                    Diagnostic::new(Code::ParseNumber, span, msg::parse_number(&shown(s), "int"))
-                }),
+            "parseInt" | "parseLong" => match s.trim().parse::<i64>() {
+                Ok(n) => Ok(Made::Plain(Value::Int(n))),
+                Err(_) => {
+                    let ty = if name == "parseInt" { "int" } else { "long" };
+                    let text = msg::parse_number(&shown(s), ty);
+                    Err(Diagnostic::new(Code::ParseNumber, span, text))
+                }
+            },
             "parseDouble" => match parse_double(s) {
                 Some(v) => Ok(Made::Plain(Value::Double(v))),
                 None => Err(Diagnostic::new(
@@ -556,16 +574,19 @@ impl Machine<'_> {
                 )),
             },
             // `Ok(value)`, or `Err(message)` with the text `parseInt` would stop with.
-            "tryParseInt" | "tryParseDouble" => {
-                let (ok, parsed) = if name == "tryParseInt" {
-                    (Ty::Int, s.trim().parse::<i64>().ok().map(Value::Int))
-                } else {
-                    (Ty::Double, parse_double(s).map(Value::Double))
+            "tryParseInt" | TRY_PARSE_I32 | "tryParseLong" | "tryParseDouble" => {
+                let whole = s.trim().parse::<i64>().ok();
+                let small = whole.filter(|n| i32::try_from(*n).is_ok());
+                let (ok, parsed, ty) = match name {
+                    "tryParseInt" => (Ty::Int, whole.map(Value::Int), "int"),
+                    "tryParseLong" => (Ty::Int, whole.map(Value::Int), "long"),
+                    TRY_PARSE_I32 => (Ty::I32, small.map(Value::Int), "int"),
+                    _ => (Ty::Double, parse_double(s).map(Value::Double), "double"),
                 };
                 let made = match parsed {
                     Some(v) => Ok(v),
                     None => {
-                        let text = msg::parse_number(&shown(s), ok.name());
+                        let text = msg::parse_number(&shown(s), ty);
                         self.charge_text(text.len(), span)?;
                         Err(text)
                     }

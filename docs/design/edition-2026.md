@@ -26,7 +26,7 @@
 - `checked { }` 안에서는 정수 `+ - * /`, 음수 만들기, 정수끼리의 좁히는 캐스트가 넘치면 `Q0401`이다. `b <<= 1`, `a[i] ^= v`처럼 비트 연산이나 시프트를 한 결과가 변수, 원소, 필드의 타입에 들어가지 않을 때도 같다. 부르는 함수에는 미치지 않는다.
 - `x op= v`는 결과를 `x`의 타입으로 좁힌다. 정수 변수에 실수를 더해 넣는 것(`i += 1.5`)은 자바와 달리 오류다.
 - 0으로 나누기는 `Q0402`다. `MIN / -1`은 순환해서 `MIN`이다.
-- `len`, `size`, `length`, `indexOf`와 `0..n`의 변수(양 끝이 `int`일 때)는 `int`다. `parseInt`는 32비트를 넘으면 `Q0401`, `parseLong`은 `long`을 준다. 나머지 표준 함수의 정수는 `long`이다.
+- `len`, `size`, `length`, `indexOf`와 `0..n`의 변수(양 끝이 `int`일 때)는 `int`다. `parseInt`는 32비트를 넘으면 `Q0401`, `parseLong`은 `long`을 준다. `tryParseInt`는 `Result<int, String>`이고 32비트를 넘으면 `Err`다. `tryParseLong`은 `Result<long, String>`을 준다. 옛 판의 `tryParseInt`는 64비트 그대로이고, 옛 판에는 `parseLong`과 `tryParseLong`이 없다. 나머지 표준 함수의 정수는 `long`이다.
 - 배열은 원소를 촘촘하게 저장한다(`byte[]`는 원소당 1바이트).
 
 ## 최상위 상수

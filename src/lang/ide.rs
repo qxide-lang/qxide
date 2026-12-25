@@ -127,6 +127,7 @@ fn builtin_methods() -> Vec<(String, String)> {
     let names = super::pure::STRING_METHODS
         .iter()
         .map(|(n, _, _)| *n)
+        .filter(|n| super::pure::shown_method(n) == *n)
         .chain(super::pure::STRING_ARRAY_METHODS.iter().copied());
     for n in names {
         if let Some((_, params, ret)) = super::pure::string_method(n) {

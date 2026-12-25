@@ -4051,16 +4051,16 @@ impl Checker {
 
     // `s.substring(0, 3)` and the other methods of `String` (src/lang/pure.rs).
     fn string_method(&mut self, name: &Ident, args: &[Expr], span: Span) -> Ty {
-        // In the 2026 edition `parseInt` gives an `int` and `parseLong` what it gave before.
-        if self.modern && name.name == "parseLong" {
+        // In the 2026 edition `tryParseInt` gives an `int` or an error, and never a `long`.
+        if self.modern && matches!(name.name.as_str(), "tryParseInt" | "try_parse_int") {
+            if name.name == "try_parse_int" {
+                self.deprecated(name, "tryParseInt", None);
+            }
             let mut id = name.clone();
-            id.name = "parseInt".to_string();
+            id.name = pure::TRY_PARSE_I32.to_string();
             let at = (name.span.start, name.span.end);
             self.inferred.renames.insert(at, id.name.clone());
-            return match self.string_method(&id, args, span) {
-                Ty::I32 => Ty::Int,
-                other => other,
-            };
+            return self.string_method(&id, args, span);
         }
         if pure::string_method(&name.name).is_none() {
             if let Some(new) = names::canonical("String", &name.name) {
@@ -4068,14 +4068,15 @@ impl Checker {
                 return self.string_method(&id, args, span);
             }
         }
-        let sig = pure::string_method(&name.name);
+        let known = self.modern || !pure::modern_method(&name.name);
+        let sig = pure::string_method(&name.name).filter(|_| known);
         let Some((_, params, ret)) = sig.clone().filter(|(_, p, _)| p.len() == args.len()) else {
             match sig {
                 Some((_, params, _)) => {
                     self.err(
                         Code::Arity,
                         span,
-                        msg::arity(&name.name, params.len(), args.len()),
+                        msg::arity(pure::shown_method(&name.name), params.len(), args.len()),
                     );
                 }
                 None => {
@@ -4104,7 +4105,7 @@ impl Checker {
                 self.err(
                     Code::BadTry,
                     name.span,
-                    msg::try_parse_needs_result(&name.name),
+                    msg::try_parse_needs_result(pure::shown_method(&name.name)),
                 );
                 return Ty::Error;
             }
