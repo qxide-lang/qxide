@@ -289,8 +289,7 @@ impl Gen<'_, '_> {
         }
         // Aligned, so that a collection sees the references in it.
         let bytes = (HEADER + body).next_multiple_of(8) as u32;
-        let slot = cl::StackSlotData::new(cl::StackSlotKind::ExplicitSlot, bytes, 3);
-        let slot = self.b.create_sized_stack_slot(slot);
+        let slot = stack_slot(&mut self.b, bytes);
         let ptr = self.config.pointer_type();
         Some(self.b.ins().stack_addr(ptr, slot, 0))
     }

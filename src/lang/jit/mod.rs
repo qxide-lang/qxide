@@ -2183,6 +2183,15 @@ impl Native for Jit<'_> {
     }
 }
 
+// A stack slot of at least `bytes` bytes. Cranelift puts the registers it spills after the slots
+// and gives a `double` 16 bytes there: were the slots not a multiple of 16, such a value could lie
+// across two cache lines or pages, and a loop that spills one ran up to four times slower.
+fn stack_slot(b: &mut FunctionBuilder, bytes: u32) -> cl::StackSlot {
+    let size = bytes.next_multiple_of(16);
+    let data = cl::StackSlotData::new(cl::StackSlotKind::ExplicitSlot, size, 3);
+    b.create_sized_stack_slot(data)
+}
+
 // Translation of one IR function.
 struct Gen<'a, 'b> {
     b: FunctionBuilder<'b>,
@@ -2289,11 +2298,7 @@ impl Gen<'_, '_> {
             false => owned_refs(src, &self.borrowed),
         };
         if refs > MAX_SSA_REFS {
-            self.frame = Some(self.b.create_sized_stack_slot(cl::StackSlotData::new(
-                cl::StackSlotKind::ExplicitSlot,
-                8 * refs as u32,
-                3,
-            )));
+            self.frame = Some(stack_slot(&mut self.b, 8 * refs as u32));
         }
         for s in &src.slots {
             let t = cl_ty(s.ty).ok_or("slot type")?;
@@ -4078,11 +4083,7 @@ impl Gen<'_, '_> {
                 self.live.insert(slot);
             }
             SlotCache::Struct { fields } => {
-                let slot = self.b.create_sized_stack_slot(cl::StackSlotData::new(
-                    cl::StackSlotKind::ExplicitSlot,
-                    8 * fields.len() as u32,
-                    3,
-                ));
+                let slot = stack_slot(&mut self.b, 8 * fields.len() as u32);
                 for (k, (f, kind, _)) in fields.iter().enumerate() {
                     let spec = self
                         .b
@@ -4395,11 +4396,7 @@ impl Gen<'_, '_> {
 
     // The words of `regs` in a new stack slot: its address, and the registers with their types.
     fn operands(&mut self, regs: &[Reg]) -> Result<(cl::Value, Vec<(Reg, IrTy)>), String> {
-        let slot = self.b.create_sized_stack_slot(cl::StackSlotData::new(
-            cl::StackSlotKind::ExplicitSlot,
-            8 * regs.len().max(1) as u32,
-            3,
-        ));
+        let slot = stack_slot(&mut self.b, 8 * regs.len().max(1) as u32);
         let mut tys = Vec::with_capacity(regs.len());
         for (k, r) in regs.iter().enumerate() {
             let t = self.src.regs[*r as usize];
