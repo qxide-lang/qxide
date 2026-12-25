@@ -318,7 +318,7 @@ fn explain_examples_trigger_their_code_and_fixes_run() {
     let needs_host = [
         "Q0703", "Q0704", "Q0705", "Q0707", "Q0708", "Q0711", "Q0712", "Q0713", "Q0714", "Q0715",
         "Q0716", "Q0717", "Q0233", // and Q0234 needs the 2026 edition (edition_tests.rs)
-        "Q0234", "Q0235", "Q0236", "Q0237", "Q0238", "Q0423", "Q0424",
+        "Q0234", "Q0235", "Q0236", "Q0237", "Q0238", "Q0423", "Q0424", "Q0804",
     ];
     for (code, entry) in explain::entries() {
         let blocks = qx_blocks(&entry);

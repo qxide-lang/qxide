@@ -1411,3 +1411,40 @@ pub fn vs_inout_final(name: &str) -> String {
 pub fn vs_help_copy_by_hand() -> String {
     "`.copy()` cannot copy this value yet; `match` on it and copy the parts you keep".into()
 }
+
+pub fn copy_changed(n: &str, of: &str) -> String {
+    format!("this changes only `{n}`, a copy: `{of}` stays as it was")
+}
+
+pub fn copy_of_argument(n: &str) -> String {
+    format!("this changes only `{n}`, a copy: the value the caller passed stays as it was")
+}
+
+pub fn copied_away(n: &str, to: &str) -> String {
+    format!("this changes only `{n}`: the copy that went into `{to}` stays as it was")
+}
+
+pub fn copy_not_changed(what: &str, n: &str) -> String {
+    format!("this changes `{what}` but not `{n}`, a copy that is used later")
+}
+
+pub fn copy_dropped(of: &str) -> String {
+    format!("this changes a copy that is then dropped: `{of}` gives a copy of a stored struct")
+}
+
+pub fn note_copied(param: bool) -> String {
+    if param {
+        "a `struct` argument is copied".into()
+    } else {
+        "copied here".into()
+    }
+}
+
+pub fn help_copy_only(back: Option<String>) -> String {
+    let back = back.map_or(String::new(), |b| format!(", or put it back with `{b}`"));
+    format!("a `struct` of the 2026 edition is a value; to share one as in Java, declare it as a `class`{back}")
+}
+
+pub fn help_copy_dropped() -> String {
+    "a `struct` of the 2026 edition is a value; keep it in a variable and store it again, or declare it as a `class` to share it as in Java".into()
+}

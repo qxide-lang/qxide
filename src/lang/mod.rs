@@ -1,6 +1,7 @@
 // The `.qx` language front end and interpreter (docs/design/qx-language.md).
 // Private to the `qxide` binary: it only uses the library's public API.
 
+mod aliases;
 mod array;
 mod ast;
 mod check;
@@ -69,6 +70,8 @@ mod limits_tests;
 #[cfg(test)]
 mod app_limits_tests;
 
+#[cfg(test)]
+mod aliases_tests;
 #[cfg(test)]
 mod classes_tests;
 #[cfg(test)]

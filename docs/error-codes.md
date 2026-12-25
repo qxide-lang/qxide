@@ -3289,3 +3289,42 @@ void main() {
     println("{}", ps[0].x);
 }
 ```
+
+## Q0804: a change that a shared object would show elsewhere
+
+A `struct` of the 2026 edition is a value, as in C#: storing it, passing it or giving it a second name copies it. A Java object is shared instead. Q0804 warns where that makes a difference, so that Java code moved to a `struct` does not quietly print something else:
+
+- a copy is changed and what it was copied from is not (`Vec v = e.pos; v.x = 1;`, a changed `struct` parameter, `list.get(0).grow();`);
+- a variable is changed after a copy of it was stored (`list.add(v); v.x = 1;`);
+- a place is changed and an older copy of it is still used.
+
+The program runs as before. The warning goes away when the copy is put back, and it does not appear in the first edition, whose structs are shared. The analysis looks at one function at a time and can miss a case: for example, it does not know that a called function changes `e.pos` while a copy of it is in use.
+
+Erroneous code example:
+
+```java
+struct Vec { int x; }
+class Entity { Vec pos; }
+
+void main() {
+    Entity e = new Entity(new Vec(1));
+    Vec v = e.pos;
+    v.x = 5;  // warning[Q0804]
+    println("{}", e.pos.x);  // 1
+}
+```
+
+Change the field itself, or put the copy back:
+
+```java
+void main() {
+    Entity e = new Entity(new Vec(1));
+    e.pos.x = 5;
+    Vec v = e.pos;
+    v.x += 1;
+    e.pos = v;
+    println("{}", e.pos.x);  // 6
+}
+```
+
+If the value should be shared as in Java, declare it as a `class`. If only the copy should change, make a new value: `Vec v = new Vec(5);`.

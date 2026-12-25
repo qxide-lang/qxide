@@ -166,6 +166,8 @@ codes! {
     DoubleNegation => "Q0802",
     // `--experimental value-semantics` only: a change to a copy that used to be shared.
     CopyChanged => "Q0803",
+    // The 2026 edition: a struct is copied where Java would share the object (src/lang/aliases.rs).
+    CopyOnly => "Q0804",
 }
 
 impl Code {
@@ -173,7 +175,7 @@ impl Code {
     pub fn is_warning(self) -> bool {
         matches!(
             self,
-            Code::Deprecated | Code::DoubleNegation | Code::CopyChanged
+            Code::Deprecated | Code::DoubleNegation | Code::CopyChanged | Code::CopyOnly
         )
     }
 }

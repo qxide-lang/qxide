@@ -9,7 +9,7 @@ use super::msg;
 use super::names;
 use super::native;
 use super::pure;
-use super::{constants, features, lambdas, numbers, values};
+use super::{aliases, constants, features, lambdas, numbers, values};
 
 pub const BUILTINS: &[&str] = &[
     "qubit", "qreg", "h", "x", "z", "s", "sdg", "t", "tdg", "reset", "rx", "ry", "rz", "cx", "ccx",
@@ -565,6 +565,10 @@ pub fn check_infer(p: &Program, require_main: bool) -> (Vec<Diagnostic>, Inferre
             c.errors = errors;
             c.inferred.warnings.extend(warnings);
         }
+    }
+    if c.errors.is_empty() {
+        let found = aliases::check(p, &c.inferred.numbers.exprs, &c.inferred.copies);
+        c.inferred.warnings.extend(found);
     }
     c.errors.sort_by_key(|d| (d.span.start, d.code.as_str()));
     (c.errors, c.inferred)
