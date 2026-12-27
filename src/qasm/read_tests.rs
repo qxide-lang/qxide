@@ -344,6 +344,21 @@ fn conditions_become_nested_branches() {
     );
 }
 
+#[test]
+fn a_register_is_compared_with_a_number_of_any_size() {
+    // 2^64 + 2 on 66 bits: bits 1 and 64.
+    let c = read("bit[66] c; qubit q; if (c == 18446744073709551618) x q; if (c == 99999999999999999999999) y q;");
+    let text = c.to_qasm();
+    let ones: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("== true"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(ones, ["if (c[1] == true) {", "if (c[64] == true) {"]);
+    assert_eq!(text.matches("== false").count(), 64);
+    assert!(!text.contains("y q[0]"), "this value never fits: {text}");
+}
+
 // Every condition, on every value of the bits, runs the body it should and no other.
 #[test]
 fn conditions_agree_with_a_truth_table() {
@@ -514,7 +529,10 @@ fn unknown_and_unsupported_text_is_refused_with_its_place() {
         ("x q[0]; ?", "4:9: unexpected character `?`"),
         ("/* x", "this comment is never closed"),
         ("const int k = 0.5;", "not a value of type `int`"),
-        ("rx(99999999999999999999) q[0];", "bad number"),
+        (
+            "rx(99999999999999999999) q[0];",
+            "4:4: the number `99999999999999999999` is too large",
+        ),
         ("sxdg q[0];", "there is no gate called `sxdg`"),
     ] {
         refused(body, part);

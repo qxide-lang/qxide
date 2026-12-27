@@ -20,6 +20,7 @@ const MAX_QUBITS: usize = 1 << 20;
 const MAX_DEPTH: usize = 100;
 // Of a condition, and the length of one case.
 const MAX_CASES: usize = 1 << 10;
+const MAX_DIGITS: usize = 400;
 
 /// Why a text is not an OpenQASM 3 program that [`Circuit::from_qasm`] can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +124,8 @@ const QELIB1: &[&str] = &[
 enum Tok<'a> {
     Ident(&'a str),
     Int(i64),
+    // A whole number beyond `i64`, which only a register can be compared with.
+    Big(&'a str),
     Float(f64),
     Str(&'a str),
     Physical(usize),
@@ -209,7 +212,7 @@ fn lex(src: &str) -> Result<Vec<(Tok<'_>, usize)>> {
 }
 
 // A number at the start of `text`, and its length.
-fn number(text: &str) -> std::result::Result<(Tok<'static>, usize), String> {
+fn number(text: &str) -> std::result::Result<(Tok<'_>, usize), String> {
     let end = |t: &str, ok: fn(char) -> bool| t.find(|c| !ok(c)).unwrap_or(t.len());
     for (prefix, radix) in [("0x", 16), ("0X", 16), ("0b", 2), ("0B", 2), ("0o", 8)] {
         if let Some(rest) = text.strip_prefix(prefix) {
@@ -243,7 +246,10 @@ fn number(text: &str) -> std::result::Result<(Tok<'static>, usize), String> {
             .filter(|v: &f64| v.is_finite())
             .map(Tok::Float)
     } else {
-        clean.parse().ok().map(Tok::Int)
+        let big = (1..=MAX_DIGITS)
+            .contains(&len)
+            .then_some(Tok::Big(&text[..len]));
+        clean.parse().ok().map(Tok::Int).or(big)
     };
     tok.map(|t| (t, len))
         .ok_or_else(|| format!("bad number `{clean}`"))
@@ -354,6 +360,7 @@ impl<'a> Reader<'a> {
             Tok::Sym(s) => format!("`{s}`"),
             Tok::Str(s) => format!("{s:?}"),
             Tok::Int(n) => format!("`{n}`"),
+            Tok::Big(n) => format!("`{n}`"),
             Tok::Float(x) => format!("`{x}`"),
             Tok::Physical(n) => format!("`${n}`"),
         };
@@ -1270,6 +1277,13 @@ impl<'a> Reader<'a> {
                 self.at += 1;
                 (vec![w == "true"], true)
             }
+            Tok::Big(digits) => {
+                self.at += 1;
+                let mut values = binary(digits);
+                let fits = values.iter().skip(len).all(|&b| !b);
+                values.resize(len, false);
+                (values, fits)
+            }
             _ => {
                 let n = self.integer()?;
                 let bit = |i: usize| i < 63 && (n >> i) & 1 == 1;
@@ -1469,6 +1483,7 @@ impl<'a> Reader<'a> {
                 return Ok(Num::Float(x));
             }
             Tok::Ident(name) => name,
+            Tok::Big(n) => return self.fail(at, format!("the number `{n}` is too large")),
             _ => return self.unexpected("a number"),
         };
         self.at += 1;
@@ -1530,6 +1545,21 @@ impl<'a> Reader<'a> {
         }
         Ok(real(op, a.real(), b.real()))
     }
+}
+
+// The bits of a decimal number, lowest first.
+fn binary(digits: &str) -> Vec<bool> {
+    let mut decimal: Vec<u32> = digits.chars().filter_map(|c| c.to_digit(10)).collect();
+    let mut bits = Vec::new();
+    while decimal.iter().any(|&d| d != 0) {
+        let rest = decimal.iter_mut().fold(0, |carry, d| {
+            let value = carry * 10 + *d;
+            *d = value / 2;
+            value % 2
+        });
+        bits.push(rest == 1);
+    }
+    bits
 }
 
 fn real(op: &str, a: f64, b: f64) -> Num {
