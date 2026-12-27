@@ -1,0 +1,96 @@
+=== a variable whose declaration is not ported
+main:
+Iterator<String> it = List.of("a").iterator();
+System.out.println(it.next());
+int x = it.hasNext() ? 1 : 2;
+System.out.println(x);
+---
+!J0201
+=== a view that is changed
+main:
+Map<String, Integer> m = new HashMap<>();
+m.put("a", 1);
+m.keySet().remove("a");
+---
+!J0201
+=== a view that is kept
+main:
+List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+List<Integer> part = l.subList(0, 2);
+l.set(0, 9);
+System.out.println(part.get(0));
+---
+!J0404
+=== an Integer that is compared with a Long
+main:
+Integer a = 5;
+System.out.println(a.equals(5L));
+---
+!J0201
+=== objects of two number types that are compared
+main:
+int a = 5;
+System.out.println(Objects.equals(a, 5L));
+---
+!J0201
+=== the keys of a map that are kept and changed
+main:
+Map<String, Integer> m = new HashMap<>();
+var keys = m.keySet();
+keys.remove("a");
+---
+!J0201
+=== a key without a hash code
+static class P { int x; }
+main:
+Map<P, Integer> m = new HashMap<>();
+m.put(new P(), 1);
+---
+!J0201
+=== a type that only Java's inference finds
+main:
+Set<Integer> s = new HashSet<>();
+System.out.println(s.equals(new HashSet<>(new ArrayDeque<>(List.of(1)))));
+---
+!J0202
+=== a reflection call
+main:
+System.out.println("a".getClass().getName());
+---
+!J0301
+=== a thread
+main:
+Thread t = new Thread(() -> System.out.println("x"));
+t.start();
+---
+!J0301
+=== a class in an expression
+main:
+Runnable r = new Runnable() { public void run() { System.out.println("x"); } };
+r.run();
+---
+!J0201
+=== a stream
+main:
+System.out.println(List.of(1, 2).stream().mapToInt(x -> x).sum());
+---
+!J0301
+=== an object of any type
+static String show(Object o) { return "" + o; }
+main:
+System.out.println(show("a"));
+---
+!J0201
+=== a synchronized block
+main:
+int[] lock = {1};
+synchronized (lock) { lock[0]++; }
+System.out.println(lock[0]);
+---
+!J0201
+=== an inner class with an outer object
+class Inner { int v = 1; }
+main:
+System.out.println(new Main().new Inner().v);
+---
+!J0101

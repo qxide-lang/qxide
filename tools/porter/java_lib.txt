@@ -1,0 +1,495 @@
+# The Java library calls the porter knows, and what each becomes in Qxide.
+#
+#   class NAME<T> : SUPER...        starts a class ("interface" also lists its abstract methods)
+#   [static] TYPE NAME(TYPES) [FLAGS] = TEXT
+#   new(TYPES) = TEXT
+#   const TYPE NAME = TEXT
+#
+# In TEXT, {0} is the receiver and {1}... the arguments; {1:text} is a character as a String;
+# {E} is the Qxide type of a type parameter; {keys:K}, {text:E}, {same:E}, {hash:E} and {order:E}
+# are the Java behavior of that type as an object or a lambda; {1:items} is a collection as a List;
+# {key:K} and {value:V} are functions that read an entry of a map.
+# `V?` is a V that can be null. After ` | ` comes the text for a V that can always be null, with
+# {isNull:V} and {null:V}. A `Collection` parameter takes every collection, and is only read.
+# FLAGS: code   the result is the code of a character, not a String of one character
+#        plain  the first argument is a regular expression; only plain text is ported
+#        opt    Qxide returns an Option; Java returns null when there is no value
+#        ratio  the last digit of the result can differ from Java's
+#        order  the order is not fixed in Java either
+#        view   Java returns a live view, Qxide a copy
+#        firm   Java throws for an element that is null
+#        sure   the result is not null, also when the argument could be
+#        yes    Java returns true, Qxide nothing
+#        least0 the first argument is a capacity that Qxide does not need; below 0 (least1: 1) Java throws
+# A line can have more than one flag.
+# A call that is not listed here is reported and not ported.
+
+class Object
+class CharSequence : Object
+class Number : Object
+interface Comparable<T> : Object
+abstract int compareTo(T)
+interface Iterator<T> : Object
+abstract boolean hasNext()
+abstract T next()
+interface Iterable<T> : Object
+abstract Iterator<T> iterator()
+
+class String : CharSequence Comparable<String>
+int length() = {0}.length()
+boolean isEmpty() = {0} == ""
+boolean isBlank() = stripText({0}, true, true) == ""
+char charAt(int) = {0}.charAt({1})
+String substring(int) = substringFrom({0}, {1})
+String substring(int, int) = {0}.substring({1}, {2})
+int indexOf(char) = {0}.indexOf({1:text})
+int indexOf(String) = {0}.indexOf({1})
+int indexOf(char, int) = indexOfFrom({0}, {1:text}, {2})
+int indexOf(String, int) = indexOfFrom({0}, {1}, {2})
+int lastIndexOf(char) = lastIndexOf({0}, {1:text})
+int lastIndexOf(String) = lastIndexOf({0}, {1})
+boolean contains(String) = {0}.contains({1})
+boolean startsWith(String) = {0}.startsWith({1})
+boolean endsWith(String) = {0}.endsWith({1})
+String toUpperCase() = {0}.toUpperCase()
+String toLowerCase() = {0}.toLowerCase()
+String trim() = trimText({0})
+String strip() = stripText({0}, true, true)
+String stripLeading() = stripText({0}, true, false)
+String stripTrailing() = stripText({0}, false, true)
+String replace(char, char) = {0}.replace({1:text}, {2:text})
+String replace(String, String) = {0}.replace({1}, {2})
+String concat(String) = {0} + {1}
+String repeat(int) = {0}.repeat({1})
+String intern() = {0}
+boolean equalsIgnoreCase(T) <T> = sameIgnoringCase({0}, {1}) | sameOrNull({0}, {1})
+int compareTo(String) = compareText({0}, {1})
+String[] split(String) [plain] = splitText({0}, {1})
+String[] split(String, int) [plain] = splitLimit({0}, {1}, {2})
+String[] splitSpaces() = splitSpaces({0})
+char[] toCharArray() = {0}.chars()
+static String join(String, Collection<T>) <T> = {1}.join({2:items}.toArray()) | {1}.join(eachAs({2:items}, {text:T}).toArray())
+static String join(String, T...) <T> = {1}.join({2}) | {1}.join(eachAs(listOf({2}), {text:T}).toArray())
+static String valueOf(char[]) = "".join({1:text})
+static String valueOf(char[], int, int) = charsText({1:text}, {2}, {3})
+new(char[]) = "".join({1:text})
+new(char[], int, int) = charsText({1:text}, {2}, {3})
+new(String) = {1}
+
+class StringBuilder : CharSequence
+new() = new StringBuilder(new List(), 0)
+new(String) = newStringBuilder({1})
+new(int) [least0] = new StringBuilder(new List(), 0)
+int length() = {0}.length()
+boolean isEmpty() = {0}.length() == 0
+char charAt(int) = {0}.charAt({1})
+String substring(int, int) = {0}.toString().substring({1}, {2})
+int indexOf(String) = {0}.toString().indexOf({1})
+StringBuilder reverse() = {0}.reverse()
+StringBuilder delete(int, int) = {0}.delete({1}, {2})
+StringBuilder deleteCharAt(int) = {0}.deleteCharAt({1})
+void setCharAt(int, char) = {0}.setCharAt({1}, {2:text})
+void setLength(int) = {0}.setLength({1})
+
+class Math
+const double PI = 3.141592653589793
+const double E = 2.718281828459045
+static int abs(int) = absInt32({1})
+static long abs(long) = absLong({1})
+static float abs(float) = absFloat({1})
+static double abs(double) = absDouble({1})
+static int max(int, int) = maxOf({1}, {2})
+static long max(long, long) = maxLong({1}, {2})
+static float max(float, float) = maxFloat({1}, {2})
+static double max(double, double) = maxDouble({1}, {2})
+static int min(int, int) = minOf({1}, {2})
+static long min(long, long) = minLong({1}, {2})
+static float min(float, float) = minFloat({1}, {2})
+static double min(double, double) = minDouble({1}, {2})
+static int floorDiv(int, int) = floorDiv({1}, {2})
+static long floorDiv(long, long) = floorDivLong({1}, {2})
+static int floorMod(int, int) = floorMod({1}, {2})
+static int floorMod(long, int) = (int) floorModLong({1}, {2})
+static long floorMod(long, long) = floorModLong({1}, {2})
+static double sqrt(double) = math.sqrt({1})
+static double floor(double) = math.floor({1})
+static double ceil(double) = math.ceil({1})
+static double rint(double) = rint({1})
+static long round(double) = roundLong({1})
+static int round(float) = roundInt({1})
+static double sin(double) [ratio] = math.sin({1})
+static double cos(double) [ratio] = math.cos({1})
+static double tan(double) [ratio] = math.tan({1})
+static double atan2(double, double) [ratio] = math.atan2({1}, {2})
+static double exp(double) [ratio] = math.exp({1})
+static double log(double) [ratio] = math.log({1})
+static double log10(double) [ratio] = math.log10({1})
+static double pow(double, double) [ratio] = math.pow({1}, {2})
+static double hypot(double, double) [ratio] = math.hypot({1}, {2})
+
+class Integer : Number Comparable<Integer>
+const int MAX_VALUE = 2147483647
+const int MIN_VALUE = -2147483648
+static int parseInt(String) = parseIntStrict({1}, 10)
+static int parseInt(String, int) = parseIntStrict({1}, {2})
+static Integer valueOf(int) = {1}
+static Integer valueOf(String) = parseIntStrict({1}, 10)
+static String toString(int) = "" + {1}
+static String toString(int, int) = radixText({1}, {2})
+static String toHexString(int) = bitsText({1} & 0xFFFFFFFFL, 4)
+static String toOctalString(int) = bitsText({1} & 0xFFFFFFFFL, 3)
+static String toBinaryString(int) = bitsText({1} & 0xFFFFFFFFL, 1)
+static int compare(int, int) = compareInts({1}, {2})
+static int max(int, int) = maxOf({1}, {2})
+static int min(int, int) = minOf({1}, {2})
+static int sum(int, int) = {1} + {2}
+static int signum(int) = compareInts({1}, 0)
+static int bitCount(int) = bitCount({1} & 0xFFFFFFFFL)
+static int numberOfLeadingZeros(int) = leadingZeros({1} & 0xFFFFFFFFL, 32)
+static int numberOfTrailingZeros(int) = trailingZeros({1} & 0xFFFFFFFFL, 32)
+static int rotateLeft(int, int) = rotateLeft({1}, {2})
+static int rotateRight(int, int) = rotateRight({1}, {2})
+int intValue() = {0}
+long longValue() = (long) {0}
+double doubleValue() = (double) {0}
+int compareTo(Integer) = compareInts({0}, {1})
+
+class Long : Number Comparable<Long>
+const long MAX_VALUE = 9223372036854775807L
+const long MIN_VALUE = -9223372036854775808L
+static long parseLong(String) = parseLongStrict({1}, 10)
+static Long valueOf(long) = {1}
+static String toString(long) = "" + {1}
+static String toHexString(long) = bitsText({1}, 4)
+static String toBinaryString(long) = bitsText({1}, 1)
+static int compare(long, long) = compareLongs({1}, {2})
+static long max(long, long) = maxLong({1}, {2})
+static long min(long, long) = minLong({1}, {2})
+static long sum(long, long) = {1} + {2}
+static int bitCount(long) = bitCount({1})
+static int numberOfLeadingZeros(long) = leadingZeros({1}, 64)
+static int numberOfTrailingZeros(long) = trailingZeros({1}, 64)
+static long rotateLeft(long, int) = rotateLeftLong({1}, {2})
+static long rotateRight(long, int) = rotateRightLong({1}, {2})
+int intValue() = (int) {0}
+long longValue() = {0}
+double doubleValue() = (double) {0}
+int compareTo(Long) = compareLongs({0}, {1})
+
+class Double : Number Comparable<Double>
+const double MAX_VALUE = 1.7976931348623157e308
+const double MIN_VALUE = 5e-324
+const double NaN = (0.0 / 0.0)
+const double POSITIVE_INFINITY = (1.0 / 0.0)
+const double NEGATIVE_INFINITY = (-1.0 / 0.0)
+static Double valueOf(double) = {1}
+static String toString(double) = doubleText({1})
+static boolean isNaN(double) = math.isNaN({1})
+static int compare(double, double) = compareDoubles({1}, {2})
+static double max(double, double) = maxDouble({1}, {2})
+static double min(double, double) = minDouble({1}, {2})
+static double sum(double, double) = {1} + {2}
+static long doubleToLongBits(double) = doubleBits({1})
+static double longBitsToDouble(long) = math.longBitsToDouble({1})
+double doubleValue() = {0}
+int intValue() = (int) {0}
+int compareTo(Double) = compareDoubles({0}, {1})
+
+class Float : Number Comparable<Float>
+const float MAX_VALUE = 3.4028235e38f
+static Float valueOf(float) = {1}
+static String toString(float) = floatText({1})
+static int compare(float, float) = compareDoubles({1}, {2})
+static int floatToIntBits(float) = floatBits({1})
+static float intBitsToFloat(int) = (float) math.intBitsToFloat({1})
+float floatValue() = {0}
+double doubleValue() = (double) {0}
+int compareTo(Float) = compareDoubles({0}, {1})
+
+class Short : Number Comparable<Short>
+const short MAX_VALUE = 32767
+const short MIN_VALUE = -32768
+class Byte : Number Comparable<Byte>
+const byte MAX_VALUE = 127
+const byte MIN_VALUE = -128
+static int toUnsignedInt(byte) = {1} & 0xFF
+
+class Boolean : Object Comparable<Boolean>
+const boolean TRUE = true
+const boolean FALSE = false
+static boolean parseBoolean(T) <T> = {1}.toLowerCase() == "true" | sameOrNull("true", {1})
+static Boolean valueOf(boolean) = {1}
+static String toString(boolean) = "" + {1}
+boolean booleanValue() = {0}
+
+class Character : Object Comparable<Character>
+const char MAX_VALUE = 65535
+const char MIN_VALUE = 0
+static boolean isDigit(char) = isDigit({1})
+static boolean isLetter(char) = isLetter({1})
+static boolean isLetterOrDigit(char) = isLetterOrDigit({1})
+static boolean isAlphabetic(char) = isLetter({1})
+static boolean isUpperCase(char) = isUpperCase({1})
+static boolean isLowerCase(char) = isLowerCase({1})
+static boolean isWhitespace(char) = isWhitespace({1})
+static char toUpperCase(char) [code] = toUpperCase({1})
+static char toLowerCase(char) [code] = toLowerCase({1})
+static int compare(char, char) = {1} - {2}
+static Character valueOf(char) [code] = {1}
+char charValue() [code] = {0}
+int compareTo(Character) = {0} - {1}
+
+class Random : Object
+new(long) = newRandom({1})
+void setSeed(long) = {0}.setSeed({1})
+int nextInt() = {0}.nextInt()
+int nextInt(int) = {0}.nextIntBelow({1})
+int nextInt(int, int) = {0}.nextIntBetween({1}, {2})
+long nextLong() = {0}.nextLong()
+boolean nextBoolean() = {0}.nextBoolean()
+float nextFloat() = {0}.nextFloat()
+double nextDouble() = {0}.nextDouble()
+double nextGaussian() [ratio] = {0}.nextGaussian()
+
+interface Collection<E> : Iterable<E>
+int size() = {0}.size()
+boolean isEmpty() = {0}.isEmpty()
+void clear() = {0}.clear()
+interface List<E> : Collection<E>
+boolean add(E) [yes] = {0}.add({1})
+void add(int, E) = {0}.insert({1}, {2})
+E get(int) = {0}.get({1})
+E getFirst() = {0}.get(0)
+E getLast() = {0}.get({0}.size() - 1)
+E set(int, E) = replaceAt({0}, {1}, {2})
+E remove(int) = {0}.removeAt({1})
+E removeLast() = {0}.removeAt({0}.size() - 1)
+boolean remove(E) = removeFirstWhere({0}, {same:E:1})
+boolean contains(E) = indexWhere({0}, {same:E:1}) >= 0
+int indexOf(E) = indexWhere({0}, {same:E:1})
+int lastIndexOf(E) = lastIndexWhere({0}, {same:E:1})
+boolean addAll(Collection<E>) = addAll({0}, {1:items})
+boolean addAll(int, Collection<E>) = insertAll({0}, {1}, {2:items})
+void addFirst(E) = {0}.insert(0, {1})
+void addLast(E) = {0}.add({1})
+E removeFirst() = {0}.removeAt(0)
+boolean containsAll(Set<E>) = hasAll({1}, {0})
+boolean containsAll(Collection<E>) = containsAll({0}, {1:items}, {same2:E})
+boolean removeAll(Set<E>) = removeFound({0}, {1}, true)
+boolean removeAll(Collection<E>) = removeListed({0}, {1:items}, {same2:E}, true)
+boolean retainAll(Set<E>) = removeFound({0}, {1}, false)
+boolean retainAll(Collection<E>) = removeListed({0}, {1:items}, {same2:E}, false)
+boolean removeIf(Predicate<E>) = removeIf({0}, {1})
+void replaceAll(UnaryOperator<E>) = replaceEach({0}, {1})
+void forEach(Consumer<E>) = forEachItem({0}, {1})
+void sort(Comparator<E>) = sortList({0}, {1})
+void sort(null) = sortList({0}, {order:E})
+List<E> subList(int, int) [view] = sublist({0}, {1}, {2})
+static List<T> of(T...) <T> [firm] = listOf({1})
+static List<T> copyOf(Collection<T>) <T> = copyList({1:items}) | withoutNulls({1:items}, {isNull:T})
+class ArrayList<E> : List<E>
+new() = new List<{E}>()
+new(int) [least0] = new List<{E}>()
+new(Collection<E>) = copyList({1:items})
+void ensureCapacity(int) =
+void trimToSize() =
+
+interface Set<E> : Collection<E>
+boolean add(E) = {0}.add({1})
+boolean contains(E) = {0}.contains({1})
+boolean remove(E) = {0}.remove({1})
+boolean addAll(Collection<E>) = {0}.addAll({1:items})
+boolean containsAll(Collection<E>) = {0}.containsAll({1:items})
+boolean removeAll(Collection<E>) = {0}.removeAll({1:items})
+boolean retainAll(Set<E>) = {0}.retainAll({1})
+boolean retainAll(Collection<E>) = {0}.retainAll(setFrom({keys:E}, false, {1:items}))
+boolean removeIf(Predicate<E>) = {0}.map.removeKeys({1})
+void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
+static Set<T> of(T...) <T> [order firm] = setOf({keys:T}, listOf({1}))
+static Set<T> copyOf(Collection<T>) <T> [order] = setFrom({keys:T}, true, {1:items}) | setFrom({keys:T}, true, withoutNulls({1:items}, {isNull:T}))
+class HashSet<E> : Set<E>
+new() = new HashSet<{E}>(new HashMap({keys:E}, false, 0, 0, new List(), null, null))
+new(int) = new HashSet<{E}>(new HashMap({keys:E}, false, tableSize({1}), 0, new List(), null, null))
+new(Collection<E>) = setFrom({keys:E}, false, {1:items})
+class LinkedHashSet<E> : Set<E>
+new() = new HashSet<{E}>(new HashMap({keys:E}, true, 0, 0, new List(), null, null))
+new(int) [least0] = new HashSet<{E}>(new HashMap({keys:E}, true, 0, 0, new List(), null, null))
+new(Collection<E>) = setFrom({keys:E}, true, {1:items})
+
+# The methods that treat a null value like a missing key have a second text for values that can be null.
+interface Map<K, V> : Object
+int size() = {0}.size()
+boolean isEmpty() = {0}.isEmpty()
+void clear() = {0}.clear()
+V get(K) [opt] = {0}.get({1})
+V getOrDefault(K, V) = {0}.getOrDefault({1}, {2})
+V put(K, V) [opt] = {0}.put({1}, {2})
+V remove(K) [opt] = {0}.remove({1})
+boolean remove(K, V) = {0}.removeEqual({1}, {same:V:2})
+boolean containsKey(K) = {0}.containsKey({1})
+boolean containsValue(V) = indexWhere({0}.values(), {same:V:1}) >= 0
+V replace(K, V) [opt] = {0}.replace({1}, {2})
+boolean replace(K, V, V) = {0}.replaceEqual({1}, {same:V:2}, {3})
+void replaceAll(BiFunction<K, V, V>) = {0}.replaceAll({1})
+V putIfAbsent(K, V) [opt] = {0}.putIfAbsent({1}, {2}) | putIfNull({0}, {1}, {2}, {null:V}, {isNull:V})
+V computeIfAbsent(K, Function<K, V>) = {0}.computeIfAbsent({1}, {2}) | computeIfNull({0}, {1}, {2}, {isNull:V})
+V? computeIfPresent(K, BiFunction<K, V, V?>) = {0}.computeIfPresent({1}, {2}) | computeUnlessNull({0}, {1}, {2}, {null:V}, {isNull:V})
+V? compute(K, BiFunction<K, V?, V?>) = {0}.compute({1}, {2}) | computeOrNull({0}, {1}, {2}, {null:V}, {isNull:V})
+V merge(K, V, BiFunction<V, V, V>) = {0}.merge({1}, {2}, {3}) | mergeOrNull({0}, {1}, {2}, {3}, {isNull:V})
+void forEach(BiConsumer<K, V>) = {0}.forEach({1})
+void putAll(Map<K, V>) = {0}.putAll({1})
+Map.Keys<K> keySet() [view] = {0}.keySet()
+Map.Values<V> values() [view] = {0}.values()
+Map.Keys<Map.Entry<K, V>> entrySet() [view] = {0}.entrySet()
+# The views of a map are lists in Qxide. Kept as a Set, one becomes a HashSet with the same order.
+class Map.Values<E> : Collection<E>
+boolean removeIf(Predicate<E>) = removeIf({0}, {1})
+boolean contains(E) = indexWhere({0}, {same:E:1}) >= 0
+boolean containsAll(Collection<E>) = containsAll({0}, {1:items}, {same2:E})
+void forEach(Consumer<E>) = forEachItem({0}, {1})
+class Map.Keys<E> : Set<E>
+boolean contains(E) = indexWhere({0}, {same:E:1}) >= 0
+boolean containsAll(Collection<E>) = containsAll({0}, {1:items}, {same2:E})
+void forEach(Consumer<E>) = forEachItem({0}, {1})
+class HashMap<K, V> : Map<K, V>
+new() = new HashMap<{K}, {V}>({keys:K}, false, 0, 0, new List(), null, null)
+new(int) = new HashMap<{K}, {V}>({keys:K}, false, tableSize({1}), 0, new List(), null, null)
+new(Map<K, V>) = {1}.copy(false)
+class LinkedHashMap<K, V> : Map<K, V>
+new() = new HashMap<{K}, {V}>({keys:K}, true, 0, 0, new List(), null, null)
+new(int) [least0] = new HashMap<{K}, {V}>({keys:K}, true, 0, 0, new List(), null, null)
+new(Map<K, V>) = {1}.copy(true)
+interface Map.Entry<K, V> : Object
+K getKey() = {0}.key
+V getValue() = {0}.value
+V setValue(V) = {0}.setValue({1})
+static Comparator<Map.Entry<K, V>> comparingByKey() <K, V> = comparingBy({key:K}, {order:K})
+static Comparator<Map.Entry<K, V>> comparingByValue() <K, V> = comparingBy({value:V}, {order:V})
+static Comparator<Map.Entry<K, V>> comparingByKey(Comparator<K>) <K, V> = comparingBy({key:K}, {1})
+static Comparator<Map.Entry<K, V>> comparingByValue(Comparator<V>) <K, V> = comparingBy({value:V}, {1})
+
+interface Queue<E> : Collection<E>
+boolean add(E) [firm] = {0}.add({1})
+boolean offer(E) [firm] = {0}.add({1})
+E poll() [opt] = {0}.poll()
+E peek() [opt] = {0}.peek()
+E element() = unboxed({0}.peek())
+E remove() = unboxed({0}.poll())
+boolean remove(E) = {0}.removeOne({same:E:1})
+boolean contains(E) = indexWhere({0}.items(), {same:E:1}) >= 0
+boolean addAll(Collection<E>) = {0}.addAll({1:items}) | {0}.addAll(withoutNulls({1:items}, {isNull:E}))
+boolean removeIf(Predicate<E>) = {0}.removeIf({1})
+void forEach(Consumer<E>) = forEachItem({0}.items(), {1})
+interface Deque<E> : Queue<E>
+void push(E) [firm] = {0}.addFirst({1})
+void addFirst(E) [firm] = {0}.addFirst({1})
+void addLast(E) [firm] = {0}.add({1})
+E pop() = {0}.removeFirst()
+E removeFirst() = {0}.removeFirst()
+E removeLast() = {0}.removeLast()
+E pollFirst() [opt] = {0}.poll()
+E pollLast() [opt] = {0}.pollLast()
+E peekFirst() [opt] = {0}.peek()
+E peekLast() [opt] = {0}.peekLast()
+boolean offerFirst(E) [firm] = {0}.addFirst({1})
+boolean offerLast(E) [firm] = {0}.add({1})
+E getFirst() = unboxed({0}.peek())
+E getLast() = unboxed({0}.peekLast())
+class ArrayDeque<E> : Deque<E>
+new() = new ArrayDeque<{E}>(new List(), new List(), 0)
+new(int) = new ArrayDeque<{E}>(new List(), new List(), 0)
+new(Collection<E>) = dequeOf({1:items}) | dequeOf(withoutNulls({1:items}, {isNull:E}))
+class PriorityQueue<E> : Queue<E>
+new() = new PriorityQueue<{E}>({order:E}, new List())
+new(int) [least1] = new PriorityQueue<{E}>({order:E}, new List())
+new(Comparator<E>) = new PriorityQueue<{E}>({1}, new List())
+new(int, Comparator<E>) [least1] = new PriorityQueue<{E}>({2}, new List())
+new(PriorityQueue<E>) = new PriorityQueue<{E}>({1}.order, {1}.items())
+new(Collection<E>) = heapOf({order:E}, {1:items}) | heapOf({order:E}, withoutNulls({1:items}, {isNull:E}))
+
+class Collections
+static void sort(List<T>) <T> = sortList({1}, {order:T})
+static void sort(List<T>, Comparator<T>) <T> = sortList({1}, {2})
+static void reverse(List<T>) <T> = reverseList({1})
+static void swap(List<T>, int, int) <T> = swapItems({1}, {2}, {3})
+static void shuffle(List<T>, Random) <T> = shuffleList({1}, {2})
+static Comparator<T> reverseOrder() <T> = reversed({order:T})
+static List<T> unmodifiableList(List<T>) <T> = {1}
+
+class Arrays
+static void fill(T[], T) <T> = fillArray({1}, {2})
+static T[] copyOf(T[], int) <T> = arrayRange({1}, 0, {2}, {zero:T})
+static T[] copyOfRange(T[], int, int) <T> = arrayRange({1}, {2}, {3}, {zero:T})
+static void sort(T[]) <T> = sortArray({1}, 0, len({1}), {order:T})
+static void sort(T[], Comparator<T>) <T> = sortArray({1}, 0, len({1}), {2})
+static boolean equals(T[], T[]) <T> = sameItems({1}, {2}, {same2:T})
+static int hashCode(T[]) <T> = itemsHash({1}, {hash:T})
+static String toString(T[]) <T> = arrayText({1}, {text:T})
+static List<T> asList(T...) <T> [view] = listOf({1})
+
+class System
+static void arraycopy(T[], int, T[], int, int) <T> = copyArray({1}, {2}, {3}, {4}, {5})
+
+class Objects
+static T requireNonNull(T) <T> [sure] = {1!}
+
+interface Runnable : Object
+abstract void run()
+interface Supplier<T> : Object
+abstract T get()
+interface Consumer<T> : Object
+abstract void accept(T)
+interface BiConsumer<T, U> : Object
+abstract void accept(T, U)
+interface Function<T, R> : Object
+abstract R apply(T)
+interface UnaryOperator<T> : Function<T, T>
+abstract T apply(T)
+interface BiFunction<T, U, R> : Object
+abstract R apply(T, U)
+interface BinaryOperator<T> : BiFunction<T, T, T>
+abstract T apply(T, T)
+interface Predicate<T> : Object
+abstract boolean test(T)
+interface BiPredicate<T, U> : Object
+abstract boolean test(T, U)
+interface IntPredicate : Object
+abstract boolean test(int)
+interface IntUnaryOperator : Object
+abstract int applyAsInt(int)
+interface IntBinaryOperator : Object
+abstract int applyAsInt(int, int)
+interface IntFunction<R> : Object
+abstract R apply(int)
+interface IntConsumer : Object
+abstract void accept(int)
+interface IntSupplier : Object
+abstract int getAsInt()
+interface BooleanSupplier : Object
+abstract boolean getAsBoolean()
+interface DoubleUnaryOperator : Object
+abstract double applyAsDouble(double)
+interface DoubleBinaryOperator : Object
+abstract double applyAsDouble(double, double)
+interface ToIntFunction<T> : Object
+abstract int applyAsInt(T)
+interface ToDoubleFunction<T> : Object
+abstract double applyAsDouble(T)
+interface ToLongFunction<T> : Object
+abstract long applyAsLong(T)
+interface Comparator<T> : Object
+abstract int compare(T, T)
+static Comparator<T> comparingInt(ToIntFunction<T>) <T> = comparingInt({1})
+static Comparator<T> comparingDouble(ToDoubleFunction<T>) <T> = comparingDouble({1})
+static Comparator<T> comparingLong(ToLongFunction<T>) <T> = comparingLong({1})
+static Comparator<T> comparing(Function<T, U>) <T, U> = comparingBy({1}, {order:U})
+static Comparator<T> naturalOrder() <T> = {order:T}
+static Comparator<T> reverseOrder() <T> = reversed({order:T})
+Comparator<T> reversed() = reversed({0})
+static Comparator<T> comparing(Function<T, U>, Comparator<U>) <T, U> = comparingBy({1}, {2})
+Comparator<T> thenComparing(Comparator<T>) = thenComparing({0}, {1})
+Comparator<T> thenComparing(Function<T, U>) <U> = thenComparing({0}, comparingBy({1}, {order:U}))
+Comparator<T> thenComparing(Function<T, U>, Comparator<U>) <U> = thenComparing({0}, comparingBy({1}, {2}))
+Comparator<T> thenComparingDouble(ToDoubleFunction<T>) = thenComparing({0}, comparingDouble({1}))
+Comparator<T> thenComparingLong(ToLongFunction<T>) = thenComparing({0}, comparingLong({1}))
+Comparator<T> thenComparingInt(ToIntFunction<T>) = thenComparing({0}, comparingInt({1}))

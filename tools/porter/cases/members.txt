@@ -1,0 +1,257 @@
+=== private methods are not overridden
+static class A { private String f() { return "A"; } String g() { return f() + h(); } static String h() { return "a"; } String k = "ka"; String key() { return k; } }
+static class B extends A { String f() { return "B"; } static String h() { return "b"; } String k = "kb"; }
+main:
+B b = new B();
+A a = b;
+System.out.println(b.g() + " " + b.f() + " " + a.k + b.k + a.key() + ((A) b).k);
+---
+Aa B kakbkaka
+=== private methods of the same name in three classes
+static class A { private int f(int x) { return x + 1; } int all(int x) { return f(x); } }
+static class B extends A { private int f(int x) { return x + 10; } int more(int x) { return f(x) + all(x); } }
+static class C extends B { int f(int x) { return x + 100; } int f() { return 7; } }
+main:
+C c = new C();
+System.out.println(c.all(1) + " " + c.more(1) + " " + c.f(1) + " " + c.f());
+---
+2 13 101 7
+=== initializers in the order of the text
+static class A { int a = 1; { a += 2; b = 7; } int b = a; int c; { c = b * 10; } A() { c++; } A(int x) { this(); c += x; } }
+static class S { static int n = 2; static int m = twice(); static { m += n; } static int twice() { return n * 2; } }
+main:
+A x = new A(5);
+System.out.println(x.a + " " + x.b + " " + x.c + " " + S.m);
+---
+3 3 36 6
+=== patterns
+interface Shape { default String name() { return "shape"; } }
+static class Ball implements Shape { int r = 3; public String name() { return "ball"; } }
+static class Box implements Shape { int w = 4; }
+static String tell(Shape s) {
+    if (s instanceof Ball b && b.r > 2) return "ball" + b.r;
+    if (!(s instanceof Box b)) return "other";
+    return "box" + b.w;
+}
+main:
+System.out.println(tell(new Ball()) + " " + tell(new Box()) + " " + tell(null) + " " + new Ball().name() + " " + new Box().name());
+---
+ball3 box4 other ball shape
+=== constants of an interface
+interface Sizes { int SMALL = 3; int BIG = SMALL * 100; String NAME = "n" + SMALL; String LONG = NAME + '-' + BIG + true; }
+static class Use implements Sizes { static final String OWN = "a" + "b"; int both() { return SMALL + BIG; } }
+main:
+System.out.println(new Use().both() + Sizes.NAME + Use.BIG + Use.OWN + Sizes.LONG);
+---
+303n3300abn3-300true
+=== constants whose type is not the type of their value
+static final double D = 1;
+static final int A = 'a';
+static final char C = 65;
+static final long L = 'b';
+static final float F = 2;
+static final int N = -5;
+static final byte B = 'c';
+static final String S = "n" + D + A + C + L + F + N + B;
+static final String T = 'x' + S.length() + "" + 'x' + 1;
+static final String U = "" + (char) 66 + (A + 1) + -3 + 1.5f + 2.50 + 10L + 0x1F;
+main:
+System.out.println(S + " " + T + " " + U + " " + S.length());
+switch ("n1.097A982.0-599") { case S: System.out.println("same"); break; default: System.out.println("other"); }
+---
+n1.097A982.0-599 136x1 B98-31.52.51031 16
+same
+=== constant texts with signs, escapes and names
+static final int ONE = 1, SAME = ONE;
+static final long WIDE = 7;
+static final boolean YES = true;
+static final char TAB = '\t', QUOTE = '"';
+static final String V = "" + 0xFFFFFFFF + 'c' + 1 + 2 + true + 0x8000000000000000L + -2147483648 + (1 + 2) + 1 / 2;
+static final String W = "a\"b" + '\'' + '\\' + "{x}" + TAB + QUOTE + '\u0041' + "\101\60";
+static final String X = "" + SAME + WIDE + YES + ONE + (ONE + SAME) + ("y" + ONE) + ('a' + ONE);
+static class Other { static final String V = "o" + Main.V.length() + Other.HERE; static final String HERE = "h" + ONE; }
+main:
+System.out.println(V);
+System.out.println(W);
+System.out.println(X + Other.V);
+---
+-1c12true-9223372036854775808-214748364830
+a"b'\{x}	"AA0
+17true12y198o42h1
+=== constants are there before their class starts
+static int early = later() + Late.N;
+static int later() { return B * 2 + M; }
+static final byte B = (byte) 200;
+static final int M = B > 3 ? 10 : 20;
+static final int BOXED = Integer.valueOf(9);
+static class Late { static final int N = 4 * M; static final String TEXT = "t" + (char) (N + 1); }
+main:
+System.out.println(early + " " + Late.TEXT + BOXED);
+---
+-12 tQ9
+=== constant fields are there before the constructor
+static class P { P() { show(); } void show() { System.out.print("P"); } }
+static class C extends P {
+    final int x = 5;
+    int y = 6;
+    final String s = "s" + x;
+    final String t = "t" + y;
+    final Integer boxed = 7;
+    void show() { System.out.print(x + " " + y + " " + s + " " + t + " " + boxed + ";"); }
+}
+main:
+new C().show();
+System.out.println();
+---
+5 0 s5 null null;5 6 s5 t6 7;
+=== a constant field read through this
+static class P { P() { show(); } void show() { } }
+static class C extends P {
+    final int x = 5;
+    final String s = "s";
+    void show() { System.out.print(x + "" + this.x + s + this.s + ";"); }
+}
+static class D extends C { void show() { System.out.print(x + s + ","); super.show(); } }
+main:
+new C().show();
+new D().show();
+System.out.println(new C().x);
+---
+50snull;55ss;5s,50snull;5s,55ss;50snull;5
+=== a constant field without an early look
+static class Box {
+    private static final int SIDE = 4;
+    final int size = SIDE * SIDE;
+    final String name = "box" + size;
+    final double half = size / 2.0;
+    final char mark = 'm';
+    int[] cells = new int[size];
+    int area() { return size + cells.length; }
+}
+main:
+Box b = new Box();
+Supplier<String> f = () -> b.name + b.size + b.mark;
+System.out.println(b.area() + " " + b.name + " " + b.half + " " + (char) (b.mark + 1) + f.get());
+---
+32 box16 8.0 nbox1616m
+=== static fields of a generic class
+static class Box<T> {
+    static int made = 0;
+    static final int LIMIT = 3;
+    T v;
+    Box(T v) { this.v = v; made++; }
+}
+main:
+new Box<>(1);
+new Box<>("a");
+Box<Integer> b = new Box<>(2);
+System.out.println(Box.made + " " + Box.LIMIT + " " + b.v);
+---
+3 3 2
+=== static members of a generic class that count its objects
+static class Ids<T> {
+    static int next = 10;
+    static int asked;
+    static { next *= 2; }
+    final int id = next++;
+    T v;
+    static int count() { asked++; return next; }
+    static <E> Ids<E> make(E v) { Ids<E> out = new Ids<>(); out.v = v; return out; }
+    int left() { return count() - id; }
+    static class Range { int size() { return next - 20; } }
+}
+main:
+Ids<Integer> a = new Ids<>();
+Ids<String> b = Ids.make("b");
+Ids<Integer> c = new Ids<>();
+System.out.println(a.id + " " + b.id + b.v + " " + c.id + " " + a.left() + b.left() + " " + Ids.count() + " " + Ids.asked + new Ids.Range().size());
+---
+20 21b 22 32 23 33
+=== an enum with a constant field
+enum Level { LOW(1), HIGH(5); final int base = 100; final int n; Level(int n) { this.n = n + base; } int total() { return n + base; } }
+main:
+System.out.println(Level.HIGH.total() + " " + Level.LOW.n + " " + Level.LOW.base);
+---
+205 101 100
+=== a loop on a constant
+static final boolean GO = true;
+static int find() { int i = 0; while (GO) { i++; if (i > 4) return i; } }
+main:
+System.out.println(find());
+---
+5
+=== a constant number takes the type of the character beside it
+static final int K = 98;
+static final int CAST = (int) 99L;
+static boolean no() { return false; }
+main:
+char x = 'X';
+final int local = 100;
+final int later;
+later = 101;
+int i = 0;
+System.out.print(no() ? x : K);
+System.out.print(no() ? x : CAST);
+System.out.print(no() ? x : local);
+System.out.print(no() ? x : later);
+System.out.print(no() ? x : i);
+System.out.print(no() ? x : K + 5);
+System.out.print(no() ? x : -1);
+System.out.print(no() ? x : 70000);
+System.out.println(no() ? 1 : x);
+byte b = K;
+char c = local;
+short s = CAST + 1;
+switch (c) { case local: System.out.println("" + b + c + s); }
+---
+bcd1010g-170000X
+98d100
+=== numbers in a switch over characters
+static int kind(char c) {
+    switch (c) {
+        case 'a': case 'e': return 1;
+        case 48: return 2;
+        default: return c > 'm' ? 3 : 4;
+    }
+}
+main:
+System.out.println(kind('a') + "" + kind('e') + kind('0') + kind('z') + kind('b'));
+byte b = (byte) 200;
+short s = (short) 70000;
+System.out.println(b + " " + s + " " + (b & 0xff) + " " + (char) (b & 0x7f) + " " + (b >>> 4) + " " + (byte) (b >> 1));
+---
+11234
+-56 4464 200 H 268435452 -28
+=== a value that is assigned in branches
+static int pick(int n) {
+    final int x;
+    int y;
+    if (n > 3) { x = 1; y = n; } else if (n > 1) { x = 2; y = -n; } else { x = 3; y = 0; }
+    int z = y++ + ++y;
+    return x * 100 + z;
+}
+main:
+System.out.println(pick(5) + " " + pick(2) + " " + pick(0));
+---
+112 198 302
+=== an array that changes during its loop
+main:
+int[] a = {1, 2, 3};
+for (int x : a) { a[2] = 9; System.out.print(x + " "); }
+for (int x : a) { a = new int[]{7, 7, 7}; System.out.print(x + " "); }
+List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+for (int x : l) { l.set(2, 8); System.out.print(x + " "); }
+System.out.println(a[0]);
+---
+1 2 9 1 2 9 1 2 8 7
+=== text in loops and conditions
+main:
+String s = "";
+for (char c = 'a'; c <= 'e'; c += 2) s += c;
+for (int i = 0; i < 3; i++) s += i + 1;
+s += 'x' + 1;
+s += (char) ('x' + 1);
+s = 1 + 2 + s + 1 + 2;
+System.out.println(s + 1.0f + 2.5 + null + true + 'c' + 10L);
+---
+3ace123121y121.02.5nulltruec10

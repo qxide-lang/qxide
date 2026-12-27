@@ -1,0 +1,54 @@
+=== a method that calls itself
+static int fact(int n) { return n <= 1 ? 1 : n * fact(n - 1); }
+static boolean even(int n) { return n == 0 || odd(n - 1); }
+static boolean odd(int n) { return n != 0 && even(n - 1); }
+main:
+System.out.println(fact(5) + " " + even(10));
+---
+!J0405
+=== static fields with effects
+static class Noisy { static int n = start(); static int start() { System.out.println("start"); return 1; } }
+main:
+System.out.println("main");
+System.out.println(Noisy.n);
+---
+!J0408
+=== an object without a text
+static class Thing { }
+main:
+System.out.println("" + new Thing());
+---
+!J0409
+=== a generic class that is never used
+static class Holder<T> { T value; }
+main:
+System.out.println("x");
+---
+!J0410
+=== a sine
+main:
+System.out.println(String.format("%.10f %.6f", Math.sin(1.0), Math.pow(2.0, 0.5)));
+---
+0.8414709848 1.414214
+!J0402
+=== a text with an emoji
+main:
+System.out.println("a😀b".length());
+---
+!J0406
+=== a change during a loop
+main:
+Map<String, Integer> m = new HashMap<>();
+m.put("a", 1);
+for (String k : m.keySet()) m.remove(k);
+---
+!J0407
+=== a set of enum values
+enum E { A, B }
+main:
+Set<E> s = new HashSet<>();
+s.add(E.B);
+s.add(E.A);
+System.out.println(s);
+---
+!J0403

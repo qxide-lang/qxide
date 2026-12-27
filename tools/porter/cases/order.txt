@@ -1,0 +1,92 @@
+=== the order of the arguments of library calls
+static StringBuilder log = new StringBuilder();
+static int count = 0;
+static int step(int v) { log.append(v); count++; return v; }
+static List<Integer> list(int v) { log.append(v); count++; return new ArrayList<>(List.of(5, 6, 7)); }
+static String name(int v) { log.append(v); count++; return "k" + v; }
+static String done() { String s = log.toString(); log.setLength(0); return s; }
+main:
+Map<String, Integer> m = new HashMap<>();
+int[] a = {1, 2, 3, 4, 5, 6};
+System.out.println(list(1).set(step(2), step(3)) + " " + done());
+System.out.println(list(1).containsAll(new HashSet<>(list(2))) + " " + done());
+System.out.println(list(1).subList(step(0), step(2)) + " " + done());
+System.arraycopy(a, step(1), a, step(2), step(3));
+System.out.println(Arrays.toString(a) + " " + done());
+System.out.println(m.getOrDefault(name(1), step(2)) + " " + done());
+System.out.println(m.merge(name(1), step(2), (x, y) -> x + y) + " " + done());
+System.out.println(name(1).indexOf(name(2), step(3)) + " " + done());
+System.out.println(name(1).equalsIgnoreCase(name(2)) + " " + done());
+System.out.println(Integer.toString(step(5), step(2)) + " " + done());
+System.out.println(Math.max(step(1), step(2)) + Math.floorMod(step(3), step(2)) + " " + done());
+System.out.println(Character.compare((char) step(1), (char) step(2)) + " " + done());
+count = 0;
+System.out.println(list(1).get(count) + " " + new ArrayList<Integer>(step(1)).size() + count);
+---
+7 123
+true 12
+[5, 6] 102
+[1, 2, 2, 3, 4, 6] 123
+2 12
+2 12
+-1 123
+false 12
+101 52
+3 1232
+-1 12
+6 02
+=== the element of a search is computed after the list
+static StringBuilder log = new StringBuilder();
+static List<String> list() { log.append("list "); return new ArrayList<>(List.of("a", "b")); }
+static String word() { log.append("word "); return "b"; }
+main:
+System.out.println(list().contains(word()) + " " + list().indexOf(word()) + " " + list().remove(word()) + " " + log.toString().trim());
+---
+true 1 true list word list word list word
+=== a longer copy of an array of objects
+main:
+Integer[] a = {5, 6};
+String[] s = {"x", null};
+int[] n = {7};
+System.out.println(Arrays.toString(Arrays.copyOf(a, 3)) + Arrays.toString(Arrays.copyOfRange(s, 0, 3)) + Arrays.toString(Arrays.copyOf(n, 2)));
+System.out.println(a[0] + a[1] + " " + s[0]);
+---
+[5, 6, null][x, null, null][7, 0]
+11 x
+=== a call whose value is not used
+main:
+System.out.println("ok");
+Integer.parseInt("x");
+System.out.println("no");
+---
+ok
+!stops
+=== a call on a list whose value is not used
+main:
+List<Integer> l = new ArrayList<>();
+System.out.println("ok");
+l.get(0);
+System.out.println("no");
+---
+ok
+!stops
+=== a check that is not null
+main:
+String none = null;
+System.out.println("ok");
+Objects.requireNonNull(none);
+System.out.println("no");
+---
+ok
+!stops
+=== a check inside a lambda
+main:
+List<String> l = List.of("1", "x", "2");
+l.forEach(s -> System.out.println(s.length()));
+l.forEach(s -> Integer.parseInt(s));
+System.out.println("no");
+---
+1
+1
+1
+!stops

@@ -1,0 +1,209 @@
+=== the library
+main:
+List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+Deque<Integer> d = new ArrayDeque<>();
+Queue<Integer> q = new ArrayDeque<>();
+PriorityQueue<Integer> p = new PriorityQueue<>();
+Map<String, Integer> m = new HashMap<>();
+int[] a = {1, 2, 3};
+char[] cs = {'a', 'b'};
+String s = "abc", none = null;
+int minus = -1, zero = 0;
+---
+l.get(minus)
+l.get(3)
+l.set(3, 1)
+l.set(minus, 1)
+l.remove(minus)
+l.remove(3)
+l.add(4, 9); l.size()
+l.add(minus, 9); l.size()
+l.addAll(4, List.of(1)); l.size()
+l.addAll(minus, List.of(1)); l.size()
+l.subList(2, 1).size()
+l.subList(minus, 1).size()
+l.subList(0, 4).size()
+new ArrayList<Integer>().getFirst()
+new ArrayList<Integer>().getLast()
+new ArrayList<Integer>().removeFirst()
+new ArrayList<Integer>().removeLast()
+new ArrayList<Integer>(minus).size()
+new HashMap<String, Integer>(minus).size()
+new LinkedHashMap<String, Integer>(minus).size()
+new HashSet<Integer>(minus).size()
+new LinkedHashSet<Integer>(minus).size()
+new PriorityQueue<Integer>(zero).size()
+new StringBuilder(minus).length()
+a[minus]
+a[3]
+s.charAt(minus)
+s.charAt(3)
+s.substring(minus)
+s.substring(4)
+s.substring(0, 4)
+s.substring(minus, 2)
+s.repeat(minus)
+s.compareTo(none)
+s.contains(none)
+s.indexOf(none)
+s.startsWith(none)
+s.endsWith(none)
+s.concat(none)
+s.replace("a", none)
+s.replace(none, "a")
+String.valueOf(cs, 1, 2)
+String.valueOf(cs, 3, 0)
+new String(cs, minus, 1)
+new String(cs, 0, minus)
+String.join(",", (List<String>) null)
+Arrays.copyOfRange(a, 2, 1).length
+Arrays.copyOfRange(a, 4, 5).length
+Arrays.copyOfRange(a, minus, minus).length
+Arrays.copyOf(a, minus).length
+System.arraycopy(a, 0, a, 0, minus); a[0]
+System.arraycopy(a, 2, a, 0, 2); a[0]
+System.arraycopy(a, 0, a, 2, 2); a[0]
+System.arraycopy(a, 4, a, 0, 0); a[0]
+System.arraycopy(a, minus, a, 0, 1); a[0]
+d.pop()
+d.removeFirst()
+d.removeLast()
+d.getFirst()
+d.getLast()
+d.remove()
+d.element()
+d.add(m.get("x"))
+d.push(m.get("x")); d.size()
+d.addAll(Arrays.asList(1, m.get("x"))); d.size()
+new ArrayDeque<Integer>(Arrays.asList(1, m.get("x"))).size()
+q.remove()
+q.element()
+q.offer(m.get("x"))
+p.remove()
+p.element()
+p.add(m.get("x"))
+p.addAll(Arrays.asList(1, m.get("x"))); p.size()
+new PriorityQueue<Integer>(Arrays.asList(1, m.get("x"))).size()
+Integer.parseInt("x"); 1
+Integer.valueOf(none); 1
+Objects.requireNonNull(none); 1
+s.charAt(9); 1
+s.substring(9); 1
+none.length(); 1
+l.get(9); 1
+m.get("x").intValue(); 1
+l.forEach(x -> s.charAt(x + 1)); 1
+Integer.parseInt("")
+Integer.parseInt("+")
+Integer.parseInt("-")
+Integer.parseInt("1x")
+Integer.parseInt(" 1")
+Integer.parseInt("1_0")
+Integer.parseInt("9", 8)
+Integer.parseInt("1", 1)
+Integer.parseInt("1", 37)
+Integer.parseInt("2147483648")
+Integer.parseInt(none)
+Integer.valueOf(none)
+Long.parseLong("")
+Long.parseLong("5L")
+Long.parseLong("9223372036854775808")
+5 / zero
+5 % zero
+5L / zero
+Math.floorMod(5, zero)
+Math.floorDiv(5, zero)
+Math.floorMod(5L, zero)
+Math.floorDiv(5L, zero)
+none.length()
+none.isEmpty()
+none.trim()
+none.charAt(0)
+none.hashCode()
+none.toString()
+none.equals("a")
+m.get("x") + 1
+m.get("x").intValue()
+m.get("x").toString()
+m.get("x").equals(1)
+m.get("x").compareTo(1)
+m.merge("a", m.get("x"), Integer::sum)
+List.of("a", none).size()
+List.copyOf(Arrays.asList(1, m.get("x"))).size()
+Set.of(zero, 0).size()
+Set.copyOf(Arrays.asList(1, m.get("x"))).size()
+new Random(1).nextInt(zero)
+new Random(1).nextInt(minus)
+new Random(1).nextInt(5, 5)
+Objects.requireNonNull(none)
+Objects.requireNonNull(m.get("x"))
+Collections.swap(l, 0, 3); l.size()
+List<Integer> n = Arrays.asList(1, m.get("x")); Collections.sort(n); n.size()
+=== the language
+enum Color { RED, GREEN }
+static class Animal {
+    String name; Animal next; int[] data;
+    int size() { return 1; }
+}
+static class Dog extends Animal { int bark() { return 2; } }
+main:
+Animal animal = new Animal();
+Dog noDog = null;
+Color noColor = null;
+int[] noArray = null;
+List<String> noList = null;
+Integer noNumber = null;
+Boolean noAnswer = null;
+String none = null;
+List<Integer> numbers = new ArrayList<>();
+numbers.add(null);
+int[] a = {1, 2, 3};
+int[][] grid = {{1}, {2}};
+int minus = -1, zero = 0, x = 5;
+long y = 5;
+---
+((Dog) animal).bark()
+animal.name.length()
+animal.next.size()
+animal.next.next
+animal.next.name = "a"; x
+animal.data[0]
+animal.data.length
+noDog.bark()
+noDog.name
+noArray[0]
+noArray.length
+for (int v : noArray) { x += v; }; x
+for (String v : noList) { x++; }; x
+for (int v : numbers) { x += v; }; x
+int v = numbers.get(0); v
+int v = noNumber; v
+long v = noNumber; v
+noNumber + 1
+noNumber == 5
+x += noNumber; x
+noNumber++; noNumber
+a[noNumber]
+(x > 4 ? noNumber : 0)
+noAnswer ? 1 : 2
+!noAnswer
+if (noAnswer) { x++; }; x
+switch (none) { case "a": x++; }; x
+switch (noColor) { case RED: x++; }; x
+switch (noNumber) { case 1: x++; }; x
+noColor.name()
+noColor.ordinal()
+Color.valueOf("BLUE")
+Color.values()[2]
+x /= zero; x
+x %= zero; x
+y %= zero; y
+x / (x - 5)
+a[3] += 1; a[0]
+a[minus]++; a[0]
+grid[2][0]
+grid[0][1]
+new int[minus].length
+new int[2][minus].length
+new String[minus].length
+if (x == 5) throw new IllegalStateException("bad"); x
