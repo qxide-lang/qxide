@@ -1,7 +1,10 @@
-// OpenQASM 3 output.
+// OpenQASM 3 output; read.rs is the other direction.
 
 use crate::{Circuit, Gate, Op};
 use std::collections::BTreeSet;
+
+mod read;
+pub use read::QasmError;
 
 impl Gate {
     pub(crate) fn qasm(self) -> String {

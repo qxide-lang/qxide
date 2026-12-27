@@ -104,6 +104,11 @@ impl StandardGate {
         self.0 .2
     }
 
+    pub(crate) fn op(self, angles: &[f64], qubits: &[usize]) -> Op {
+        let (base, n) = self.parts(angles);
+        Op::matrix(base, qubits[..n].to_vec(), qubits[n..].to_vec())
+    }
+
     // The base gate and how many controls come before its targets.
     fn parts(self, a: &[f64]) -> (Base, usize) {
         use Base::*;
@@ -543,7 +548,49 @@ impl Op {
         }
     }
 
-    fn controlled(self, by: &[usize]) -> Op {
+    /// The principal power of a gate, for the gates that have one with a name.
+    pub(crate) fn power(&self, k: f64) -> Option<Op> {
+        use std::f64::consts::{FRAC_PI_4, PI, TAU};
+        use Base::*;
+        let (base, controls, targets) = match self {
+            Op::Gate(g, q) => (One(*g), vec![], vec![*q]),
+            Op::Cx(c, t) => (One(Gate::X), vec![*c], vec![*t]),
+            Op::Ccx(a, b, t) => (One(Gate::X), vec![*a, *b], vec![*t]),
+            Op::Matrix(m) => (m.base, m.controls.clone(), m.targets.clone()),
+            _ => return None,
+        };
+        // Phases count from -π to π, so that a root turns the shorter way.
+        let phase = |a: f64| k * (a - TAU * ((a - PI) / TAU).ceil());
+        // A turn by more than 2π in either direction has other principal roots.
+        let turn = |a: f64| (a.abs() < TAU).then_some(k * a);
+        // x to the power k, for a turn of kπ around its axis.
+        let x = |k: f64| U(k * PI, -FRAC_PI_2, FRAC_PI_2, k * FRAC_PI_2);
+        let base = match base {
+            One(Gate::Z) => P(phase(PI)),
+            One(Gate::S) => P(phase(FRAC_PI_2)),
+            One(Gate::Sdg) => P(phase(-FRAC_PI_2)),
+            One(Gate::T) => P(phase(FRAC_PI_4)),
+            One(Gate::Tdg) => P(phase(-FRAC_PI_4)),
+            P(a) => P(phase(a)),
+            GPhase(a) => GPhase(phase(a)),
+            One(Gate::X) => x(k),
+            Sx => x(k / 2.0),
+            Sxdg => x(-k / 2.0),
+            Y => U(k * PI, 0.0, 0.0, k * FRAC_PI_2),
+            Id => Id,
+            One(Gate::Rx(a)) => One(Gate::Rx(turn(a)?)),
+            One(Gate::Ry(a)) => One(Gate::Ry(turn(a)?)),
+            One(Gate::Rz(a)) => One(Gate::Rz(turn(a)?)),
+            Rxx(a) => Rxx(turn(a)?),
+            Ryy(a) => Ryy(turn(a)?),
+            Rzz(a) => Rzz(turn(a)?),
+            Rzx(a) => Rzx(turn(a)?),
+            _ => return None,
+        };
+        Some(Op::matrix(base, controls, targets))
+    }
+
+    pub(crate) fn controlled(self, by: &[usize]) -> Op {
         let with = |own: &[usize]| [by, own].concat();
         match self {
             Op::Gate(g, q) => Op::matrix(Base::One(g), with(&[]), vec![q]),
@@ -600,14 +647,8 @@ impl Circuit {
         for &a in angles {
             crate::circuit::check_angle(name, a);
         }
-        let mut controls: Vec<usize> = qubits.iter().map(|q| self.own(q)).collect();
-        let (base, n) = gate.parts(angles);
-        let targets = controls.split_off(n);
-        self.push_matrix(base, controls, targets);
-    }
-
-    pub(crate) fn push_matrix(&mut self, base: Base, controls: Vec<usize>, targets: Vec<usize>) {
-        match Op::matrix(base, controls, targets) {
+        let qubits: Vec<usize> = qubits.iter().map(|q| self.own(q)).collect();
+        match gate.op(angles, &qubits) {
             Op::Gate(g, q) => self.push_gate(g, q),
             Op::Cx(c, t) => self.push_cx(c, t),
             Op::Ccx(a, b, t) => self.push_ccx(a, b, t),

@@ -1876,3 +1876,14 @@ control(c, r) adjoint f(q);   // Qubit과 QReg를 섞어 쓰고 겹쳐 쓸 수 �
 | --- | --- |
 | `Q0331` | 게이트가 아닌 일을 하는 함수에 `adjoint`나 `control`을 씀 |
 | `Q0332` | `adjoint`나 `control` 뒤에 호출이 없거나 제어 큐비트가 없음 |
+
+### 21.3 OpenQASM 읽기
+
+`Circuit::from_qasm`(`src/qasm/read.rs`)은 글을 읽으면서 바로 회로로 바꾼다. 반복문은 펼치고, 게이트 정의는 부른 자리에 펼친다. `qxide qasm circuit.qasm`이 이 기능을 쓴다.
+
+- **읽는 것**: `qubit`, `bit`, `qreg`, `creg`, 물리 큐비트(`$0`), 게이트 정의, 수정자 `ctrl`, `negctrl`, `inv`, `pow`, `gphase`, `measure`, `reset`, 측정한 비트의 `if`/`else`(`&&`, `||`, `!`, 레지스터와 수의 비교 포함), 상수 범위의 `for`, `const`, `let`. `stdgates.inc`와 `qelib1.inc`의 이름은 `include`가 있을 때만 쓸 수 있다.
+- **건너뛰는 것**: `barrier`, `pragma`, 주석(annotation). 회로가 계산하는 값을 바꾸지 않는다.
+- **거부하는 것**: `def`, `while`, `input`, `delay`, `if` 안의 `measure` 등. 조용히 빼지 않고 줄과 열을 적은 오류로 알린다.
+- **전역 위상**: `U`, `u2`, `u3`의 위상은 OpenQASM 규격을 따른다. Qiskit의 읽기 도구는 이 셋을 다른 위상으로 읽으므로, `ctrl @ U(...)`처럼 직접 제어하면 Qiskit과 결과가 다를 수 있다.
+- **한도**: 짧은 글로 끝없는 일을 시킬 수 없게 연산 수, 읽는 단계, 큐비트 수, 중첩 깊이에 상한이 있다.
+- **검증**: `ci/check_qasm_read.py`가 Qiskit이 쓴 무작위 회로를 읽고 다시 쓴 뒤 유니터리를 비교한다.

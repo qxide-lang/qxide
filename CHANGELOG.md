@@ -18,6 +18,7 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 - **Standard gates**: `.qx` programs can use all 53 standard gates of OpenQASM 3 and Qiskit, such as `cz`, `swap`, `cp`, `u` and `rzz`. Angles come after the qubits: `cp(a, b, PI / 4)`. A function of the program with the same name is still used instead. They cannot be sent to a device with `--backend` yet.
 - **`adjoint` and `control`**: `adjoint f(q);` runs the gates of `f` backwards and `control(c) f(q);` runs them only where `c` is 1. Both work on every function that only applies gates; anything else is reported before the program runs (`Q0331`, `Q0332`).
 - **`StandardGate`, `Circuit::standard_gate`, `Circuit::adjoint` and `Circuit::control`** in the Rust library do the same for circuits built in Rust.
+- **Reading OpenQASM 3**: `Circuit::from_qasm` in the Rust library reads OpenQASM 3 programs, and OpenQASM 2 programs that use `qelib1.inc`: gate definitions, the modifiers `ctrl`, `negctrl`, `inv` and `pow`, measurements, `if` on measured bits, and `for` loops over constants. `qxide qasm circuit.qasm` prints such a file as Qxide writes it. Statements without a counterpart in a circuit, such as `def` or `while`, are errors with a line and column.
 
 ### Changed
 

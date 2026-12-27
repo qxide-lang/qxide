@@ -78,7 +78,7 @@ Commands:
   run [FILE] --backend ibm:DEVICE    {}
                                      {}
   check [FILE]                       Check a .qx program for errors without running it
-  qasm [FILE] [-- ARGS...]           Print the OpenQASM 3 circuit built by a .qx program
+  qasm [FILE] [-- ARGS...]           Print the OpenQASM 3 circuit built by a .qx program or read from a .qasm file
   build [FILE] [-o OUT] [--engine E] [--shots N] [--seed S] [--allow fs|ffi]
                                      {}
   test [FILE|DIR] [--filter TEXT]    {}

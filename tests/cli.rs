@@ -95,6 +95,27 @@ fn check_accepts_examples_and_qasm_prints_openqasm() {
 }
 
 #[test]
+fn qasm_reads_a_qasm_file() {
+    let path = tmp_qx(
+        "bell.qasm",
+        "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\ncreg c[2];\nh q[0];\nCX q[0], q[1];\nmeasure q -> c;\n",
+    );
+    let out = qxide(&["qasm", &path]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let want = "qubit[2] q;\nbit[2] c;\nh q[0];\ncx q[0], q[1];\nc[0] = measure q[0];\nc[1] = measure q[1];\n";
+    assert!(text.ends_with(want), "{text}");
+    let path = tmp_qx("bad.qasm", "OPENQASM 3.0;\nqubit q;\nfoo q;\n");
+    let out = qxide(&["qasm", &path]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("bad.qasm:3:1: there is no gate called `foo`"),
+        "{err}"
+    );
+}
+
+#[test]
 fn check_reports_errors_with_line_and_column() {
     // CRLF line endings, as a Windows checkout may produce.
     let path = tmp_qx(

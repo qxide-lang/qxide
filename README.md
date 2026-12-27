@@ -142,6 +142,7 @@ note: qubit consumed here
 - Gates and operations: `h`, `x`, `z`, `s`, `sdg`, `t`, `tdg`, `rx`, `ry`, `rz`, `cx`, `ccx`, `reset`, `measure`, `discard`
 - Standard gates under their OpenQASM and Qiskit names (`y`, `cz`, `swap`, `cp`, `u`, `rzz`, `ecr` and more, 53 in all), with angles after the qubits: `cp(a, b, PI / 4)`
 - `adjoint f(q);` and `control(c) f(q);` for every function that only applies gates (see `examples/qx/fourier.qx`)
+- OpenQASM: `qxide qasm program.qx` writes OpenQASM 3, `qxide qasm circuit.qasm` reads OpenQASM 2 or 3 and writes it back
 - Control flow: `if` on a measured `Bit` lowers to a classical feed-forward branch in OpenQASM 3
 - Register output: `r.toBinary()` and `r.asInt()`
 - Qubit functions: parameters borrowed by default or moved with `consume`, `Qubit`/`QReg` return values, and gate-only calls inside `if` on a measured `Bit` (see `examples/qx/functions.qx`, `examples/qx/teleport_fn.qx`)

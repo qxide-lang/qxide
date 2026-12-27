@@ -139,6 +139,47 @@ impl Circuit {
         }
     }
 
+    /// How many qubits the circuit uses, counting a slot that is reused only once.
+    pub fn num_qubits(&self) -> usize {
+        self.n_qubits
+    }
+
+    /// Every classical bit of the circuit, in the order of the register `c` in its OpenQASM.
+    pub fn bits(&self) -> BitReg {
+        let circuit = self.id;
+        let bits = (0..self.n_bits).map(|index| Bit { circuit, index });
+        BitReg {
+            bits: bits.collect(),
+        }
+    }
+
+    // Slots for `n` qubits in all, for circuits that are not recorded through `Qubit`s.
+    pub(crate) fn grow(&mut self, n: usize) {
+        while self.n_qubits < n {
+            self.n_qubits += 1;
+            self.groups.add_slot();
+            self.locked.push(0);
+        }
+    }
+
+    // The entanglement groups after `op` at top level.
+    pub(crate) fn join_groups(&mut self, op: &Op) {
+        match op {
+            Op::Measure { qubit, .. } | Op::Reset(qubit) => self.groups.detach(*qubit),
+            Op::If { body, .. } => {
+                for op in body {
+                    if !matches!(op, Op::Reset(_)) {
+                        self.join_groups(op);
+                    }
+                }
+            }
+            _ => {
+                let mut first = None;
+                op.each_qubit(&mut |q| self.groups.union(*first.get_or_insert(q), q));
+            }
+        }
+    }
+
     pub(crate) fn own(&self, q: &Qubit) -> usize {
         // Catch the one mistake the type system cannot prevent (a qubit from another circuit) at runtime.
         assert_eq!(q.circuit, self.id, "used a qubit from another circuit");

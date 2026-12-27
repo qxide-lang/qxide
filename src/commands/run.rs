@@ -116,6 +116,19 @@ pub(crate) fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // `qxide qasm circuit.qasm` reads the circuit and writes it in Qxide's own form.
+    if cmd == "qasm" && path.ends_with(".qasm") {
+        return match qxide::Circuit::from_qasm(&src) {
+            Ok(circuit) => {
+                print!("{}", circuit.to_qasm());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("qxide: {path}:{e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     // Inside a project (a `qxide.toml` above the file), imports resolve to its locked packages.
     let project = match pkg::project::for_entry(std::path::Path::new(&path)) {
         Ok(p) => p,
