@@ -7,6 +7,9 @@ Then:
     python scripts/perf/rust_compare.py [--reps 5] [--ir-reps 3] [--only nbody,matmul] [--values] [--no-budget]
         [--affinity 0xFFFF] [--base OLD_QXIDE] [--rust-dir DIR]
 
+With `CARGO_TARGET_DIR` set for the builds, set it here too: both programs are then looked up in
+its `release` folder. `--rust-dir` still wins for the Rust side.
+
 `--values` adds a column for the programs of bench/compare/qx-values run with
 `--experimental value-semantics` on the jit engine (docs/design/memory-model.md); a benchmark
 without such a copy shows `-`.
@@ -32,8 +35,12 @@ import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXE = '.exe' if os.name == 'nt' else ''
-QXIDE = os.path.join(ROOT, 'target', 'release', 'qxide' + EXE)
-RUST = os.path.join(ROOT, 'bench', 'compare', 'rust', 'target', 'release')
+# As cargo does: `CARGO_TARGET_DIR` (relative to the current folder) replaces the `target` folder of
+# every crate, so both builds end up in the same place.
+TARGET = os.environ.get('CARGO_TARGET_DIR')
+TARGET = os.path.abspath(TARGET) if TARGET else None
+QXIDE = os.path.join(TARGET or os.path.join(ROOT, 'target'), 'release', 'qxide' + EXE)
+RUST = os.path.join(TARGET or os.path.join(ROOT, 'bench', 'compare', 'rust', 'target'), 'release')
 
 # (name, input) chosen so the Rust kernel takes tens of milliseconds.
 CASES = [
