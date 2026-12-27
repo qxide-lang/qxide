@@ -7,6 +7,10 @@ DIR is a checkout of https://github.com/Qiskit/benchpress. The suites are its tr
 `device` runs on the couplings of `FakeTorino`, the others on four abstract topologies. As there,
 the time does not include reading the circuit. Qiskit's results are kept in the work directory, so
 a second run only measures Qxide again. The versions are printed with the results.
+
+Hamiltonians reach Qiskit as one evolution gate, which it may take apart in its own way, and Qxide
+as the plain gates of the usual product formula. With `--flat` both get the plain gates; use
+another work directory for it.
 """
 
 import argparse
@@ -146,6 +150,7 @@ def main():
     parser.add_argument("--suite", nargs="*", help="only these suites")
     parser.add_argument("--match", default="", help="only names that contain this")
     parser.add_argument("--every", type=int, default=1, help="only every n-th test")
+    parser.add_argument("--flat", action="store_true", help="give Qiskit the file that Qxide reads")
     parser.add_argument("--worst", type=int, default=15, help="how many of the worst tests to print")
     parser.add_argument("--seconds", type=float, default=math.inf, help="stop starting Qiskit runs after this time")
     args = parser.parse_args()
@@ -172,6 +177,9 @@ def main():
                 if circuit is None:
                     circuit = bound(load())
                     written(circuit, source)
+                    if args.flat:
+                        text = source.read_text()
+                        circuit = (qasm3 if "OPENQASM 3" in text else qasm2).loads(text)
                 size, pairs = edges(topology, circuit.num_qubits)
                 if circuit.num_qubits > size:
                     continue
@@ -198,12 +206,15 @@ def main():
             jobs.append((key, source, args.work / known[key]["device"]))
 
     lines = "".join(f"{source}\t{device}\n" for _, source, device in jobs)
-    run = subprocess.run([args.exe], input=lines, capture_output=True, text=True)
+    # The output goes to a file, so that a long run can be watched.
+    output = args.work / "qxide.txt"
+    with output.open("w") as file:
+        run = subprocess.run([args.exe], input=lines, stdout=file, stderr=subprocess.PIPE, text=True)
+    results = output.read_text().splitlines()
     if run.returncode:
-        done = len(run.stdout.splitlines())
-        sys.exit(f"{jobs[done][0]}: {run.stderr}")
+        sys.exit(f"{jobs[len(results)][0]}: {run.stderr}")
     rows = []
-    for (key, _, _), line in zip(jobs, run.stdout.splitlines()):
+    for (key, _, _), line in zip(jobs, results):
         cx, depth, seconds = line.split()
         rows.append((key, known[key], int(cx), int(depth), float(seconds)))
     (args.work / "rows.json").write_text(json.dumps(rows))
