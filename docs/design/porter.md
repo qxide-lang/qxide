@@ -160,11 +160,11 @@ notPorted("Main.java:12");
 
 ## 언어에 필요한 변경
 
-변환기를 만들면서 부딪힌 순서와 고치는 크기로 매겼다. 모두 제안이다.
+변환기를 만들면서 부딪힌 순서와 고치는 크기로 매겼다. 2026-12-25에 들어온 것은 아래 절에 따로 적었다. 나머지는 모두 제안이다.
 
 **먼저**
 
-1. 뒤에 선언된 class를 널 가능 필드로 쓰기. `class A { B? b; } class B { A? a; }`가 `Q0236`이다. `src/lang/check.rs`의 `generic_ok`가 필드를 검사할 때 뒤의 class를 아직 class로 모르기 때문이다. 매개변수와 결과에서는 된다. 변환기는 순서를 바꾸고(부모보다 먼저 나온 자식은 부모의 필드에 쓸 수 있다), 그래도 서로 가리키면 빈 인터페이스를 거친다.
+1. (들어감) 뒤에 선언된 class를 널 가능 필드로 쓰기.
 2. 타입을 파일 사이에서 가져오기.
 3. 바꿀 수 있는 정적 상태. 지금은 `Statics`를 인자로 넘기느라 거의 모든 함수의 모양이 바뀔 수 있다.
 4. 문자의 코드를 얻는 함수와 코드로 문자를 만드는 함수. 지금은 ASCII 표에서 찾는다.
@@ -173,11 +173,28 @@ notPorted("Main.java:12");
 
 5. 예외.
 6. 호출 깊이 200의 한도를 늘리거나 설정하게 하기. 재귀 하강 파서와 트리 순회가 걸린다.
-7. enum의 `==`, null, `Map`의 키. `new Color[2]`가 오류 없이 첫 값으로 채워지는 것도 자바의 null과 다르다.
+7. enum의 null(`E?`). `==`와 `Map`의 키는 들어갔다. `new Color[2]`가 오류 없이 첫 값으로 채워지는 것도 자바의 null과 다르다.
 8. 생성자와 `?:`.
 
 **나중**
 
-9. class 안의 제네릭 메서드, 제네릭 상속과 상한, 인터페이스의 `extends`와 기본 메서드, `abstract`, 공변 반환.
+9. 제네릭 상속과 상한이 있는 제네릭 class, `abstract`, 공변 반환. 제네릭 메서드와 인터페이스의 `extends`, 기본 메서드는 들어갔다.
 10. 바깥 반복문의 `break`, 숫자의 null, 널 가능 캐스트, 같은 이름의 필드와 메서드.
 11. 람다의 타입 추론. 제네릭 호출 안의 제네릭 호출에 준 람다가 `Q0235`다.
+
+## 언어가 따라잡아 이제 필요 없는 우회
+
+아래 우회는 지금도 옳은 코드를 만든다. 걷어 내면 옮긴 코드가 원본에 가까워진다. `facts.py`가 새 동작을 세 엔진에서 확인한다.
+
+| 우회 | 있는 곳 | 이제 쓸 수 있는 것 |
+|---|---|---|
+| 선언 순서 바꾸기와 빈 인터페이스(`Any…`)로 서로 가리키는 class 잇기 | `qx_lower.py`의 `ordered`, `untied` | 뒤에 선언된 class의 `B?` 필드(`later-class-field`) |
+| 기본 메서드의 본문을 class마다 복사하기 | `qx_lower.py`의 `method` | `default`(`iface-default`) |
+| 기본 메서드가 있는 인터페이스의 람다를 못 옮긴다고 알리기 | `qx_exprs.py`의 `x_lambda` | 본문 없는 메서드가 하나면 된다(`lambda-with-default`) |
+| 부모 인터페이스의 메서드를 아래로 펼치기 | `qx_types.py`, `qx_lower.py` | `interface J extends I`(`iface-extends`) |
+| enum을 비교하는 함수, enum 키의 맵 | `qx_types.py` | `==`와 `Map<E, V>`(`enum-eq`, `enum-map-key`). 자바의 `HashMap` 순서가 필요한 곳은 지금 방식을 둔다 |
+| 제네릭 메서드를 쓰인 타입마다 만들기 | `java_calls.py`, `qx_lower.py` | class와 struct의 `<U>` 메서드(`generic-method`). 재정의와 인터페이스에는 아직 없다 |
+| `boolean`의 `&`, `\|`, `^`를 임시 변수로 풀기 | `qx_exprs.py` | 바로 쓴다(`bool-and`). 비교보다 먼저 묶이므로 괄호는 남긴다 |
+| `switch`의 여러 값을 `if`로 풀기 | `qx_stmts.py` | `A \| B =>`와 상수 이름(`match-or`) |
+
+글자와 숫자를 잇는 상수를 미리 계산하는 것은 우회가 아니다. 자바의 실수 표기가 달라서 계속 필요하다. `Integer.parseInt`와 `Long.parseLong`도 `parseIntStrict`, `parseLongStrict`를 계속 쓴다. `tryParseInt`는 앞뒤 공백을 받아들이기 때문이다.

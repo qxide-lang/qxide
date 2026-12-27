@@ -28,7 +28,7 @@ FACTS = [
     ("double-text", 'void main() { println("{} {} {} {}", 1.0, 1e10, 1e-5, 100.0 / 3.0); }', "1.0 10000000000.0 1e-5 33.333333333333336"),
     ("double-concat", 'void main() { double a = 1.0; double z = 0.0; println("{}", "" + a + " " + 1e21 + " " + a / z + " " + z / z + " " + -z); }', "1.0 1e21 inf NaN -0.0"),
     ("float-text", 'void main() { float a = 1.1f; println("{} {} {}", a, a * 3, "" + 16777216f); }', "1.1 3.3000002 16777216.0"),
-    ("bool-and", 'void main() { boolean a = true; boolean b = a & false; println("{}", b); }', "Q0204"),
+    ("bool-and", 'void main() { boolean a = true; boolean b = a & false; println("{}", b); }', "false"),
     # Text
     ("length-emoji", 'void main() { println("{}", "a\U0001f600b".length()); }', "3"),
     ("text-eq", 'void main() { String a = "x"; String b = "" + "x"; println("{}", a == b); }', "true"),
@@ -52,7 +52,7 @@ FACTS = [
     ("same-name-twice", 'void main() { int a = 1; int a = 2; println("{}", a); }', "2"),
     ("shadow-inner", 'void main() { int a = 1; if true { int a = 2; println("{}", a); } println("{}", a); }', "2"),
     ("covariant-return", "class A { A me() { return this; } }\nclass B extends A { B me() { return this; } }\nvoid main() { }", "Q0237"),
-    ("enum-eq", 'enum E { X, Y }\nvoid main() { E a = E.X; println("{}", a == E.X); }', "Q0204"),
+    ("enum-eq", 'enum E { X, Y }\nvoid main() { E a = E.X; println("{}", a == E.X); }', "true"),
     ("enum-nullable", "enum E { X, Y }\nvoid main() { E? a = null; }", "Q0236"),
     ("int-nullable", "void main() { int? a = null; }", "Q0236"),
     ("class-map-key", "class A { int v; }\nvoid main() { Map<A, int> m = new Map(); }", ""),
@@ -102,6 +102,17 @@ FACTS = [
     ("fn-named-reset", "void reset() { }\nvoid main() { }", "Q0217"),
     ("method-named-x", 'class P { int x; int y; int getX() { return this.x; } void reset() { this.x = 0; } int h() { return 1; } }\nvoid main() { P p = new P(1, 2); p.reset(); println("{} {}", p.x, p.h()); }', "0 1"),
     ("random", 'void main() { Random r = new Random(42); println("{}", r.nextInt(100)); }', "13"),
+    # Since 2026-12-25; the porter still writes these in the older, longer way (docs/design/porter.md)
+    ("later-class-field", 'class A { int v; B? b; }\nclass B { int w; A? a; List<A?> all; Map<int, A?> byId; }\nvoid main() { A a = new A(1, null); B b = new B(2, a, new List(), new Map()); a.b = b; println("{} {}", a.b!.w, b.a!.v); }', "2 1"),
+    ("iface-extends", 'interface I { int f(); }\ninterface J extends I { int g(); }\nclass A implements J { int v; int f() { return 1; } int g() { return 2; } }\nvoid main() { J j = new A(0); I i = j; println("{} {} {}", j.f(), j.g(), i.f()); }', "1 2 1"),
+    ("iface-default", 'interface I { int f(); default int twice() { return 2 * this.f(); } }\nclass A implements I { int f() { return 3; } }\nclass B implements I { int f() { return 3; } int twice() { return 0; } }\nvoid main() { I a = new A(); I b = new B(); println("{} {}", a.twice(), b.twice()); }', "6 0"),
+    ("lambda-with-default", 'interface P { boolean test(int x); default P not() { return x -> !this.test(x); } }\nvoid main() { P even = x -> x % 2 == 0; println("{} {}", even.test(2), even.not().test(2)); }', "true false"),
+    ("generic-method", 'interface Fn<A, B> { B apply(A a); }\nclass Box<T> { T v; <U> Box<U> map(Fn<T, U> f) { return new Box(f.apply(this.v)); } }\nvoid main() { Box<int> b = new Box(4); Box<String> s = b.map(x -> "n" + x); println("{}", s.v); }', "n4"),
+    ("try-parse-int-32", 'void main() { match "2147483648".tryParseInt() { Ok(n) => { println("ok {}", n); } Err(e) => { println("err"); } } match "2147483648".tryParseLong() { Ok(n) => { println("ok {}", n); } Err(e) => { println("err"); } } }', "err\nok 2147483648"),
+    ("parse-inf", 'void main() { match "inf".tryParseDouble() { Ok(d) => { println("ok {}", d); } Err(e) => { println("err"); } } }', "err"),
+    ("const-text-number", 'final int A = 3;\nfinal String N = "n" + A;\nvoid main() { println("{}", N); }', "n3"),
+    ("match-or", 'final int STONE = 1;\nfinal int DIRT = 2;\nString kind(int id) { match id { STONE | DIRT => { return "ground"; } _ => { return "other"; } } }\nvoid main() { println("{} {}", kind(2), kind(3)); }', "ground other"),
+    ("enum-map-key", 'enum E { X, Y }\nvoid main() { Map<E, int> m = new Map(); m.put(E.Y, 7); println("{} {}", m.containsKey(E.X), m.getOrDefault(E.Y, 0)); }', "false 7"),
     ("round", 'import std.math;\nvoid main() { println("{} {}", math.round(-2.5), math.round(2.5)); }', "-3"),
 ]
 
