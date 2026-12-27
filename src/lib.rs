@@ -154,6 +154,7 @@
 )]
 
 mod circuit;
+mod gates;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod groups;
@@ -208,4 +209,5 @@ pub use uncompute::ReversibleCircuit;
 
 use circuit::{check_distinct_controls, Gate, Op};
 pub use circuit::{Bit, BitReg, Circuit, QReg, Qubit};
+pub use gates::StandardGate;
 pub use sim::{shot_seed, state_vector_bytes, Backend, Shot, SimError, DEFAULT_MEMORY_LIMIT};

@@ -794,6 +794,31 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 });
                 self.unit()
             }
+            "#adjoint" | "#control" => {
+                let Some((call, by)) = args.split_last() else {
+                    self.trap(internal(span));
+                    return Some(self.unit());
+                };
+                let mut controls = Vec::with_capacity(by.len());
+                for q in by {
+                    controls.push(self.expr(q));
+                }
+                self.expr(call);
+                // The call is the last instruction, after those that evaluate its arguments.
+                match self.blocks[self.cur].0.pop() {
+                    Some(i) if i.can_be_modified() => self.emit(Inst::Modified {
+                        adjoint: n == "#adjoint",
+                        controls: controls.into(),
+                        call: Box::new(i),
+                        span,
+                    }),
+                    other => {
+                        self.blocks[self.cur].0.extend(other);
+                        self.trap(internal(span));
+                    }
+                }
+                self.unit()
+            }
             _ if check::ROTATIONS.contains(&n) => {
                 let Some(a) = self.arg(args, 0, span) else {
                     return Some(self.unit());
@@ -857,7 +882,31 @@ impl<'p, 'a> FnLower<'p, 'a> {
                 });
                 dst
             }
-            _ => return None,
+            _ => {
+                let gate = check::std_gate(n)?;
+                let mut qubits = Vec::with_capacity(gate.num_qubits());
+                let mut angles = Vec::with_capacity(gate.num_angles());
+                for i in 0..gate.num_qubits() + gate.num_angles() {
+                    let Some(a) = self.arg(args, i, span) else {
+                        return Some(self.unit());
+                    };
+                    if i >= gate.num_qubits() {
+                        angles.push((self.expr(a), a.span));
+                        continue;
+                    }
+                    let Some(q) = self.place(a) else {
+                        return Some(self.unit());
+                    };
+                    qubits.push(q);
+                }
+                self.emit(Inst::StdGate {
+                    gate,
+                    qubits: qubits.into(),
+                    angles: angles.into(),
+                    span,
+                });
+                self.unit()
+            }
         })
     }
 }

@@ -162,6 +162,9 @@ pub fn parse_config(v: &Value) -> Result<Device, String> {
 /// in an `if`. Asked before anything is sent, and for a dry run too.
 /// <https://quantum.cloud.ibm.com/docs/en/guides/execute-dynamic-circuits>
 fn check_branches(qasm: &str) -> Result<(), String> {
+    if let Some(gate) = isa::unsupported_gate(qasm) {
+        return Err(msg::unsupported_gate(gate));
+    }
     let logical = isa::parse(qasm).map_err(|e| format!("internal error: {e}"))?;
     for op in &logical.ops {
         let isa::Op::If { body, .. } = op else {

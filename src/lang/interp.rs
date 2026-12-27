@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use qxide::{Bit, Circuit};
+use qxide::{Bit, Circuit, StandardGate};
 
 use super::ast::*;
 use super::diag::{Code, Diagnostic, Span};
@@ -921,10 +921,14 @@ impl<'p> Interp<'p, '_> {
             "discard" => self.discard(c, f, &args[0], span),
             "len" => self.len(c, f, &args[0], span),
             "println" => self.println(c, f, args, span),
+            "#adjoint" | "#control" => self.modified(c, f, n, args, span),
             _ if super::check::ROTATIONS.contains(&n) => self.rotation(c, f, n, args, span),
             _ if super::check::ONE_QUBIT_OPS.contains(&n) => self.one_qubit(c, f, n, args, span),
             _ if n.starts_with("std.") => self.std_call(c, f, n, args, span),
-            _ => return Ok(None),
+            _ => match super::check::std_gate(n) {
+                Some(g) => self.std_gate(c, f, g, args, span),
+                None => return Ok(None),
+            },
         };
         v.map(Some)
     }
@@ -1022,6 +1026,147 @@ impl<'p> Interp<'p, '_> {
         self.m.one_qubit(c, g, i, span)
     }
 
+    fn std_gate(
+        &mut self,
+        c: &mut Circuit,
+        f: &mut Frame<'p>,
+        g: StandardGate,
+        args: &'p [Expr],
+        span: Span,
+    ) -> R<Value> {
+        let (qubits, angles) = args.split_at(g.num_qubits());
+        let mut idx = Vec::with_capacity(qubits.len());
+        for q in qubits {
+            idx.push(self.place(c, f, q)?);
+        }
+        let mut vals = Vec::with_capacity(angles.len());
+        for a in angles {
+            vals.push((self.expr(c, f, a)?, a.span));
+        }
+        self.m.std_gate(c, g, &idx, &vals, span)
+    }
+
+    // `adjoint f(q)`, `control(c) f(q)`: the controls, then the call.
+    fn modified(
+        &mut self,
+        c: &mut Circuit,
+        f: &mut Frame<'p>,
+        n: &str,
+        args: &'p [Expr],
+        span: Span,
+    ) -> R<Value> {
+        let planned = self.plan_modified(c, f, n, args, span)?;
+        self.perform(c, planned)
+    }
+
+    fn plan_modified(
+        &mut self,
+        c: &mut Circuit,
+        f: &mut Frame<'p>,
+        n: &str,
+        args: &'p [Expr],
+        span: Span,
+    ) -> R<Planned<'p>> {
+        let (call, controls) = args.split_last().ok_or_else(|| internal(span))?;
+        let controls = self.args(c, f, controls)?;
+        Ok(Planned::Modified {
+            adjoint: n == "#adjoint",
+            controls,
+            call: Box::new(self.plan(c, f, call)?),
+            span,
+        })
+    }
+
+    // Evaluates the arguments of the call `e`. They run outside the inverted or controlled part.
+    fn plan(&mut self, c: &mut Circuit, f: &mut Frame<'p>, e: &'p Expr) -> R<Planned<'p>> {
+        self.m.charge(1, e.span)?;
+        let span = e.span;
+        let (name, args) = match &e.kind {
+            ExprKind::Call { name, args } => (name, args),
+            ExprKind::Method { recv, name, args } => {
+                let v = self.expr(c, f, recv)?;
+                let func = dyn_type(&v)
+                    .and_then(|t| self.methods.get(&(t, name.name.as_str())).copied())
+                    .ok_or_else(|| internal(span))?;
+                let mut vals = vec![v];
+                vals.extend(self.args(c, f, args)?);
+                return Ok(Planned::User { func, vals, span });
+            }
+            _ => return Err(internal(span)),
+        };
+        let n = name.name.as_str();
+        if matches!(n, "#adjoint" | "#control") {
+            return self.plan_modified(c, f, n, args, span);
+        }
+        let gate = super::check::std_gate(n).or_else(|| {
+            let old = super::check::BUILTINS.contains(&n);
+            StandardGate::from_name(n).filter(|_| old)
+        });
+        let Some(gate) = gate else {
+            let func = self.user_fn(name)?;
+            let vals = self.args(c, f, args)?;
+            return Ok(Planned::User { func, vals, span });
+        };
+        let (qubits, angles) = args.split_at(gate.num_qubits());
+        let mut idx = Vec::with_capacity(qubits.len());
+        for q in qubits {
+            idx.push(self.place(c, f, q)?);
+        }
+        let mut vals = Vec::with_capacity(angles.len());
+        for a in angles {
+            vals.push((self.expr(c, f, a)?, a.span));
+        }
+        Ok(Planned::Gate {
+            gate,
+            idx,
+            angles: vals,
+            span,
+        })
+    }
+
+    fn perform(&mut self, c: &mut Circuit, p: Planned<'p>) -> R<Value> {
+        match p {
+            Planned::User { func, vals, span } => self.call_user(c, func, vals, span),
+            Planned::Gate {
+                gate,
+                idx,
+                mut angles,
+                span,
+            } => match (gate.name(), &idx[..]) {
+                ("cx", &[a, b]) => self.m.cx(c, a, b, span),
+                ("ccx", &[a, b, t]) => self.m.ccx(c, [a, b, t], span),
+                (n, &[q]) => {
+                    if let Some(g) = Gate1::from_name(n) {
+                        return self.m.one_qubit(c, g, q, span);
+                    }
+                    match (Rot::from_name(n), angles.pop()) {
+                        (Some(rot), Some((v, at))) => self.m.rotation(c, rot, q, v, at, span),
+                        (_, last) => {
+                            angles.extend(last);
+                            self.m.std_gate(c, gate, &idx, &angles, span)
+                        }
+                    }
+                }
+                _ => self.m.std_gate(c, gate, &idx, &angles, span),
+            },
+            Planned::Modified {
+                adjoint,
+                controls,
+                call,
+                span,
+            } => {
+                let region = self.m.open_region(&controls, span)?;
+                let mut res = Ok(());
+                region.record(c, adjoint, |c| {
+                    let done = self.perform(c, *call);
+                    res = done.and_then(|_| self.m.charge_region(&region, span));
+                });
+                self.m.close_region(region);
+                res.map(|()| Value::Unit)
+            }
+        }
+    }
+
     // `std.fs.readString(p)`: evaluates the arguments and lets the host run the effect.
     fn std_call(
         &mut self,
@@ -1045,6 +1190,27 @@ impl<'p> Interp<'p, '_> {
             _ => Err(internal(e.span)),
         }
     }
+}
+
+// A call under `adjoint` or `control` whose arguments are evaluated.
+enum Planned<'p> {
+    Gate {
+        gate: StandardGate,
+        idx: Vec<usize>,
+        angles: Vec<(Value, Span)>,
+        span: Span,
+    },
+    User {
+        func: &'p FnDecl,
+        vals: Vec<Value>,
+        span: Span,
+    },
+    Modified {
+        adjoint: bool,
+        controls: Vec<Value>,
+        call: Box<Planned<'p>>,
+        span: Span,
+    },
 }
 
 #[cfg(test)]

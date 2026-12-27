@@ -1,6 +1,7 @@
 // Circuits: qubits, bits, registers, the recorded operations (`Op`) and the methods that record
 // them. qasm.rs writes a circuit as OpenQASM 3, sim.rs runs it.
 
+use crate::gates::MatrixOp;
 use crate::{groups, DEFAULT_MEMORY_LIMIT};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -20,7 +21,7 @@ pub struct Bit {
     pub(crate) index: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Gate {
     H,
     X,
@@ -51,11 +52,13 @@ impl Gate {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Op {
     Gate(Gate, usize),
     Cx(usize, usize),
     Ccx(usize, usize, usize),
+    // Every other gate (gates.rs).
+    Matrix(Box<MatrixOp>),
     Measure {
         qubit: usize,
         bit: usize,
@@ -79,6 +82,8 @@ pub struct Circuit {
     pub(crate) free: std::collections::VecDeque<usize>,
     // Nesting level of `if_one`/`if_zero` bodies currently being recorded.
     pub(crate) depth: usize,
+    // Nesting level of `adjoint`/`control` bodies currently being recorded.
+    pub(crate) reversible: usize,
     pub(crate) memory_limit: u64,
     pub(crate) groups: groups::Groups,
     // Per slot: how many open `with_ancilla` scopes restrict it to control/diagonal use.
@@ -100,6 +105,7 @@ impl Circuit {
             ops: Vec::new(),
             free: std::collections::VecDeque::new(),
             depth: 0,
+            reversible: 0,
             memory_limit: DEFAULT_MEMORY_LIMIT,
             groups: groups::Groups::default(),
             locked: Vec::new(),
@@ -108,6 +114,7 @@ impl Circuit {
 
     /// Creates a new qubit in the |0⟩ state.
     pub fn qubit(&mut self) -> Qubit {
+        self.assert_reversible("taking a new qubit");
         // Inside a branch the reset would be conditional, so only reuse slots at top level.
         let reuse = if self.depth == 0 {
             self.free.pop_front()
@@ -145,17 +152,14 @@ impl Circuit {
 
     pub(crate) fn push_gate(&mut self, g: Gate, i: usize) {
         // Diagonal gates keep the computational-basis value, so they are fine on locked slots.
-        if !matches!(
-            g,
-            Gate::Z | Gate::S | Gate::Sdg | Gate::T | Gate::Tdg | Gate::Rz(_)
-        ) {
+        if !g.is_diagonal() {
             self.check_unlocked(i);
         }
         self.ops.push(Op::Gate(g, i));
     }
 
     // Runtime half of the `with_ancilla` contract; catches what interior mutability lets past the borrow checker.
-    fn check_unlocked(&self, slot: usize) {
+    pub(crate) fn check_unlocked(&self, slot: usize) {
         assert!(self.locked[slot] == 0, "in the apply phase of with_ancilla, qubits used by compute cannot be used in operations other than control or diagonal phase gates");
     }
 
@@ -270,6 +274,7 @@ impl Circuit {
     pub fn measure(&mut self, q: Qubit) -> Bit {
         let i = self.own(&q);
         self.check_unlocked(i);
+        self.assert_reversible("a measurement");
         // A conditional measurement would leave its bit undefined on the untaken path.
         assert!(
             self.depth == 0,
@@ -312,6 +317,7 @@ impl Circuit {
     pub fn reset(&mut self, q: &mut Qubit) {
         let i = self.own(q);
         self.check_unlocked(i);
+        self.assert_reversible("`reset`");
         self.ops.push(Op::Reset(i));
         // A reset inside a branch body may not run, so it cannot break any correlation.
         if self.depth == 0 {
@@ -347,7 +353,7 @@ impl Circuit {
 
 // Shared-reference controls can alias; OpenQASM rejects a gate with a repeated qubit.
 // NaN/inf would make every amplitude NaN and print `rx(NaN)`, which OpenQASM cannot parse.
-fn check_angle(gate: &str, theta: f64) {
+pub(crate) fn check_angle(gate: &str, theta: f64) {
     assert!(
         theta.is_finite(),
         "the rotation angle of {gate} must be finite, got {theta}"

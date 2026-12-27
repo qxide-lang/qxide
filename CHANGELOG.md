@@ -15,6 +15,9 @@ Notable changes to qxide (the Rust crate, the `qxide` CLI, and the `.qx` languag
 - **Generic methods** in classes and structs (2026 edition): `<U> Seq<U> map(Fn<T, U> f) { ... }`. Their type arguments come from the arguments of the call.
 - **`tryParseLong()`** (2026 edition): gives a `Result<long, String>`. `tryParseInt()` now gives a `Result<int, String>` there, with `Err` for a number that does not fit 32 bits; the first edition keeps its 64-bit result.
 - **`&`, `|` and `^` on `boolean`** (2026 edition), also as `&=`, `|=` and `^=`. Both sides run, as in Java. Next to `==` or `!=` they need parentheses, because they bind tighter than comparisons here.
+- **Standard gates**: `.qx` programs can use all 53 standard gates of OpenQASM 3 and Qiskit, such as `cz`, `swap`, `cp`, `u` and `rzz`. Angles come after the qubits: `cp(a, b, PI / 4)`. A function of the program with the same name is still used instead. They cannot be sent to a device with `--backend` yet.
+- **`adjoint` and `control`**: `adjoint f(q);` runs the gates of `f` backwards and `control(c) f(q);` runs them only where `c` is 1. Both work on every function that only applies gates; anything else is reported before the program runs (`Q0331`, `Q0332`).
+- **`StandardGate`, `Circuit::standard_gate`, `Circuit::adjoint` and `Circuit::control`** in the Rust library do the same for circuits built in Rust.
 
 ### Changed
 

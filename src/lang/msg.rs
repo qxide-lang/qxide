@@ -203,21 +203,27 @@ pub fn unknown_fn(name: &str) -> String {
     format!("cannot find function `{name}` in this scope")
 }
 
-/// Gates of other quantum languages, written with the ones qxide has.
+/// Gates by the names other quantum languages give them.
 pub fn help_missing_gate(name: &str) -> Option<String> {
-    let (call, body) = match name {
-        "y" => ("y(q)", "z(q); x(q);"),
-        "cz" => ("cz(a, b)", "h(b); cx(a, b); h(b);"),
-        "swap" => ("swap(a, b)", "cx(a, b); cx(b, a); cx(a, b);"),
-        "cp" => (
-            "cp(a, b, t)",
-            "rz(a, t / 2.0); rz(b, t / 2.0); cx(a, b); rz(b, -t / 2.0); cx(a, b);",
-        ),
+    let gate = match name {
+        "cnot" | "CNOT" | "CX" => "cx",
+        "toffoli" | "ccnot" | "CCNOT" => "ccx",
+        "fredkin" => "cswap",
+        "phase" => "p",
+        "cphase" => "cp",
+        "SWAP" => "swap",
+        "H" => "h",
+        "X" => "x",
+        "Y" => "y",
+        "Z" => "z",
+        "S" => "s",
+        "T" => "t",
+        "Rx" => "rx",
+        "Ry" => "ry",
+        "Rz" => "rz",
         _ => return None,
     };
-    Some(format!(
-        "there is no `{name}` gate; `{call}` is the same as `{body}`"
-    ))
+    Some(format!("the gate is called `{gate}` in Qxide"))
 }
 
 pub fn double_negation() -> String {
@@ -889,6 +895,44 @@ pub fn note_cond_op(op: &str) -> String {
 
 pub fn note_cond_calls(callee: &str) -> String {
     format!("calls `{callee}`, which cannot run inside a conditional block")
+}
+
+// `adjoint` and `control` (Q0331, Q0332).
+
+pub fn not_reversible(name: &str) -> String {
+    format!("`{name}` cannot run under `adjoint` or `control`")
+}
+
+pub fn help_not_reversible() -> String {
+    "only gates and functions that apply nothing but gates can be inverted or controlled".into()
+}
+
+pub fn note_rev_consume(param: &str) -> String {
+    format!("parameter `{param}` takes ownership via `consume`, which has no inverse")
+}
+
+pub fn note_rev_returns(ty: &str) -> String {
+    format!("returns a quantum value (`{ty}`), which has no inverse")
+}
+
+pub fn note_rev_op(op: &str) -> String {
+    format!("uses `{op}`, which has no inverse")
+}
+
+pub fn note_rev_calls(callee: &str) -> String {
+    format!("calls `{callee}`, which cannot run under `adjoint` or `control`")
+}
+
+pub fn bad_modifier(word: &str) -> String {
+    format!("`{word}` must be followed by the call of a gate or function")
+}
+
+pub fn help_bad_modifier() -> String {
+    "for example `adjoint f(q);` or `control(c) f(q);`".into()
+}
+
+pub fn control_needs_qubits() -> String {
+    "`control` needs at least one qubit in its parentheses".into()
 }
 
 // Modules and imports (Q05xx).

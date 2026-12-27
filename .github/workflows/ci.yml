@@ -127,6 +127,7 @@ jobs:
       - run: cargo run --example qasm_dump -- qasm-out
       - run: for f in examples/qx/*.qx; do cargo run -q -- qasm "$f" > "qasm-out/qx_$(basename "$f" .qx).qasm"; done
       - run: python ci/check_qasm.py qasm-out
+      - run: cargo build -q && python ci/check_gates.py target/debug/qxide
       # `run --backend --dry-run` device circuits against offline IBM device snapshots (no network).
       - run: cargo build -q && python ci/check_isa.py target/debug/qxide isa-out examples/qx/*.qx
 

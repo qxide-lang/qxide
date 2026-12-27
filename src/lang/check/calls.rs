@@ -2,6 +2,7 @@
 // library's types.
 
 use super::*;
+use qxide::StandardGate;
 
 impl Checker {
     // `xs.add(1)`, `m.get("a")`, `rng.nextInt(6)`: methods of the built-in types.
@@ -294,7 +295,7 @@ impl Checker {
 
     pub(super) fn call(&mut self, name: &Ident, args: &[Expr], span: Span) -> Ty {
         let n = name.name.as_str();
-        if BUILTINS.contains(&n) {
+        if is_builtin(n) {
             return self.builtin(name, args, span);
         }
         // Old names of standard functions are declared as stubs too (`names::std_alias_stubs`).
@@ -305,6 +306,16 @@ impl Checker {
             }
         }
         let known = !self.constant_fns.contains(n);
+        // A standard gate, unless the program has a function of that name. The linker may have
+        // put the name of the calling module in front.
+        let gate = n.rsplit('.').next().unwrap_or(n);
+        if !self.fns.contains_key(n) && !BUILTINS.contains(&gate) {
+            if let Some(g) = StandardGate::from_name(gate) {
+                let hidden = format!("#{gate}");
+                self.inferred.renames.insert(key(name.span), hidden);
+                return self.gate(g, name, args, span);
+            }
+        }
         let Some(sig) = self.fns.get(n).filter(|_| known) else {
             let d = self.err(Code::UnknownFn, name.span, msg::unknown_fn(n));
             if let Some(help) = msg::help_missing_gate(n) {

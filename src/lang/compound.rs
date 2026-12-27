@@ -8,7 +8,7 @@
 // the result fits.
 
 use super::ast::*;
-use super::check::BUILTINS;
+use super::check::is_builtin;
 use super::diag::Span;
 use super::names;
 
@@ -97,7 +97,7 @@ fn calls(e: &mut Expr) -> bool {
     names::visit_expr(e, &mut |e| match &e.kind {
         ExprKind::Call { name, .. } => {
             let n = name.name.as_str();
-            found |= !BUILTINS.contains(&n) && !n.starts_with("std.");
+            found |= !is_builtin(n) && !n.starts_with("std.");
         }
         ExprKind::Method { .. } => found = true,
         _ => {}

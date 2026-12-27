@@ -1309,7 +1309,7 @@ void main() {
 
 ## Q0303: same qubit passed twice in one call
 
-This error occurs when the same `Qubit` appears more than once in one call to `cx`, `ccx`, or a user function. A whole register counts as overlapping each of its elements, so passing `r` and `r[0]` together is also rejected. The check applies at compile time when possible, and duplicates that depend on runtime indices, such as `cx(r[i], r[j])` with `i == j`, are reported with the same code when the call runs.
+This error occurs when the same `Qubit` appears more than once in one call to a gate or a user function, or both as a control and as an argument of `control(c) f(q);`. A whole register counts as overlapping each of its elements, so passing `r` and `r[0]` together is also rejected. The check applies at compile time when possible, and duplicates that depend on runtime indices, such as `cx(r[i], r[j])` with `i == j`, are reported with the same code when the call runs.
 
 Erroneous code example:
 
@@ -1890,6 +1890,66 @@ void main() {
     Random r = new Random(1);
     Random s = new Random(1);
     println("{}", r.nextInt(10) == s.nextInt(10));
+}
+```
+
+## Q0331: `adjoint` or `control` on something that is not a gate
+
+`adjoint f(q);` runs the gates of `f` backwards, and `control(c) f(q);` runs them only where `c` is 1. Both work on any function that applies nothing but gates. This error occurs when the function, or one that it calls, allocates, measures, discards or resets a qubit, takes a parameter with `consume`, or returns a qubit. None of these can be undone. A note shows where it happens.
+
+Erroneous code example:
+
+```qx
+void prepare(Qubit q) {
+    reset(q);
+    h(q);
+}
+
+void main() {
+    Qubit q = qubit();
+    adjoint prepare(q);  // error[Q0331]
+    discard(q);
+}
+```
+
+To fix this error, move those steps out of the function and keep the gates in it:
+
+```qx
+void prepare(Qubit q) {
+    h(q);
+}
+
+void main() {
+    Qubit q = qubit();
+    reset(q);
+    adjoint prepare(q);
+    discard(q);
+}
+```
+
+## Q0332: `adjoint` or `control` without a call
+
+`adjoint` and `control(...)` stand in front of the call of a gate or function, as a statement of their own. `control` also needs at least one qubit in its parentheses.
+
+Erroneous code example:
+
+```qx
+void main() {
+    Qubit q = qubit();
+    control() x(q);  // error[Q0332]
+    discard(q);
+}
+```
+
+To fix this error, name the control qubits, or leave the modifier out:
+
+```qx
+void main() {
+    Qubit q = qubit();
+    Qubit c = qubit();
+    control(c) x(q);
+    discard(q);
+    discard(c);
 }
 ```
 

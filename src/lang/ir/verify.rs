@@ -44,6 +44,7 @@ fn calls_unsafe(m: &Module, i: &Inst, safe: &[bool]) -> Option<FuncId> {
     match i {
         Inst::Call { func, .. } if !safe[*func as usize] => Some(*func),
         Inst::CallDyn { method, .. } => m.methods_named(method).find(|f| !safe[*f as usize]),
+        Inst::Modified { call, .. } => calls_unsafe(m, call, safe),
         _ => None,
     }
 }
@@ -378,6 +379,35 @@ impl Checker<'_> {
                 self.want(*a, IrTy::Qubit)?;
                 self.want(*b, IrTy::Qubit)?;
                 self.want(*t, IrTy::Qubit)?;
+            }
+            Inst::StdGate {
+                gate,
+                qubits,
+                angles,
+                ..
+            } => {
+                if (qubits.len(), angles.len()) != (gate.num_qubits(), gate.num_angles()) {
+                    return Err(format!("wrong operands of {}", gate.name()));
+                }
+                for q in qubits.iter() {
+                    self.want(*q, IrTy::Qubit)?;
+                }
+                for (a, _) in angles.iter() {
+                    if !matches!(self.ty(*a)?, IrTy::I64 | IrTy::F64) {
+                        return Err("gate angle is not a number".into());
+                    }
+                }
+            }
+            Inst::Modified { controls, call, .. } => {
+                for q in controls.iter() {
+                    if !self.ty(*q)?.is_quantum() {
+                        return Err("control by a classical value".into());
+                    }
+                }
+                if !call.can_be_modified() {
+                    return Err("adjoint or control of another instruction".into());
+                }
+                self.inst(call)?;
             }
             Inst::Measure { dst, src, .. } => match self.ty(*src)? {
                 IrTy::Qubit => self.want(*dst, IrTy::Bit)?,

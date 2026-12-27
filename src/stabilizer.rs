@@ -11,6 +11,7 @@ pub(crate) fn first_non_clifford(ops: &[Op]) -> Option<&'static str> {
             Some(g.name())
         }
         Op::Ccx(..) => Some("ccx"),
+        Op::Matrix(m) if m.clifford().is_none() => Some(m.name()),
         Op::If { body, .. } => first_non_clifford(body),
         _ => None,
     })
@@ -32,6 +33,7 @@ fn exec(ops: &[Op], t: &mut Tableau, bits: &mut [bool], rng: &mut SplitMix64) {
             &Op::Cx(c, x) => t.cx(c, x),
             // Rejected by `first_non_clifford` before simulation.
             Op::Ccx(..) => unreachable!(),
+            Op::Matrix(m) => exec(&m.clifford().expect("a Clifford gate"), t, bits, rng),
             &Op::Measure { qubit, bit } => {
                 bits[bit] = t.measure(qubit, || rng.next_u64() & 1 == 1).0;
             }

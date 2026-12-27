@@ -198,6 +198,19 @@ pub fn parse(src: &str) -> Result<Logical, String> {
     })
 }
 
+/// The first gate of `src` that `parse` does not know, as it is written there: a standard gate
+/// outside the basic twelve, or one with a modifier.
+pub fn unsupported_gate(src: &str) -> Option<&str> {
+    src.lines().map(str::trim).skip(2).find_map(|line| {
+        let first = line.split([' ', '(', '[', ';']).next()?;
+        let known = [
+            "h", "x", "z", "s", "sdg", "t", "tdg", "rx", "ry", "rz", "cx", "ccx", "reset", "qubit",
+            "bit", "c", "if", "}", "", "gate",
+        ];
+        (!known.contains(&first)).then(|| line.trim_end_matches(';'))
+    })
+}
+
 fn strip<'a>(s: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
     s.strip_prefix(prefix)?.strip_suffix(suffix)
 }

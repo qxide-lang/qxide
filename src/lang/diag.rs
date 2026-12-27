@@ -114,6 +114,9 @@ codes! {
     MovedInLoop => "Q0324",
     InoutArgument => "Q0325",
     ValueCopy => "Q0326",
+    // `adjoint` and `control` before a call.
+    NotReversible => "Q0331",
+    BadModifier => "Q0332",
     Overflow => "Q0401",
     DivByZero => "Q0402",
     IndexOutOfBounds => "Q0403",

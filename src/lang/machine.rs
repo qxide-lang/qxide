@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use qxide::{Circuit, Qubit};
+use qxide::{Circuit, Qubit, StandardGate};
 
 use super::ast::{Arith, BinOp, FmtPiece, Num, Ty};
 use super::diag::{Code, Diagnostic, Span};
@@ -23,6 +23,13 @@ const CANCEL_POLL: u64 = 4096;
 
 // `OPENQASM 3.0;`, `include`, `qubit[n] q;` and `bit[n] c;` lines.
 const QASM_HEADER_BYTES: u64 = 96;
+
+// The most text the definitions of the gates that are not in `stdgates.inc` can take.
+const QASM_DEFINITIONS_BYTES: u64 = 4096;
+// The longest angle, as `-2.2250738585072014e-308`, and the `, ` after it.
+const QASM_ANGLE_BYTES: u64 = 26;
+// More than the modifiers, name and punctuation of a line, as in `ctrl(1048576) @ inv @ rcccx`.
+const QASM_GATE_BYTES: u64 = 48;
 
 // Steps per byte of `String` text built, compared, measured or passed to or from the host. Every
 // live byte was charged when it was built, so the step budget also bounds string memory:
@@ -90,9 +97,42 @@ enum Rec {
     Gate { name: usize, arg: usize, rows: u64 },
     Cx,
     Ccx,
+    // Any other gate.
+    Std(StandardGate),
     Measure,
     Reset,
     If,
+}
+
+// Tableau passes of a gate; those that are not Clifford never run there.
+fn tableau_passes(g: StandardGate) -> u64 {
+    match g.name() {
+        "y" | "dcx" => 2,
+        "sx" | "cz" | "swap" => 3,
+        "sxdg" | "cy" => 5,
+        "iswap" => 6,
+        "ecr" => 7,
+        _ => 0,
+    }
+}
+
+/// The qubits taken out of the pool while a controlled call runs (`Machine::open_region`).
+pub struct Region {
+    controls: Vec<(usize, Qubit)>,
+    // `ops` when it began.
+    ops: u64,
+}
+
+impl Region {
+    /// Records `body` inverted, or under the controls of the region.
+    pub fn record(&self, c: &mut Circuit, adjoint: bool, body: impl FnOnce(&mut Circuit)) {
+        if adjoint {
+            c.adjoint(body);
+        } else {
+            let by: Vec<&Qubit> = self.controls.iter().map(|(_, q)| q).collect();
+            c.control(&by, body);
+        }
+    }
 }
 
 fn std_error(e: StdError, span: Span) -> Diagnostic {
@@ -219,6 +259,10 @@ pub struct Machine<'h> {
     // `if` blocks on measured bits that enclose the operations being recorded, across calls.
     cond_depth: usize,
     peak_cond_depth: usize,
+    // The controls of the open regions, which the gates inside cannot use.
+    controlling: Vec<usize>,
+    // Whether `qasm_bytes` counts the gate definitions yet.
+    defines: bool,
 }
 
 impl<'h> Machine<'h> {
@@ -246,6 +290,8 @@ impl<'h> Machine<'h> {
             counts: OpCounts::default(),
             cond_depth: 0,
             peak_cond_depth: 0,
+            controlling: Vec::new(),
+            defines: false,
         }
     }
 
@@ -505,6 +551,18 @@ impl<'h> Machine<'h> {
                 self.counts.sim_ops += 1;
                 19 + 3 * q
             }
+            Rec::Std(g) => {
+                // A matrix on n qubits does 2^(n-1) times the work of one on a single qubit.
+                self.counts.sim_ops += 1 << g.num_qubits().saturating_sub(1);
+                self.counts.row_passes += tableau_passes(g);
+                if !self.defines {
+                    self.defines = true;
+                    self.qasm_bytes = self.qasm_bytes.saturating_add(QASM_DEFINITIONS_BYTES);
+                }
+                // `u2` is written as `u3`, so a gate can have more angles than it was given.
+                let angles = if g.num_angles() > 0 { 4 } else { 0 };
+                QASM_GATE_BYTES + angles * QASM_ANGLE_BYTES + g.num_qubits() as u64 * (5 + q)
+            }
             Rec::Measure => {
                 self.counts.sim_ops += 1;
                 self.counts.measures += 1;
@@ -633,6 +691,90 @@ impl<'h> Machine<'h> {
         let [a, b, t] = self.qubits(idx, span, "ccx")?;
         c.ccx(a, b, t);
         Ok(Value::Unit)
+    }
+
+    /// `cz(a, b)`, `cp(a, b, t)`: any gate that has no function of its own here.
+    pub fn std_gate(
+        &mut self,
+        c: &mut Circuit,
+        g: StandardGate,
+        idx: &[usize],
+        angles: &[(Value, Span)],
+        span: Span,
+    ) -> R<Value> {
+        let mut thetas = Vec::with_capacity(angles.len());
+        for (v, at) in angles {
+            let theta = match coerce(v.clone(), Ty::Double) {
+                Value::Double(v) => v,
+                _ => return Err(internal(*at)),
+            };
+            if !theta.is_finite() {
+                let text = msg::non_finite_angle(g.name(), theta);
+                return Err(Diagnostic::new(Code::NonFiniteAngle, *at, text));
+            }
+            thetas.push(theta);
+        }
+        self.record(Rec::Std(g), span)?;
+        if (1..idx.len()).any(|i| idx[..i].contains(&idx[i])) {
+            let text = msg::duplicate_qubit(g.name());
+            return Err(Diagnostic::new(Code::DuplicateQubit, span, text));
+        }
+        // Out of the pool and back: `qubits` borrows a fixed number of them.
+        let mut held = Vec::with_capacity(idx.len());
+        for &i in idx {
+            held.push(self.take(i, span)?);
+        }
+        c.standard_gate(g, &mut held.iter_mut().collect::<Vec<_>>(), &thetas);
+        for (&i, q) in idx.iter().zip(held) {
+            self.pool[i] = Some(q);
+        }
+        Ok(Value::Unit)
+    }
+
+    /// Begins the call of `adjoint f(q)` or `control(c) f(q)`, whose arguments are evaluated:
+    /// takes the controls (qubits and registers) away from the gates inside.
+    pub fn open_region(&mut self, controls: &[Value], span: Span) -> R<Region> {
+        let mut taken = Vec::new();
+        for v in controls {
+            let idx: Rc<[usize]> = match v {
+                Value::Qubit(i) => Rc::from([*i]),
+                Value::QReg(r) => r.clone(),
+                _ => return Err(internal(span)),
+            };
+            self.charge(idx.len() as u64, span)?;
+            for &i in idx.iter() {
+                let q = self.take(i, span)?;
+                self.controlling.push(i);
+                taken.push((i, q));
+            }
+        }
+        Ok(Region {
+            controls: taken,
+            ops: self.ops,
+        })
+    }
+
+    /// After the call, before its operations are changed: charges that work, which every level of
+    /// nested regions does again, and adds what the operations grow by to the estimates.
+    pub fn charge_region(&mut self, r: &Region, span: Span) -> R<()> {
+        let (ops, k) = (self.ops - r.ops, r.controls.len() as u64);
+        // Each operation gets `k` more qubit indices of 8 bytes.
+        let each = 1 + k * 8 * STR_BYTE_STEPS;
+        self.charge_work(ops.saturating_mul(each), span)?;
+        let line = QASM_GATE_BYTES + k * (5 + digits(self.slots));
+        let more = ops.saturating_mul(line);
+        self.qasm_bytes = self.qasm_bytes.saturating_add(more);
+        // At most `y` as `cy`, or `s` as `sdg`.
+        self.counts.row_passes += 3 * ops;
+        Ok(())
+    }
+
+    pub fn close_region(&mut self, r: Region) {
+        self.controlling
+            .truncate(self.controlling.len() - r.controls.len());
+        for (i, q) in r.controls {
+            self.pool[i] = Some(q);
+        }
     }
 
     pub fn measure(&mut self, c: &mut Circuit, v: Value, span: Span) -> R<Value> {
@@ -916,7 +1058,7 @@ impl<'h> Machine<'h> {
         self.pool
             .get_mut(i)
             .and_then(Option::take)
-            .ok_or_else(|| internal(at))
+            .ok_or_else(|| missing(&self.controlling, i, at))
     }
 
     fn qubits<const N: usize>(
@@ -930,11 +1072,22 @@ impl<'h> Machine<'h> {
             .get_disjoint_mut(idx)
             .map_err(|_| Diagnostic::new(Code::DuplicateQubit, at, msg::duplicate_qubit(gate)))?;
         let mut out = Vec::with_capacity(N);
-        for s in slots {
-            out.push(s.as_mut().ok_or_else(|| internal(at))?);
+        for (s, i) in slots.into_iter().zip(idx) {
+            out.push(
+                s.as_mut()
+                    .ok_or_else(|| missing(&self.controlling, i, at))?,
+            );
         }
         out.try_into().map_err(|_| internal(at))
     }
+}
+
+// A qubit that is not in the pool: a control of an open region, or a mistake of the checker.
+fn missing(controlling: &[usize], i: usize, at: Span) -> Diagnostic {
+    if controlling.contains(&i) {
+        return Diagnostic::new(Code::DuplicateQubit, at, msg::duplicate_qubit("control"));
+    }
+    internal(at)
 }
 
 /// What `println` prints for `v`.

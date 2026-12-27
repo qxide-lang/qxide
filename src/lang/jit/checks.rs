@@ -42,6 +42,7 @@ pub(super) fn callees_of(m: &Module, inst: &Inst) -> Vec<FuncId> {
             .into_iter()
             .map(|(_, f)| f)
             .collect(),
+        Inst::Modified { call, .. } => callees_of(m, call),
         _ => Vec::new(),
     }
 }
@@ -376,6 +377,8 @@ pub(super) fn defined(i: &Inst) -> Option<Reg> {
         | Rotate { .. }
         | Cx { .. }
         | Ccx { .. }
+        | StdGate { .. }
+        | Modified { .. }
         | Discard { .. }
         | Print { .. }
         | HostText { .. }
@@ -440,6 +443,15 @@ pub(super) fn read_regs(i: &Inst) -> Vec<Reg> {
         Gate { q, .. } => vec![*q],
         Rotate { q, angle, .. } => vec![*q, *angle],
         StdCall { args, .. } => args.iter().map(|(r, _)| *r).collect(),
+        StdGate { qubits, angles, .. } => {
+            let angles = angles.iter().map(|(r, _)| r);
+            qubits.iter().chain(angles).copied().collect()
+        }
+        Modified { controls, call, .. } => {
+            let mut v = controls.to_vec();
+            v.extend(read_regs(call));
+            v
+        }
         IfBit { bit, .. } => vec![*bit],
     }
 }

@@ -167,6 +167,48 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
         "ccx",
         "void ccx(Qubit control1, Qubit control2, Qubit target)",
     ),
+    // The gates a program can replace by a function of its own.
+    ("id", "void id(Qubit q)"),
+    ("y", "void y(Qubit q)"),
+    ("sx", "void sx(Qubit q)"),
+    ("sxdg", "void sxdg(Qubit q)"),
+    ("p", "void p(Qubit q, double theta)"),
+    ("r", "void r(Qubit q, double theta, double phi)"),
+    ("u", "void u(Qubit q, double theta, double phi, double lambda)"),
+    ("u1", "void u1(Qubit q, double theta)"),
+    ("u2", "void u2(Qubit q, double phi, double lambda)"),
+    ("u3", "void u3(Qubit q, double theta, double phi, double lambda)"),
+    ("cy", "void cy(Qubit control, Qubit target)"),
+    ("cz", "void cz(Qubit control, Qubit target)"),
+    ("ch", "void ch(Qubit control, Qubit target)"),
+    ("cs", "void cs(Qubit control, Qubit target)"),
+    ("csdg", "void csdg(Qubit control, Qubit target)"),
+    ("csx", "void csx(Qubit control, Qubit target)"),
+    ("cp", "void cp(Qubit control, Qubit target, double theta)"),
+    ("cu1", "void cu1(Qubit control, Qubit target, double theta)"),
+    ("crx", "void crx(Qubit control, Qubit target, double theta)"),
+    ("cry", "void cry(Qubit control, Qubit target, double theta)"),
+    ("crz", "void crz(Qubit control, Qubit target, double theta)"),
+    ("cu", "void cu(Qubit control, Qubit target, double theta, double phi, double lambda, double gamma)"),
+    ("cu3", "void cu3(Qubit control, Qubit target, double theta, double phi, double lambda)"),
+    ("swap", "void swap(Qubit a, Qubit b)"),
+    ("iswap", "void iswap(Qubit a, Qubit b)"),
+    ("dcx", "void dcx(Qubit a, Qubit b)"),
+    ("ecr", "void ecr(Qubit a, Qubit b)"),
+    ("rxx", "void rxx(Qubit a, Qubit b, double theta)"),
+    ("ryy", "void ryy(Qubit a, Qubit b, double theta)"),
+    ("rzz", "void rzz(Qubit a, Qubit b, double theta)"),
+    ("rzx", "void rzx(Qubit a, Qubit b, double theta)"),
+    ("xx_minus_yy", "void xx_minus_yy(Qubit a, Qubit b, double theta, double beta)"),
+    ("xx_plus_yy", "void xx_plus_yy(Qubit a, Qubit b, double theta, double beta)"),
+    ("ccz", "void ccz(Qubit control1, Qubit control2, Qubit target)"),
+    ("cswap", "void cswap(Qubit control, Qubit a, Qubit b)"),
+    ("rccx", "void rccx(Qubit control1, Qubit control2, Qubit target)"),
+    ("c3x", "void c3x(Qubit control1, Qubit control2, Qubit control3, Qubit target)"),
+    ("c3sx", "void c3sx(Qubit control1, Qubit control2, Qubit control3, Qubit target)"),
+    ("rcccx", "void rcccx(Qubit control1, Qubit control2, Qubit control3, Qubit target)"),
+    ("c4x", "void c4x(Qubit control1, Qubit control2, Qubit control3, Qubit control4, Qubit target)"),
+    ("gphase", "void gphase(double theta)"),
     (
         "measure",
         "Bit measure(consume Qubit q)\nBitReg measure(consume QReg r)",
@@ -1170,7 +1212,12 @@ mod tests {
         for b in BUILTINS {
             assert!(builtin_signature(b).is_some(), "no signature for `{b}`");
         }
-        assert_eq!(BUILTIN_SIGNATURES.len(), BUILTINS.len());
+        let gates = || qxide::StandardGate::all().map(|g| g.name());
+        for g in gates() {
+            assert!(builtin_signature(g).is_some(), "no signature for `{g}`");
+        }
+        let new = gates().filter(|g| !BUILTINS.contains(g)).count();
+        assert_eq!(BUILTIN_SIGNATURES.len(), BUILTINS.len() + new);
     }
 
     #[test]

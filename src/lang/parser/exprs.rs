@@ -328,7 +328,7 @@ impl Parser {
         })
     }
 
-    fn postfix(&mut self) -> PResult<Expr> {
+    pub(super) fn postfix(&mut self) -> PResult<Expr> {
         let mut e = self.primary()?;
         // Like operator chains, each `[i]` or `.m()` nests the tree one level deeper.
         let mut grown = 0;
@@ -547,7 +547,7 @@ impl Parser {
     }
 
     // Comma-separated arguments after `(`, through the closing `)`; returns the `)` span.
-    fn call_args(&mut self) -> PResult<(Vec<Expr>, Span)> {
+    pub(super) fn call_args(&mut self) -> PResult<(Vec<Expr>, Span)> {
         let mut args = Vec::new();
         while self.peek() != &Tok::RParen {
             // `f(inout x)`: the argument of an `inout` parameter (`--experimental

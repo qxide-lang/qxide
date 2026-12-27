@@ -422,6 +422,29 @@ fn parses_what_the_library_prints() {
 }
 
 #[test]
+fn gates_without_a_translation_are_named() {
+    let circuit = |build: &dyn Fn(&mut qxide::Circuit, &mut qxide::Qubit, &mut qxide::Qubit)| {
+        let mut c = qxide::Circuit::new();
+        let (mut a, mut b) = (c.qubit(), c.qubit());
+        c.rx(&mut a, 0.5);
+        build(&mut c, &mut a, &mut b);
+        let m = c.measure(a);
+        c.if_one(m, |c| c.z(&mut b));
+        c.reset(&mut b);
+        c.to_qasm()
+    };
+    let gate = |name| qxide::StandardGate::from_name(name).unwrap();
+    let plain = circuit(&|c, a, b| c.cx(a, b));
+    assert_eq!(unsupported_gate(&plain), None);
+    let cz = circuit(&|c, a, b| c.standard_gate(gate("cz"), &mut [a, b], &[]));
+    assert_eq!(unsupported_gate(&cz), Some("cz q[0], q[1]"));
+    let ecr = circuit(&|c, a, b| c.standard_gate(gate("ecr"), &mut [a, b], &[]));
+    assert_eq!(unsupported_gate(&ecr), Some("ecr q[0], q[1]"));
+    let ctrl = circuit(&|c, a, b| c.control(&[a], |c| c.s(b)));
+    assert_eq!(unsupported_gate(&ctrl), Some("ctrl @ s q[0], q[1]"));
+}
+
+#[test]
 fn measurements_and_resets_follow_the_layout() {
     let dev = &devices()[0];
     // q0 and q4 start at the two ends of the line, so the CNOT moves q0 next to q4.

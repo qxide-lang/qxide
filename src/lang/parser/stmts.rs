@@ -173,6 +173,75 @@ impl Parser {
             && matches!(self.peek_at(2), Tok::Ident(_) | Tok::LBracket)
     }
 
+    // `adjoint f(q);`, `control(c) f(q);`: both words stay ordinary names elsewhere, since two
+    // names before a `(` or `.`, and a call followed by a name, are nothing else.
+    fn at_modifier(&self) -> bool {
+        match self.peek() {
+            Tok::Ident(n) if n == "adjoint" => {
+                matches!(self.peek_at(1), Tok::Ident(_))
+                    && matches!(self.peek_at(2), Tok::LParen | Tok::Dot | Tok::Ident(_))
+            }
+            Tok::Ident(n) if n == "control" && self.peek_at(1) == &Tok::LParen => {
+                let (mut depth, mut i) = (1usize, 2);
+                while depth > 0 {
+                    match self.peek_at(i) {
+                        Tok::LParen => depth += 1,
+                        Tok::RParen => depth -= 1,
+                        Tok::Eof | Tok::Semi => return false,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                matches!(self.peek_at(i), Tok::Ident(_))
+            }
+            _ => false,
+        }
+    }
+
+    // The call is the last argument of a hidden built-in, `#adjoint` or `#control`, after the
+    // controls, so every pass over the tree treats it as a call with arguments.
+    fn modified(&mut self) -> PResult<Expr> {
+        self.enter()?;
+        let word = self.ident()?;
+        let mut args = Vec::new();
+        if word.name == "control" {
+            self.expect(Tok::LParen)?;
+            let (controls, end) = self.call_args()?;
+            if controls.is_empty() {
+                let at = word.span.to(end);
+                return Err(Diagnostic::new(
+                    Code::BadModifier,
+                    at,
+                    msg::control_needs_qubits(),
+                ));
+            }
+            args = controls;
+        }
+        let call = if self.at_modifier() {
+            self.modified()?
+        } else {
+            self.postfix()?
+        };
+        if !matches!(call.kind, ExprKind::Call { .. } | ExprKind::Method { .. }) {
+            let text = msg::bad_modifier(&word.name);
+            return Err(Diagnostic::new(Code::BadModifier, call.span, text)
+                .with_help(msg::help_bad_modifier()));
+        }
+        self.depth -= 1;
+        let span = word.span.to(call.span);
+        args.push(call);
+        Ok(Expr {
+            kind: ExprKind::Call {
+                name: Ident {
+                    name: format!("#{}", word.name),
+                    span: word.span,
+                },
+                args,
+            },
+            span,
+        })
+    }
+
     // The declarations of the `instanceof` variables read since the last call.
     pub(super) fn bind_decls(&mut self) -> Vec<Stmt> {
         let decl = |(ty, name): (Ty, Ident)| Stmt::Decl {
@@ -201,6 +270,11 @@ impl Parser {
             match self.peek() {
                 Tok::RBrace => break,
                 Tok::Final | Tok::Var => stmts.push(self.decl()?),
+                Tok::Ident(_) if self.at_modifier() => {
+                    let e = self.modified()?;
+                    self.expect(Tok::Semi)?;
+                    stmts.push(Stmt::Expr(e));
+                }
                 // `Type name = ...`: two identifiers in a row start a declaration, as does
                 // `Type[]`.
                 Tok::Ident(n)

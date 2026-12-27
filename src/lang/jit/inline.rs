@@ -377,6 +377,8 @@ fn remap(i: &mut Inst, by: Reg, slots: &[SlotId], charges: u32) {
         | Rotate { .. }
         | Cx { .. }
         | Ccx { .. }
+        | StdGate { .. }
+        | Modified { .. }
         | IfBit { .. }
         | Enter { .. }
         | Leave { .. } => {}

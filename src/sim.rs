@@ -24,7 +24,7 @@ pub enum Backend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SimError {
-    /// Attempted to run a non-Clifford gate (`t`, `tdg`, `rx`, `ry`, `rz`, `ccx`) on the stabilizer backend. Gates in unexecuted branches and rotations at Clifford angles are also rejected.
+    /// Attempted to run a non-Clifford gate (such as `t`, `rx`, `ccx` or `cp`) on the stabilizer backend. Gates in unexecuted branches and rotations at Clifford angles are also rejected.
     NotClifford {
         /// The OpenQASM name of the first offending gate (e.g., `t`, `rx`).
         gate: &'static str,

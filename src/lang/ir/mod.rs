@@ -383,6 +383,21 @@ pub enum Inst {
         t: Reg,
         span: Span,
     },
+    /// Any gate without an instruction of its own (`Machine::std_gate`).
+    StdGate {
+        gate: qxide::StandardGate,
+        qubits: Box<[Reg]>,
+        angles: Box<[(Reg, Span)]>,
+        span: Span,
+    },
+    /// `call`, a gate, a call or another `Modified`, inverted or under the controls (qubits and
+    /// registers).
+    Modified {
+        adjoint: bool,
+        controls: Box<[Reg]>,
+        call: Box<Inst>,
+        span: Span,
+    },
     Measure {
         dst: Reg,
         src: Reg,
@@ -617,6 +632,23 @@ fn op_name(op: BinOp) -> &'static str {
     }
 }
 
+impl Inst {
+    /// Whether `adjoint` and `control` can be put before it: a gate or a call.
+    pub fn can_be_modified(&self) -> bool {
+        match self {
+            Inst::Gate { gate, .. } => *gate != Gate1::Reset,
+            Inst::Rotate { .. }
+            | Inst::Cx { .. }
+            | Inst::Ccx { .. }
+            | Inst::StdGate { .. }
+            | Inst::Modified { .. }
+            | Inst::Call { .. }
+            | Inst::CallDyn { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 impl Func {
     fn slot(&self, s: SlotId) -> String {
         format!("${}", self.slots[s as usize].name)
@@ -722,6 +754,30 @@ impl Func {
             }
             Inst::Cx { a, b, .. } => format!("cx {}, {}", r(*a), r(*b)),
             Inst::Ccx { a, b, t, .. } => format!("ccx {}, {}, {}", r(*a), r(*b), r(*t)),
+            Inst::StdGate {
+                gate,
+                qubits,
+                angles,
+                ..
+            } => {
+                let angles = angles.iter().map(|(a, _)| a);
+                let args: Vec<String> = qubits.iter().chain(angles).map(|a| r(*a)).collect();
+                format!("{} {}", gate.name(), args.join(", "))
+            }
+            Inst::Modified {
+                adjoint,
+                controls,
+                call,
+                ..
+            } => {
+                let by: Vec<String> = controls.iter().map(|a| r(*a)).collect();
+                let word = if *adjoint {
+                    "adjoint".to_string()
+                } else {
+                    format!("control({})", by.join(", "))
+                };
+                format!("{word} {}", self.inst(m, call))
+            }
             Inst::Measure { dst, src, .. } => {
                 let suffix = if self.regs[*src as usize] == IrTy::QReg {
                     ".reg"

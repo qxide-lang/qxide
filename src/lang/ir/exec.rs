@@ -446,6 +446,35 @@ impl<'m> Exec<'m, '_, '_> {
                 ];
                 self.m.ccx(c, idx, *span)?;
             }
+            Inst::StdGate {
+                gate,
+                qubits,
+                angles,
+                span,
+            } => {
+                let mut idx = Vec::with_capacity(qubits.len());
+                for q in qubits.iter() {
+                    idx.push(fr.qubit(*q, *span)?);
+                }
+                let angles: Vec<_> = angles.iter().map(|(a, at)| (fr.get(*a), *at)).collect();
+                self.m.std_gate(c, *gate, &idx, &angles, *span)?;
+            }
+            Inst::Modified {
+                adjoint,
+                controls,
+                call,
+                span,
+            } => {
+                let controls: Vec<Value> = controls.iter().map(|q| fr.get(*q)).collect();
+                let region = self.m.open_region(&controls, *span)?;
+                let mut res = Ok(());
+                region.record(c, *adjoint, |c| {
+                    let done = self.inst(c, f, fr, call);
+                    res = done.and_then(|()| self.m.charge_region(&region, *span));
+                });
+                self.m.close_region(region);
+                res?;
+            }
             Inst::Measure { dst, src, span } => {
                 let v = self.m.measure(c, fr.get(*src), *span)?;
                 fr.set(*dst, v);

@@ -2,6 +2,7 @@
 // `if` on a measured `Bit`.
 
 use super::*;
+use qxide::StandardGate;
 
 pub const BUILTINS: &[&str] = &[
     "qubit", "qreg", "h", "x", "z", "s", "sdg", "t", "tdg", "reset", "rx", "ry", "rz", "cx", "ccx",
@@ -11,6 +12,18 @@ pub const BUILTINS: &[&str] = &[
 pub const ONE_QUBIT_OPS: &[&str] = &["h", "x", "z", "s", "sdg", "t", "tdg", "reset"];
 
 pub const ROTATIONS: &[&str] = &["rx", "ry", "rz"];
+
+/// The standard gate that the hidden name `#cz` stands for. The checker gives a call that name
+/// when the program has no function `cz` of its own (`Checker::call`).
+pub fn std_gate(name: &str) -> Option<StandardGate> {
+    StandardGate::from_name(name.strip_prefix('#')?)
+}
+
+/// A built-in function, also under a name no program can write: `#cz`, and `#adjoint` and
+/// `#control`, whose last argument is the call they change (`Parser::modified`).
+pub fn is_builtin(name: &str) -> bool {
+    BUILTINS.contains(&name) || matches!(name, "#adjoint" | "#control") || std_gate(name).is_some()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Idx {
@@ -40,12 +53,29 @@ impl Unconditional {
     }
 }
 
+impl Unconditional {
+    // Why `adjoint` and `control` cannot run the function.
+    fn note_reversible(&self) -> String {
+        match self {
+            Unconditional::Consume(param) => msg::note_rev_consume(param),
+            Unconditional::ReturnsQuantum(ty) => msg::note_rev_returns(ty.name()),
+            Unconditional::Op(op) => msg::note_rev_op(op),
+            Unconditional::Calls(callee) => msg::note_rev_calls(callee),
+        }
+    }
+}
+
+// Built-ins that have no inverse.
+const NOT_REVERSIBLE: &[&str] = &["qubit", "qreg", "measure", "discard", "reset"];
+
 // Built-ins that cannot run inside a conditional block.
 const NOT_CONDITIONAL: &[&str] = &["qubit", "qreg", "measure", "discard", "println"];
 
 #[derive(Default)]
 struct Scan {
     op: Option<(Span, String)>,
+    // The first built-in without an inverse.
+    one_way: Option<(Span, String)>,
     calls: Vec<(String, Span)>,
     // The bodies of the lambdas written here, which run only when called.
     lambdas: Vec<Scan>,
@@ -128,6 +158,9 @@ fn scan_expr(e: &Expr, out: &mut Scan) {
     match &e.kind {
         ExprKind::Call { name, args } => {
             let n = name.name.as_str();
+            if NOT_REVERSIBLE.contains(&n) && out.one_way.is_none() {
+                out.one_way = Some((e.span, n.to_string()));
+            }
             if NOT_CONDITIONAL.contains(&n) {
                 if out.op.is_none() {
                     out.op = Some((e.span, n.to_string()));
@@ -208,6 +241,17 @@ impl Checker {
                 .params
                 .iter()
                 .find(|p| p.ty.is_quantum() && p.consume.is_some());
+            let one_way = if let Some(p) = consume {
+                Some((p.name.span, Unconditional::Consume(p.name.name.clone())))
+            } else if f.ret.is_quantum() {
+                Some((f.ret_span, Unconditional::ReturnsQuantum(f.ret)))
+            } else {
+                scan.one_way.map(|(at, op)| (at, Unconditional::Op(op)))
+            };
+            if let Some(d) = one_way {
+                let name = f.name.name.clone();
+                self.irreversible.entry(name).or_insert(d);
+            }
             // Pure std functions (`std.math`) are plain build-time arithmetic.
             let direct =
                 if f.name.name.starts_with("std.") && !pure::allowed_in_bit_if(&f.name.name) {
@@ -229,6 +273,10 @@ impl Checker {
                 if let Some((at, op)) = l.op {
                     let d = (at, Unconditional::Op(op));
                     self.unconditional.insert(name.clone(), d);
+                }
+                if let Some((at, op)) = l.one_way {
+                    let d = (at, Unconditional::Op(op));
+                    self.irreversible.insert(name.clone(), d);
                 }
                 found.append(&mut l.lambdas);
                 edges.push((name.clone(), l.calls));
@@ -269,6 +317,7 @@ impl Checker {
             }
         }
         propagate(&edges, &mut self.unconditional);
+        propagate(&edges, &mut self.irreversible);
     }
 
     // A quantum variable this function (or the lambda being checked) owns and has not consumed
@@ -420,22 +469,7 @@ impl Checker {
                 let want = if n == "cx" { 2 } else { 3 };
                 let mark = self.held.len();
                 if self.arity(name, args, want, span) {
-                    let places: Vec<_> = args.iter().map(|a| self.place(a)).collect();
-                    for j in 0..places.len() {
-                        for i in 0..j {
-                            if let (Some(a), Some(b)) = (places[i], places[j]) {
-                                if overlaps(a, b) {
-                                    self.err(
-                                        Code::DuplicateQubit,
-                                        args[j].span,
-                                        msg::duplicate_qubit(n),
-                                    )
-                                    .notes
-                                    .push(note(args[i].span, msg::note_first_use()));
-                                }
-                            }
-                        }
-                    }
+                    self.distinct_places(n, args);
                 }
                 self.release(mark);
                 Ty::Void
@@ -530,6 +564,11 @@ impl Checker {
                 }
                 Ty::Void
             }
+            "#adjoint" | "#control" => self.modified(args),
+            _ if n.starts_with('#') => match std_gate(n) {
+                Some(g) => self.gate(g, name, args, span),
+                None => Ty::Error,
+            },
             _ if ROTATIONS.contains(&n) => {
                 let mark = self.held.len();
                 if self.arity(name, args, 2, span) {
@@ -549,6 +588,123 @@ impl Checker {
                 self.release(mark);
                 Ty::Void
             }
+        }
+    }
+
+    // The operands of a gate, which must be different qubits.
+    fn distinct_places(&mut self, gate: &str, args: &[Expr]) {
+        let places: Vec<_> = args.iter().map(|a| self.place(a)).collect();
+        for j in 0..places.len() {
+            for i in 0..j {
+                if let (Some(a), Some(b)) = (places[i], places[j]) {
+                    if overlaps(a, b) {
+                        self.used_twice(gate, args[j].span, args[i].span);
+                    }
+                }
+            }
+        }
+    }
+
+    fn used_twice(&mut self, name: &str, at: Span, first: Span) {
+        self.err(Code::DuplicateQubit, at, msg::duplicate_qubit(name))
+            .notes
+            .push(note(first, msg::note_first_use()));
+    }
+
+    // `cz(a, b)`, `cp(a, b, t)`: the qubits, then the angles.
+    pub(super) fn gate(&mut self, g: StandardGate, name: &Ident, args: &[Expr], span: Span) -> Ty {
+        let shown = Ident {
+            name: g.name().to_string(),
+            span: name.span,
+        };
+        let mark = self.held.len();
+        if self.arity(&shown, args, g.num_qubits() + g.num_angles(), span) {
+            let (qubits, angles) = args.split_at(g.num_qubits());
+            self.distinct_places(g.name(), qubits);
+            for a in angles {
+                let t = self.expr(a);
+                self.numeric(a.span, t);
+            }
+        }
+        self.release(mark);
+        Ty::Void
+    }
+
+    // `adjoint f(q)` and `control(c, r) f(q)`: the controls, then the call.
+    fn modified(&mut self, args: &[Expr]) -> Ty {
+        let Some((call, controls)) = args.split_last() else {
+            return Ty::Error;
+        };
+        let mark = self.held.len();
+        let mut passed = Vec::new();
+        for c in controls {
+            let whole = self.is_qreg_var(c);
+            self.borrow(c, if whole { Ty::QReg } else { Ty::Qubit });
+            self.not_passed(c, &passed);
+            passed.extend(self.place_key(c).map(|k| (c.span, k)));
+        }
+        // The qubits of the call, also behind more modifiers, are not controls.
+        let mut inner = call;
+        while let ExprKind::Call { args, .. } | ExprKind::Method { args, .. } = &inner.kind {
+            for a in args {
+                self.not_passed(a, &passed);
+            }
+            match &inner.kind {
+                ExprKind::Call { name, args } if name.name.starts_with('#') => match args.last() {
+                    Some(e) => inner = e,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        self.expr(call);
+        self.release(mark);
+        self.reversible(call);
+        Ty::Void
+    }
+
+    fn not_passed(&mut self, e: &Expr, passed: &[(Span, (usize, Idx))]) {
+        let Some(key) = self.place_key(e) else { return };
+        if let Some(&(first, _)) = passed.iter().find(|(_, k)| overlaps(*k, key)) {
+            self.used_twice("control", e.span, first);
+        }
+    }
+
+    // Only gates, and functions that apply nothing else, can be inverted or controlled.
+    fn reversible(&mut self, call: &Expr) {
+        let (name, why) = match &call.kind {
+            ExprKind::Call { name, .. } => {
+                let n = name.name.as_str();
+                let gate = is_builtin(n)
+                    && !NOT_REVERSIBLE.contains(&n)
+                    && !matches!(n, "len" | "println");
+                if gate || self.inferred.renames.contains_key(&key(name.span)) {
+                    return;
+                }
+                if !is_builtin(n) && !n.starts_with("std.") && !self.irreversible.contains_key(n) {
+                    return;
+                }
+                (name, self.irreversible.get(n).cloned())
+            }
+            ExprKind::Method { name, .. } => {
+                // The call may run any method of that name.
+                let fns = self.method_fns.get(&name.name);
+                let why = fns.and_then(|fs| fs.iter().find_map(|f| self.irreversible.get(f)));
+                match why {
+                    Some(w) => (name, Some(w.clone())),
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        let d = self.err(
+            Code::NotReversible,
+            call.span,
+            msg::not_reversible(&name.name),
+        );
+        d.help = Some(msg::help_not_reversible());
+        if let Some((at, why)) = why {
+            d.notes.push(note(at, why.note_reversible()));
         }
     }
 

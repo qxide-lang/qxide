@@ -20,8 +20,8 @@ mod types;
 
 use exprs::made_by;
 use generics::{mentions, unify, IfaceMethod};
+pub use qubits::{is_builtin, std_gate, BUILTINS, ONE_QUBIT_OPS, ROTATIONS};
 use qubits::{overlaps, Idx, Unconditional, ARRAY_STORE, FIELD_STORE};
-pub use qubits::{BUILTINS, ONE_QUBIT_OPS, ROTATIONS};
 
 // Built-in `double` constants; their names cannot be declared or assigned.
 pub const CONSTANTS: &[(&str, f64)] = &[("PI", std::f64::consts::PI)];
@@ -162,6 +162,8 @@ struct Checker {
     inferred: Inferred,
     // Functions that cannot run inside an `if` on a `Bit`, with the first reason found.
     unconditional: HashMap<String, (Span, Unconditional)>,
+    // Functions `adjoint` and `control` cannot run, and why.
+    irreversible: HashMap<String, (Span, Unconditional)>,
     vars: Vec<Var>,
     scopes: Vec<Vec<usize>>,
     // Condition spans of the enclosing `if`-on-`Bit` statements.
@@ -293,6 +295,7 @@ impl Checker {
             hint: None,
             inferred: Inferred::default(),
             unconditional: HashMap::new(),
+            irreversible: HashMap::new(),
             vars: Vec::new(),
             scopes: Vec::new(),
             bit_ifs: Vec::new(),
