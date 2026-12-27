@@ -77,7 +77,7 @@ test("declarations, keywords, types and calls", () => {
   assert.equal(scopeOf("    xx_plus_yy(a, b, t, f);", "xx_plus_yy"), "support.function.builtin.qx");
   assert.equal(scopeOf("    adjoint turn(q);", "adjoint"), "keyword.other.modifier.qx");
   assert.equal(scopeOf("    control(c, d[0]) turn(q);", "control"), "keyword.other.modifier.qx");
-  assert.notEqual(scopeOf("    int control = 1;", "control"), "keyword.other.modifier.qx");
+  assert.equal(scopeOf("    int control = 1;", " control "), "source.qx");
   assert.equal(scopeOf(src, " done"), "comment.line.double-slash.qx");
   assert.equal(scopeOf(src, "boolean"), "storage.type.primitive.qx");
   assert.equal(scopeOf(src, "true"), "constant.language.boolean.qx");
