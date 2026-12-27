@@ -1,6 +1,6 @@
 // A few seeds of the comparison, so that `cargo test` notices when the harness or an engine breaks.
 
-use qxide_differential::model::{eval, Known, Program, Stop};
+use qxide_differential::model::{eval, Program, Stop};
 use qxide_differential::{gen, run, shrink, Outcome, ENGINES};
 
 fn on_big_stack(f: fn()) {
@@ -11,14 +11,10 @@ fn on_big_stack(f: fn()) {
 #[test]
 fn engines_and_model_agree() {
     on_big_stack(|| {
-        let known = Known {
-            late_index: true,
-            unchecked_bits: true,
-        };
         let mut compared = 0;
         for seed in 0..120 {
             let p = gen::program(seed);
-            let want = match eval(&p, known) {
+            let want = match eval(&p) {
                 Err(Stop::Skip(_)) => continue,
                 w => w,
             };
@@ -48,8 +44,7 @@ fn a_seed_always_makes_the_same_program() {
 fn shrinking_keeps_the_failure() {
     on_big_stack(|| {
         let stops = |p: &Program| {
-            eval(p, Known::default()) == Err(Stop::Code("Q0402"))
-                && run("ast", &p.source()).code() == Some("Q0402")
+            eval(p) == Err(Stop::Code("Q0402")) && run("ast", &p.source()).code() == Some("Q0402")
         };
         let mut seeds = (0..5000).map(gen::program);
         let p = seeds.find(|p| stops(p)).expect("a division by zero");

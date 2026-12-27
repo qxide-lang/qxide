@@ -449,8 +449,8 @@ impl Gen {
             }
         }
         let place = place?;
-        // A store into a value struct whose own place the right side replaces is a known
-        // mistake (docs in README.md): it would hide others.
+        // The model does not follow a store into a value struct whose own place the right side
+        // replaces (tests/findings.rs has that case).
         let through = matches!(&place.kind, Kind::Field(x, _) if self.is_value(&x.ty));
         let outer = self.no_call;
         self.no_call |= through;

@@ -429,34 +429,22 @@ impl Place {
     }
 }
 
-/// Differences from the model that are reported and not fixed yet. `Known::default()` is the model.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Known {
-    /// `a[i] op= v` without a call in `v` evaluates `v` before it checks `i`.
-    pub late_index: bool,
-    /// In `checked`, `a[i] op= v` and `p.x op= v` cut the result of a shift or bitwise operation
-    /// where `x op= v` reports `Q0401`.
-    pub unchecked_bits: bool,
-}
-
 type Scope = Vec<HashMap<String, Place>>;
 
 struct Eval<'p> {
     p: &'p Program,
     fuel: u64,
     depth: usize,
-    known: Known,
 }
 
 const OVERFLOW: Stop = Stop::Code("Q0401");
 
 /// What `main` prints, or why it stops.
-pub fn eval(p: &Program, known: Known) -> R<String> {
+pub fn eval(p: &Program) -> R<String> {
     let mut e = Eval {
         p,
         fuel: 400_000,
         depth: 0,
-        known,
     };
     let mut out = String::new();
     for r in 0..p.rounds {
@@ -557,17 +545,6 @@ fn shift(op: Op, x: i64, k: i64, t: &Ty) -> V {
         _ if long => (x as u64 >> k) as i64,
         _ => i64::from((x as u32 >> k) as i32),
     })
-}
-
-fn has_call(e: &Expr) -> bool {
-    match &e.kind {
-        Kind::Call(..) => true,
-        Kind::Neg(x) | Kind::BitNot(x) | Kind::Not(x) | Kind::Cast(x) => has_call(x),
-        Kind::Field(x, _) | Kind::Len(x) | Kind::Fill(_, x) => has_call(x),
-        Kind::Bin(_, a, b) | Kind::Index(a, b) => has_call(a) || has_call(b),
-        Kind::New(xs) | Kind::ArrLit(xs) | Kind::Math(_, xs) => xs.iter().any(has_call),
-        _ => false,
-    }
 }
 
 impl Eval<'_> {
@@ -887,10 +864,7 @@ impl Eval<'_> {
             return Ok(());
         };
         // JLS 15.26.2: the old value is read before the right side runs.
-        let late = self.known.late_index && !has_call(e);
-        if !late {
-            check(inside)?;
-        }
+        check(inside)?;
         let old = if inside { at.get() } else { V::Int(0) };
         let r = self.expr(e, env, ck)?;
         check(inside)?;
@@ -907,10 +881,8 @@ impl Eval<'_> {
             let v = arith(op, l, r, &t, ck)?;
             (t, v)
         };
-        let bits = op.is_shift() || Op::BITS.contains(&op);
-        let loose = self.known.unchecked_bits && bits && !matches!(p.kind, Kind::Var(_));
         let v = if p.ty.is_num() && t != p.ty {
-            convert(v, &p.ty, ck && !loose)?
+            convert(v, &p.ty, ck)?
         } else {
             v
         };

@@ -1,5 +1,5 @@
-// Smallest programs for the mistakes the review of 2026-12-23 found. Each test says what should
-// happen; remove `ignore` with the fix. Run them with `cargo test --test findings -- --ignored`.
+// Smallest programs for the mistakes the review of 2026-12-23 found, all fixed since. A new open
+// mistake goes here as an ignored test that says what should happen.
 
 use qxide_differential::{run, Outcome, ENGINES};
 
@@ -14,7 +14,6 @@ fn everywhere(src: &str) -> Outcome {
 // `check::match_stmt` keeps what an arm learned about `p` for the arms after it and for the code
 // after the `match`.
 #[test]
-#[ignore = "null checks leak out of match arms"]
 fn an_arm_does_not_prove_a_variable_for_others() {
     let head = "class P { int x; } enum K { A, B }\n";
     for body in [
@@ -31,7 +30,6 @@ fn an_arm_does_not_prove_a_variable_for_others() {
 // `e.pos.x = v` takes the struct in `e.pos` first; when `v` replaces it, the store goes to the
 // old one and is lost.
 #[test]
-#[ignore = "stores into a replaced value struct are lost"]
 fn a_store_reaches_the_field_after_its_value_ran() {
     let src = "struct V { int x; int y; }
 class E { V pos;
@@ -46,7 +44,6 @@ void main() { println(\"{} {} {}\", new E(new V(1, 2)).set(), new E(new V(1, 2))
 
 // `x <<= 1` on a `byte` variable is `Q0401` in `checked`; on an element or field it is cut off.
 #[test]
-#[ignore = "checked shifts and bit operations into elements and fields are not checked"]
 fn checked_covers_bit_operations_into_elements() {
     let main = "void main() { byte[] a = {100}; println(\"{}\", f(a, new P(100))); }";
     for store in ["a[0] <<= 1;", "a[0] ^= 1000;", "p.b <<= 1;", "p.b |= 1000;"] {
@@ -59,7 +56,6 @@ fn checked_covers_bit_operations_into_elements() {
 
 // JLS 15.26.2: `a[i]` is read before `v` runs, so its error comes first.
 #[test]
-#[ignore = "a[i] op= v evaluates v before it checks i"]
 fn a_compound_store_checks_its_index_first() {
     let src = "int f(int[] a, int i, int z) { a[i] += 1 / z; return 0; }
 void main() { int[] a = {1}; println(\"{}\", f(a, 5, 0)); }";
@@ -68,7 +64,6 @@ void main() { int[] a = {1}; println(\"{}\", f(a, 5, 0)); }";
 
 // Java allows a statement to start with `new`; the parser reads it as a type.
 #[test]
-#[ignore = "a statement cannot start with new"]
 fn a_statement_can_start_with_new() {
     let src = "class P { int x; int f() { return this.x; } }\nvoid main() { new P(1).f(); }";
     assert_eq!(everywhere(src), Outcome::Output(String::new()));
@@ -77,7 +72,6 @@ fn a_statement_can_start_with_new() {
 // `numbers::lower` folds `-` of an integer literal in 64 bits, and the parser already made
 // `-2147483648` a literal: the result is no `int`. Found by seeds 489 and 1056.
 #[test]
-#[ignore = "-(-2147483648) is 2147483648"]
 fn negating_the_smallest_int_literal_wraps() {
     let src = "int wrapped() { return -(-2147483648); }
 boolean negative() { return -(-2147483648) < 0; }

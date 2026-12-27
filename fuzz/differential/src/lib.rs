@@ -1,5 +1,5 @@
 //! Random `.qx` programs on every engine (README.md). This crate compiles `src/lang` unchanged, as
-//! crates/qxide-wasm does, and runs programs of the 2026 edition with classes on.
+//! crates/qxide-wasm does, and runs programs of the 2026 edition.
 
 #[allow(dead_code, unused_imports)]
 #[path = "../../../src/lang/mod.rs"]
@@ -48,7 +48,6 @@ pub fn run(engine: &str, src: &str) -> Outcome {
         return Outcome::Panic(format!("no engine {engine}"));
     };
     lang::features::set_cli_modern(true);
-    lang::features::set_classes(true);
     lang::set_engine(e);
     let input = lang::Input::file("t.qx", src);
     let mut host = lang::stdlib::LogOnly::default();

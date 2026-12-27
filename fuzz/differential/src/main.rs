@@ -4,15 +4,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 
-use qxide_differential::model::{eval, Known, Program, Stop};
+use qxide_differential::model::{eval, Program, Stop};
 use qxide_differential::{gen, run, shrink, Outcome, ENGINES};
 
-const USAGE: &str = "usage: qxide-differential [--seed N] [--count N] [--jobs N] [--wasm FILE] [--known] [--out DIR] [--print]
+const USAGE: &str = "usage: qxide-differential [--seed N] [--count N] [--jobs N] [--wasm FILE] [--out DIR] [--print]
   --seed N    first seed (default 1); a seed always makes the same program
   --count N   how many seeds (default 2000)
   --jobs N    worker processes, at most 4 (default 1)
   --wasm FILE also run the wasm build of this crate (needs node)
-  --known     report the known differences too (README.md)
   --out DIR   where smaller failing programs go (default target/differential)
   --print     print the program of --seed and what each engine makes of it";
 
@@ -23,7 +22,6 @@ struct Options {
     jobs: u64,
     step: u64,
     wasm: Option<String>,
-    known: bool,
     out: PathBuf,
     print: bool,
     worker: bool,
@@ -37,7 +35,6 @@ fn options() -> Result<Options, String> {
         jobs: 1,
         step: 1,
         wasm: None,
-        known: false,
         out: "target/differential".into(),
         print: false,
         worker: false,
@@ -53,7 +50,6 @@ fn options() -> Result<Options, String> {
             "--jobs" => o.jobs = number(value()?)?.clamp(1, 4),
             "--step" => o.step = number(value()?)?,
             "--wasm" => o.wasm = Some(value()?),
-            "--known" => o.known = true,
             "--out" => o.out = value()?.into(),
             "--print" => o.print = true,
             "--worker" => o.worker = true,
@@ -125,7 +121,6 @@ enum Found {
 }
 
 struct Checker {
-    known: bool,
     wasm: Option<Wasm>,
 }
 
@@ -134,11 +129,7 @@ const RUNTIME: [&str; 4] = ["Q0401", "Q0402", "Q0403", "Q0424"];
 
 impl Checker {
     fn check(&mut self, p: &Program) -> Found {
-        let known = Known {
-            late_index: !self.known,
-            unchecked_bits: !self.known,
-        };
-        let want = match eval(p, known) {
+        let want = match eval(p) {
             Err(Stop::Skip(_)) => return Found::Skipped,
             w => w,
         };
@@ -196,7 +187,7 @@ impl Checker {
 fn save(o: &Options, seed: u64, kind: &str, p: &Program, note: &str) {
     let _ = std::fs::create_dir_all(&o.out);
     let name = format!("{seed}-{}", kind.replace(' ', "-"));
-    let head = format!("// seed {seed}: {kind}\n// --edition 2026 --experimental classes\n");
+    let head = format!("// seed {seed}: {kind}\n// --edition 2026\n");
     let _ = std::fs::write(o.out.join(format!("{name}.qx")), head + &p.source());
     let _ = std::fs::write(o.out.join(format!("{name}.txt")), note);
 }
@@ -204,10 +195,7 @@ fn save(o: &Options, seed: u64, kind: &str, p: &Program, note: &str) {
 // Tells the parent each seed before it runs, so that the parent knows which one crashed.
 fn worker(o: &Options) -> Result<(), String> {
     let wasm = o.wasm.as_deref().map(Wasm::start).transpose()?;
-    let mut c = Checker {
-        known: o.known,
-        wasm,
-    };
+    let mut c = Checker { wasm };
     let mut seed = o.seed;
     while seed < o.seed + o.count {
         println!("seed {seed}");
@@ -238,7 +226,7 @@ fn exe() -> Command {
 
 // Whether `p` still ends the process on some engine.
 fn crashes(p: &Program) -> bool {
-    if matches!(eval(p, Known::default()), Err(Stop::Skip(_))) {
+    if matches!(eval(p), Err(Stop::Skip(_))) {
         return false;
     }
     ENGINES.iter().any(|e| {
@@ -278,9 +266,6 @@ fn supervise(o: &Options, k: u64) -> Totals {
         cmd.args(["--count", &(end - from).to_string()]);
         cmd.args(["--step", &o.jobs.to_string(), "--out"])
             .arg(&o.out);
-        if o.known {
-            cmd.arg("--known");
-        }
         if let Some(w) = &o.wasm {
             cmd.args(["--wasm", w]);
         }
@@ -333,7 +318,7 @@ fn real_main() -> Result<ExitCode, String> {
     }
     if o.print {
         let p = gen::program(o.seed);
-        println!("{}\n// model: {:?}", p.source(), eval(&p, Known::default()));
+        println!("{}\n// model: {:?}", p.source(), eval(&p));
         for e in ENGINES {
             println!("// {e}: {:?}", run_caught(e, &p.source()));
         }

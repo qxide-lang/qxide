@@ -1,6 +1,6 @@
 # Differential testing
 
-`qxide-differential` makes small random `.qx` programs (2026 edition, classes on), runs each one on every engine and compares the output or the whole diagnostic:
+`qxide-differential` makes small random `.qx` programs (2026 edition), runs each one on every engine and compares the output or the whole diagnostic:
 
 - the tree-walking interpreter, the IR interpreter and the JIT, in one process, and once more with `dual`, which also compares step counts
 - with `--wasm`, the same engines built for wasm32 and run in Node (the tree-walking and IR interpreters; there is no JIT there)
@@ -38,8 +38,8 @@ A failing program is made smaller and saved in `target/differential/` as `SEED-K
 - `rejected Q....`: the checker refused a program that should be valid
 - `crash`: the process died. Work runs in child processes, so the other seeds go on.
 
-Run a saved program with `qxide run --engine jit --edition 2026 --experimental classes FILE`.
+Run a saved program with `qxide run --engine jit --edition 2026 FILE`.
 
-## Known differences
+## Mistakes it found
 
-`tests/findings.rs` has a small program for each open mistake, as ignored tests. The model follows the engines on two of them unless `--known` is given, and the generator avoids stores that hit a third (a call on the right side of a store into a value struct). `-(-2147483648)` still turns up now and then, for example with seeds 489 and 1056. When one is fixed, remove its exception here too.
+`tests/findings.rs` has a small program for each mistake that was found this way or in a review. The generator avoids stores into a value struct whose right side calls a function, because the model does not follow a store whose own place is replaced meanwhile.
