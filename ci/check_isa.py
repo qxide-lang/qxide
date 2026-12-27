@@ -23,7 +23,6 @@ out.mkdir(parents=True, exist_ok=True)
 # Examples that IBM devices cannot run, with the refusal that must be reported.
 REFUSED = {
     "conditional_fn.qx": "IBM devices cannot run another `if` inside an `if` on a measured bit",
-    "fourier.qx": "cannot be sent to a device yet",
 }
 
 failed = 0

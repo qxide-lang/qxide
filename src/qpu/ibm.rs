@@ -162,10 +162,10 @@ pub fn parse_config(v: &Value) -> Result<Device, String> {
 /// in an `if`. Asked before anything is sent, and for a dry run too.
 /// <https://quantum.cloud.ibm.com/docs/en/guides/execute-dynamic-circuits>
 fn check_branches(qasm: &str) -> Result<(), String> {
-    if let Some(gate) = isa::unsupported_gate(qasm) {
-        return Err(msg::unsupported_gate(gate));
-    }
-    let logical = isa::parse(qasm).map_err(|e| format!("internal error: {e}"))?;
+    let internal = |e: &dyn std::fmt::Display| format!("internal error: {e}");
+    let circuit = qxide::Circuit::from_qasm(qasm).map_err(|e| internal(&e))?;
+    // This takes every gate apart into the few that `parse` knows.
+    let logical = isa::parse(&circuit.optimize().to_qasm()).map_err(|e| internal(&e))?;
     for op in &logical.ops {
         let isa::Op::If { body, .. } = op else {
             continue;
@@ -186,8 +186,8 @@ fn check_branches(qasm: &str) -> Result<(), String> {
 /// The ISA circuit for `device`, as OpenQASM 3.
 fn isa_qasm(qasm: &str, device: &Device) -> Result<String, String> {
     // `qasm` comes from `Circuit::to_qasm`, so a parse failure is a qxide bug.
-    let logical = isa::parse(qasm).map_err(|e| format!("internal error: {e}"))?;
-    Ok(isa::to_qasm(&isa::lower(&logical, device)?))
+    let circuit = qxide::Circuit::from_qasm(qasm).map_err(|e| format!("internal error: {e}"))?;
+    Ok(isa::to_qasm(&isa::lower(&circuit, device)?))
 }
 
 fn excerpt(body: &[u8]) -> String {

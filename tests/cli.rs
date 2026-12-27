@@ -1719,3 +1719,25 @@ fn branches_ibm_cannot_run_are_refused_before_submitting() {
         });
     }
 }
+
+#[test]
+fn qasm_optimize_removes_gates_that_cancel() {
+    let text = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\ncx q[0], q[1];\nrz(0.5) q[0];\ncx q[0], q[1];\n";
+    let path = tmp_qx("cancel.qasm", text);
+    let out = qxide(&["qasm", &path, "--optimize"]);
+    assert!(out.status.success());
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        printed.contains("rz(") && !printed.contains("cx"),
+        "{printed}"
+    );
+    // The same for a program: a swap by hand undone by another one.
+    let program = "void main() {\nQubit a = qubit();\nQubit b = qubit();\nh(a);\ncx(a, b);\ncx(a, b);\nBit m = measure(a);\nBit n = measure(b);\nprintln(\"{}{}\", m, n);\n}\n";
+    let path = tmp_qx("cancel.qx", program);
+    let out = qxide(&["qasm", &path, "--optimize"]);
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        printed.contains("h q[0];") && !printed.contains("cx"),
+        "{printed}"
+    );
+}

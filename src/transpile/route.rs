@@ -386,7 +386,13 @@ impl<'a> Router<'a> {
                 self.force();
             } else {
                 let (a, b) = self.best_swap(&recent, r);
+                let back = self.tail[a] == (b, true, 0) && self.tail[b] == (a, true, 0);
                 self.swap(a, b);
+                if back {
+                    // The best step is to undo the last one, so this way leads nowhere: go for the
+                    // closest gate instead.
+                    self.force();
+                }
                 recent[a] += 0.1;
                 recent[b] += 0.1;
                 idle += 1;
@@ -490,7 +496,8 @@ pub(super) fn route(
     });
     // Large circuits differ less from trial to trial, and each trial takes longer.
     let (rounds, first, later) = match items.len() {
-        0..8_000 => (3, 16, 24),
+        0..2_000 => (3, 16, 48),
+        2_000..8_000 => (3, 16, 24),
         8_000..40_000 => (2, 16, 8),
         _ => (1, 8, 0),
     };

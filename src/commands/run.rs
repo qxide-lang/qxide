@@ -15,6 +15,8 @@ pub(crate) fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
     let mut trusted = false;
     // `run --no-budget`: no step budget (`Limits::without_budget`).
     let mut no_budget = false;
+    // `qasm --optimize`: print the circuit after `Circuit::optimize`.
+    let mut optimize = false;
     // `run --backend PROVIDER:DEVICE` (src/qpu): a quantum computer service instead of the simulator.
     let (mut backend, mut dry_run, mut yes) = (None, false, false);
     let (mut max_seconds, mut device_config) = (None, None);
@@ -36,6 +38,10 @@ pub(crate) fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
             }
             ("run", "--no-budget") => {
                 no_budget = true;
+                Ok(())
+            }
+            ("qasm", "--optimize") => {
+                optimize = true;
                 Ok(())
             }
             ("run", "--shots") => parse_count(arg, rest.next(), 1).map(|n| shots = n),
@@ -119,7 +125,10 @@ pub(crate) fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
     // `qxide qasm circuit.qasm` reads the circuit and writes it in Qxide's own form.
     if cmd == "qasm" && path.ends_with(".qasm") {
         return match qxide::Circuit::from_qasm(&src) {
-            Ok(circuit) => {
+            Ok(mut circuit) => {
+                if optimize {
+                    circuit = circuit.optimize();
+                }
                 print!("{}", circuit.to_qasm());
                 ExitCode::SUCCESS
             }
@@ -176,7 +185,14 @@ pub(crate) fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
                     (line, false, 0)
                 }),
                 "qasm" => {
-                    lang::qasm_input_with(&input, &limits, program_args).map(|out| (out, false, 0))
+                    let mut out = lang::qasm_input_with(&input, &limits, program_args)?;
+                    if optimize {
+                        out = qxide::Circuit::from_qasm(&out)
+                            .map_err(|e| lang::Failure(format!("qxide: internal error: {e}\n")))?
+                            .optimize()
+                            .to_qasm();
+                    }
+                    Ok((out, false, 0))
                 }
                 _ if backend.is_some() => {
                     let spec = backend.as_deref().unwrap_or_default();

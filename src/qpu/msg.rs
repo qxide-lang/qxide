@@ -197,12 +197,6 @@ pub fn request_failed(url: &str, reason: &str) -> String {
     )
 }
 
-pub fn unsupported_gate(gate: &str) -> String {
-    format!(
-        "`{gate}` cannot be sent to a device yet; only h, x, z, s, sdg, t, tdg, rx, ry, rz, cx, ccx, reset and measure can"
-    )
-}
-
 pub fn no_two_qubit_gate(device: &str, basis: &str) -> String {
     format!(
         "circuit needs two-qubit gates, but `{device}` has no supported two-qubit basis gate (qxide supports cz, ecr, cx; device basis: {basis})",
