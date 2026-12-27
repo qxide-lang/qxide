@@ -1,8 +1,13 @@
 // Rewrites a circuit into an equivalent one with fewer two-qubit gates.
 
+mod device;
 mod items;
 mod lower;
 mod math;
+mod place;
+mod route;
+
+pub use device::Device;
 
 use crate::circuit::Op;
 use crate::Circuit;
@@ -27,17 +32,89 @@ impl Circuit {
     pub fn optimize(&self) -> Circuit {
         let items = items::from_ops(&self.ops, None);
         let items = items::simplify(items, self.n_qubits, self.n_bits);
+        self.rebuilt(&items, self.n_qubits)
+    }
+
+    /// The circuit for a device where only some pairs of qubits are connected, with few `cx`.
+    ///
+    /// Every `cx` of the result acts on a connected pair. Program qubits move during the circuit;
+    /// [`Compiled`] says where each one starts and ends. Measurements write to the same classical
+    /// bits as before.
+    ///
+    /// ```
+    /// use qxide::{Circuit, Device};
+    /// let mut c = Circuit::new();
+    /// let mut q: Vec<_> = (0..3).map(|_| c.qubit()).collect();
+    /// let (a, rest) = q.split_at_mut(1);
+    /// c.cx(&mut a[0], &mut rest[1]);
+    /// let compiled = c.compile(&Device::line(3))?;
+    /// assert_eq!(compiled.start.len(), 3);
+    /// # Ok::<(), qxide::DeviceTooSmall>(())
+    /// ```
+    pub fn compile(&self, device: &Device) -> Result<Compiled, DeviceTooSmall> {
+        let n = self.n_qubits;
+        let part = device.largest_part();
+        if part.len() < n {
+            return Err(DeviceTooSmall {
+                needed: n,
+                connected: part.len(),
+            });
+        }
+        // A swap in the program only changes which qubit is meant from there on.
+        let mut labels: Vec<usize> = (0..n).collect();
+        let items = items::from_ops(&self.ops, Some(&mut labels));
+        let items = items::simplify(items, n, self.n_bits);
+        let trials = 24;
+        let routed = route::route(&items, n, self.n_bits, device, &part, trials);
+        Ok(Compiled {
+            circuit: self.rebuilt(&routed.items, device.num_qubits()),
+            start: routed.start,
+            end: labels.iter().map(|&w| routed.end[w]).collect(),
+        })
+    }
+
+    fn rebuilt(&self, items: &[Item], qubits: usize) -> Circuit {
         let mut out = Circuit::new();
-        out.grow(self.n_qubits);
+        out.grow(qubits);
         out.n_bits = self.n_bits;
         out.memory_limit = self.memory_limit;
-        out.ops = to_ops(&items, self.n_qubits);
+        out.ops = to_ops(items, qubits);
         for op in &out.ops.clone() {
             out.join_groups(op);
         }
         out
     }
 }
+
+/// A circuit that [`Circuit::compile`] made for a device.
+#[derive(Debug)]
+pub struct Compiled {
+    /// The circuit on the qubits of the device.
+    pub circuit: Circuit,
+    /// The device qubit on which each program qubit starts.
+    pub start: Vec<usize>,
+    /// The device qubit on which each program qubit ends.
+    pub end: Vec<usize>,
+}
+
+/// The program needs more qubits than the device has connected with each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceTooSmall {
+    pub needed: usize,
+    pub connected: usize,
+}
+
+impl std::fmt::Display for DeviceTooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let DeviceTooSmall { needed, connected } = self;
+        write!(
+            f,
+            "the circuit has {needed} qubits, but the device has only {connected} connected ones"
+        )
+    }
+}
+
+impl std::error::Error for DeviceTooSmall {}
 
 // Writes the items out as `cx` and one-qubit gates.
 fn to_ops(items: &[Item], n: usize) -> Vec<Op> {

@@ -50,7 +50,7 @@ impl Item {
         }
     }
 
-    fn axis(&self, wire: usize) -> Option<V3> {
+    pub(super) fn axis(&self, wire: usize) -> Option<V3> {
         match self {
             Item::Block(b) => b.axes[usize::from(b.q[1] == wire)],
             _ => None,

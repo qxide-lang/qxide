@@ -214,3 +214,4 @@ pub use circuit::{Bit, BitReg, Circuit, QReg, Qubit};
 pub use gates::StandardGate;
 pub use qasm::QasmError;
 pub use sim::{shot_seed, state_vector_bytes, Backend, Shot, SimError, DEFAULT_MEMORY_LIMIT};
+pub use transpile::{Compiled, Device, DeviceTooSmall};

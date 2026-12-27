@@ -236,3 +236,103 @@ fn gates_that_only_turn_a_measured_phase_are_dropped() {
     c.measure(b);
     assert_eq!(cx_count(&c.optimize().ops), 0);
 }
+
+fn devices() -> Vec<Device> {
+    let ring = Device::new(6, (0..6).map(|q| (q, (q + 1) % 6)));
+    let star = Device::new(5, (1..5).map(|q| (0, q)));
+    vec![
+        Device::line(5),
+        Device::grid(2, 3),
+        Device::all_to_all(5),
+        ring,
+        star,
+    ]
+}
+
+fn assert_connected(ops: &[Op], device: &Device) {
+    for op in ops {
+        match op {
+            Op::Cx(a, b) => assert!(device.connected(*a, *b), "cx {a}, {b}"),
+            Op::If { body, .. } => assert_connected(body, device),
+            Op::Ccx(..) => panic!("a ccx is left"),
+            _ => {}
+        }
+    }
+}
+
+// The program with its qubits on the places where the compiled circuit starts and ends.
+fn assert_compiled(c: &Circuit, d: &Compiled, device: &Device, what: &str) {
+    assert_connected(&d.circuit.ops, device);
+    let n = device.num_qubits();
+    let ops = c.ops.iter().map(|op| moved(op, &d.start)).collect();
+    let mut want = circuit(n, c.n_bits, ops);
+    // Swaps that take every qubit from its start to its end.
+    let mut at = d.start.clone();
+    for q in 0..at.len() {
+        let (from, to) = (at[q], d.end[q]);
+        if from != to {
+            want.ops
+                .push(Op::matrix(crate::gates::Base::Swap, vec![], vec![from, to]));
+            for p in &mut at {
+                *p = if *p == from {
+                    to
+                } else if *p == to {
+                    from
+                } else {
+                    *p
+                };
+            }
+        }
+    }
+    // Device qubits without a program qubit are only moved around; compare from states where
+    // they are 0, for every state of the program's qubits.
+    let (x, y) = (unitary(&want.ops, n), unitary(&d.circuit.ops, n));
+    let free: usize = (0..n)
+        .filter(|p| !d.start.contains(p))
+        .map(|p| 1 << p)
+        .sum();
+    let used: Vec<usize> = (0..1 << n).filter(|k| k & free == 0).collect();
+    let part = |m: &State| -> State {
+        used.iter()
+            .flat_map(|k| m[k << n..(k + 1) << n].to_vec())
+            .collect()
+    };
+    assert!(
+        crate::unitary::relative_phase(&part(&x), &part(&y)).is_some(),
+        "{what}\n{}",
+        c.to_qasm()
+    );
+}
+
+fn moved(op: &Op, to: &[usize]) -> Op {
+    let all = |v: &[usize]| v.iter().map(|&q| to[q]).collect();
+    match op {
+        Op::Gate(g, q) => Op::Gate(*g, to[*q]),
+        Op::Cx(a, b) => Op::Cx(to[*a], to[*b]),
+        Op::Ccx(a, b, t) => Op::Ccx(to[*a], to[*b], to[*t]),
+        Op::Matrix(m) => Op::matrix(m.base, all(&m.controls), all(&m.targets)),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn a_thousand_circuits_keep_their_matrix_on_a_device() {
+    let mut r = Random(SplitMix64(4711));
+    let devices = devices();
+    for k in 0..1000 {
+        let device = &devices[k % devices.len()];
+        let n = 1 + r.below(5);
+        let ops = (0..1 + r.below(25)).map(|_| r.gate(n)).collect();
+        let c = circuit(n, 0, ops);
+        let d = c.compile(device).unwrap();
+        assert_compiled(&c, &d, device, &format!("circuit {k}"));
+    }
+}
+
+#[test]
+fn a_device_without_enough_connected_qubits_is_an_error() {
+    let c = circuit(3, 0, vec![Op::Cx(0, 2)]);
+    let split = Device::new(4, [(0, 1), (2, 3)]);
+    let e = c.compile(&split).unwrap_err();
+    assert_eq!((e.needed, e.connected), (3, 2));
+}
