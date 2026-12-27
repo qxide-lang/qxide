@@ -5,7 +5,6 @@
 
 use super::device::Device;
 use super::items::{block, cost, relabel, simplify, swap, Item};
-use super::math::EPS;
 use super::place::{exact, greedy, in_order, long_path, ring, ring_of, Meetings};
 use crate::rng::SplitMix64;
 
@@ -478,14 +477,12 @@ const TASTES: [Taste; 5] = [
 ];
 
 /// Routes the items, which must have no more qubits than `part`, a connected part of the device.
-/// Rotations of pairs by less than `slack` are left out.
 pub(super) fn route(
     items: &[Item],
     n: usize,
     bits: usize,
     device: &Device,
     part: &[usize],
-    slack: f64,
 ) -> Routed {
     let mut meet: Meetings = vec![Vec::new(); n];
     count_meetings(items, &mut meet);
@@ -501,11 +498,11 @@ pub(super) fn route(
     };
     if order.is_some() {
         if let Some(start) = around(n) {
-            return emit(items, n, bits, device, &start, None, slack);
+            return emit(items, n, bits, device, &start, None);
         }
     }
     if let Some(start) = exact(&meet, device, part, 20_000 + 50 * n) {
-        return emit(items, n, bits, device, &start, None, slack);
+        return emit(items, n, bits, device, &start, None);
     }
     let plans = [false, true].map(|strict| {
         let plan = Plan::new(items, n, bits, strict);
@@ -587,17 +584,7 @@ pub(super) fn route(
     found.sort_by_key(|f| f.cost);
     // The estimate is close; the real cost after merging decides between the best few.
     found.truncate(if later > 8 { 4 } else { 2 });
-    let real = |k: usize| {
-        emit(
-            items,
-            n,
-            bits,
-            device,
-            &found[k].start,
-            Some(&found[k]),
-            slack,
-        )
-    };
+    let real = |k: usize| emit(items, n, bits, device, &found[k].start, Some(&found[k]));
     let done = spread(found.len(), &real);
     done.into_iter()
         .min_by_key(|r| r.cost)
@@ -662,14 +649,13 @@ fn emit(
     device: &Device,
     start: &[usize],
     way: Option<&Found>,
-    slack: f64,
 ) -> Routed {
     let mut end = start.to_vec();
     let all: Vec<Step> = (0..items.len() as u32).map(Step::Run).collect();
     let steps = way.map_or(&all, |w| &w.steps);
     let out = replay(items, steps, n, bits, device, &mut end);
     debug_assert!(way.is_none_or(|w| w.end == end));
-    let items = simplify(out, device.num_qubits(), bits, slack);
+    let items = simplify(out, device.num_qubits(), bits);
     Routed {
         cost: cost(&items),
         items,
@@ -702,7 +688,7 @@ fn replay(
                 out.push(item);
             }
             Step::Swap(a, b) => {
-                out.push(Item::Block(block([a, b], swap(), EPS)));
+                out.push(Item::Block(block([a, b], swap())));
                 who.swap(a, b);
                 for p in [a, b] {
                     if who[p] != NOBODY {
@@ -725,7 +711,7 @@ fn branch(body: &[Item], n: usize, bits: usize, device: &Device, at: &[usize]) -
     let mut out = replay(body, &steps, n, bits, device, &mut at.to_vec());
     for step in steps.iter().rev() {
         if let Step::Swap(a, b) = *step {
-            out.push(Item::Block(block([a, b], swap(), EPS)));
+            out.push(Item::Block(block([a, b], swap())));
         }
     }
     out

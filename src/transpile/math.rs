@@ -11,9 +11,13 @@ pub(super) type V3 = [f64; 3];
 /// Smaller differences are rounding errors.
 pub(super) const EPS: f64 = 1e-9;
 
-/// Leaving out a rotation of a pair by less than this costs less than 1e-9 of average gate
-/// fidelity, far below what any device can tell. The loss for an angle θ is θ²/5.
+/// On a device, rotations of a pair by less than this can be left out: one of them costs less than
+/// 1e-9 of average gate fidelity, as the loss for an angle θ is θ²/5.
 pub(super) const TINY: f64 = 7e-5;
+
+/// But many of them can add up, so the angles left out of one circuit sum to at most this. No
+/// state then changes by more than half of it.
+pub(super) const TINY_SUM: f64 = 0.01;
 
 pub(super) const fn c(re: f64, im: f64) -> C {
     C { re, im }
@@ -133,7 +137,7 @@ pub(super) fn pair_rotation(m: V3, n: V3, theta: f64) -> M4 {
 }
 
 /// The gate `k1 · exp(-i/2 (x XX + y YY + z ZZ)) · k0` up to a global phase, with every angle in
-/// [-π/2, π/2]. An angle that is within `slack` of 0 is exactly 0, and so for ±π/2.
+/// [-π/2, π/2]. An angle that is 0 up to rounding is exactly 0, and so for ±π/2.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Kak {
     // Gates before the rotation and after it, first qubit first.
@@ -166,7 +170,7 @@ fn magic() -> M4 {
     ]
 }
 
-pub(super) fn kak(u: &M4, slack: f64) -> Kak {
+pub(super) fn kak(u: &M4) -> Kak {
     let q = magic();
     let m = mul(&dagger(&q), &mul(u, &q));
     // m = o1 · d · o2 with real orthogonal o1 and o2, so mᵀm = o2ᵀ · d² · o2.
@@ -227,7 +231,7 @@ pub(super) fn kak(u: &M4, slack: f64) -> Kak {
             after = after.map(|k| mul(&k, &half));
         }
         for exact in [0.0, FRAC_PI_2, -FRAC_PI_2] {
-            if (rest - exact).abs() < slack {
+            if (rest - exact).abs() < EPS {
                 rest = exact;
             }
         }

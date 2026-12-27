@@ -100,12 +100,12 @@ pub(super) fn from_ops(ops: &[Op], mut labels: Option<&mut Vec<usize>>) -> Vec<I
                     match *p {
                         Piece::One(q, u) => out.push(Item::One(at(q), u)),
                         Piece::Turn(q, axes, angle) => {
-                            out.push(Item::Block(turn(q.map(at), axes, angle, EPS)))
+                            out.push(Item::Block(turn(q.map(at), axes, angle)))
                         }
-                        Piece::Two(q, u) => out.push(Item::Block(block(q.map(at), u, EPS))),
+                        Piece::Two(q, u) => out.push(Item::Block(block(q.map(at), u))),
                         Piece::Swap(a, b) => match &mut labels {
                             Some(l) => l.swap(a, b),
-                            None => out.push(Item::Block(block([a, b], swap(), EPS))),
+                            None => out.push(Item::Block(block([a, b], swap()))),
                         },
                     }
                 }
@@ -132,11 +132,11 @@ pub(super) fn swap() -> M4 {
     [[e, o, o, o], [o, o, e, o], [o, e, o, o], [o, o, o, e]]
 }
 
-pub(super) fn turn(q: [usize; 2], axes: [V3; 2], angle: f64, slack: f64) -> Block {
+pub(super) fn turn(q: [usize; 2], axes: [V3; 2], angle: f64) -> Block {
     // A rotation by π is a gate on each qubit alone, and one by π/2 a single CX.
     let quarter = std::f64::consts::FRAC_PI_2;
     let rest = angle.rem_euclid(2.0 * quarter);
-    let near = |x: f64| (rest - x * quarter).abs() < slack;
+    let near = |x: f64| (rest - x * quarter).abs() < EPS;
     let cost = if near(0.0) || near(2.0) {
         0
     } else if near(1.0) {
@@ -152,10 +152,10 @@ pub(super) fn turn(q: [usize; 2], axes: [V3; 2], angle: f64, slack: f64) -> Bloc
     }
 }
 
-pub(super) fn block(q: [usize; 2], u: M4, slack: f64) -> Block {
+pub(super) fn block(q: [usize; 2], u: M4) -> Block {
     Block {
         q,
-        cost: kak(&u, slack).cost(),
+        cost: kak(&u).cost(),
         u,
         axes: [None; 2],
     }
@@ -171,18 +171,17 @@ pub(super) fn cost(items: &[Item]) -> usize {
     items.iter().map(one).sum()
 }
 
-/// Merges and cancels until nothing gets better. `n` is the number of qubits; rotations of pairs
-/// by less than `slack` are left out.
-pub(super) fn simplify(mut items: Vec<Item>, n: usize, bits: usize, slack: f64) -> Vec<Item> {
+/// Merges and cancels until nothing gets better. `n` is the number of qubits.
+pub(super) fn simplify(mut items: Vec<Item>, n: usize, bits: usize) -> Vec<Item> {
     // Once and not in every sweep, or nested branches would take exponential time.
     for item in &mut items {
         if let Item::Branch { body, .. } = item {
-            *body = simplify(std::mem::take(body), n, bits, slack);
+            *body = simplify(std::mem::take(body), n, bits);
         }
     }
     let mut best = usize::MAX;
     for _ in 0..20 {
-        items = sweep(items, n, bits, slack);
+        items = sweep(items, n, bits);
         let now = cost(&items);
         if now >= best {
             break;
@@ -192,9 +191,49 @@ pub(super) fn simplify(mut items: Vec<Item>, n: usize, bits: usize, slack: f64) 
     items
 }
 
+/// Leaves out the smallest rotations of pairs below `TINY`, as long as their angles sum to at most
+/// `sum`. The items must be merged before, so that small steps have become the turn they make.
+pub(super) fn drop_tiny(items: Vec<Item>, sum: f64) -> Vec<Item> {
+    use std::f64::consts::PI;
+    // The axes and the angle from 0 to 2π, for blocks that turn by nearly nothing or nearly π.
+    let tiny = |item: &Item| {
+        let Item::Block(b) = item else {
+            return None;
+        };
+        let axes = [b.axes[0]?, b.axes[1]?];
+        let angle = angle_of(&b.u, axes[0], axes[1]).rem_euclid(2.0 * PI);
+        let off = (angle - (angle / PI).round() * PI).abs();
+        (off < TINY).then_some((off, b.q, axes, angle))
+    };
+    let mut offs: Vec<f64> = items.iter().filter_map(tiny).map(|t| t.0).collect();
+    offs.sort_by(f64::total_cmp);
+    let mut total = 0.0;
+    let fits = |off: &&f64| {
+        total += **off;
+        total <= sum
+    };
+    let Some(limit) = offs.iter().take_while(fits).last().copied() else {
+        return items;
+    };
+    let mut left = sum;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match tiny(&item) {
+            Some((off, q, axes, angle)) if off <= limit && off <= left => {
+                left -= off;
+                // A turn by π is a gate on each qubit alone.
+                if (angle / PI).round() == 1.0 {
+                    out.extend([0, 1].map(|i| Item::One(q[i], rotation(axes[i], PI))));
+                }
+            }
+            _ => out.push(item),
+        }
+    }
+    out
+}
+
 struct Sweep {
     n: usize,
-    slack: f64,
     out: Vec<Option<Item>>,
     // The gate on each qubit that still has to come after everything in `out`. It is made unitary
     // again after every step, or its errors would grow by a factor with each block.
@@ -203,10 +242,9 @@ struct Sweep {
     on: Vec<Vec<usize>>,
 }
 
-fn sweep(items: Vec<Item>, n: usize, bits: usize, slack: f64) -> Vec<Item> {
+fn sweep(items: Vec<Item>, n: usize, bits: usize) -> Vec<Item> {
     let mut s = Sweep {
         n,
-        slack,
         out: Vec::with_capacity(items.len()),
         frame: vec![ID; n],
         on: vec![Vec::new(); n + bits],
@@ -273,7 +311,7 @@ impl Sweep {
                 axis_before(&self.frame[p], m),
                 axis_before(&self.frame[q], n),
             ];
-            let turned = turn(b.q, axes, angle_of(&b.u, m, n), self.slack);
+            let turned = turn(b.q, axes, angle_of(&b.u, m, n));
             if turned.cost == 0 {
                 self.local(b.q, split_local(&b.u));
                 return;
@@ -282,7 +320,7 @@ impl Sweep {
         } else {
             let f = kron(&self.frame[p], &self.frame[q]);
             let u = mul(&dagger(&f), &mul(&b.u, &f));
-            let k = kak(&u, self.slack);
+            let k = kak(&u);
             let local = [0, 1].map(|i| mul(&k.after[i], &k.before[i]));
             for (i, w) in [p, q].into_iter().enumerate() {
                 self.frame[w] = unit(mul(&self.frame[w], &local[i]));
@@ -294,7 +332,7 @@ impl Sweep {
                     let mut e = [0.0; 3];
                     e[i] = 1.0;
                     let axes = [axis_before(&k.before[0], e), axis_before(&k.before[1], e)];
-                    turn(b.q, axes, k.angles[i], self.slack)
+                    turn(b.q, axes, k.angles[i])
                 }
                 _ => {
                     let l = kron(&local[0], &local[1]);
@@ -326,9 +364,9 @@ impl Sweep {
                 let own = b.axes.map(|a| a.expect("a rotation"));
                 let angle =
                     angle_of(&first.u, axes[0], axes[1]) + sign * angle_of(&b.u, own[0], own[1]);
-                turn(first.q, axes, angle, self.slack)
+                turn(first.q, axes, angle)
             }
-            _ => block(first.q, u, self.slack),
+            _ => block(first.q, u),
         };
         if forward {
             self.out[at] = None;

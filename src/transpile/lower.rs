@@ -111,7 +111,7 @@ fn steps(base: Base, t: &[usize]) -> Vec<Op> {
         for (row, values) in u.iter_mut().zip(m.chunks(4)) {
             row.copy_from_slice(values);
         }
-        let parts = synthesize(&kak(&u, EPS));
+        let parts = synthesize(&kak(&u));
         return parts
             .into_iter()
             .map(|p| match p {

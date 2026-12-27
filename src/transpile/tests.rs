@@ -261,18 +261,16 @@ fn assert_connected(ops: &[Op], device: &Device) {
 }
 
 // The program with its qubits on the places where the compiled circuit starts and ends.
-fn assert_compiled(c: &Circuit, d: &Compiled, device: &Device, what: &str) {
-    assert_connected(&d.circuit.ops, device);
-    let n = device.num_qubits();
+fn on_device(c: &Circuit, d: &Compiled, device: &Device) -> Circuit {
     let ops = c.ops.iter().map(|op| moved(op, &d.start)).collect();
-    let mut want = circuit(n, c.n_bits, ops);
+    let mut want = circuit(device.num_qubits(), c.n_bits, ops);
     // Swaps that take every qubit from its start to its end.
     let mut at = d.start.clone();
     for q in 0..at.len() {
         let (from, to) = (at[q], d.end[q]);
         if from != to {
-            want.ops
-                .push(Op::matrix(crate::gates::Base::Swap, vec![], vec![from, to]));
+            let swap = Op::matrix(crate::gates::Base::Swap, vec![], vec![from, to]);
+            want.ops.push(swap);
             for p in &mut at {
                 *p = if *p == from {
                     to
@@ -284,6 +282,13 @@ fn assert_compiled(c: &Circuit, d: &Compiled, device: &Device, what: &str) {
             }
         }
     }
+    want
+}
+
+fn assert_compiled(c: &Circuit, d: &Compiled, device: &Device, what: &str) {
+    assert_connected(&d.circuit.ops, device);
+    let n = device.num_qubits();
+    let want = on_device(c, d, device);
     // Device qubits without a program qubit are only moved around; compare from states where
     // they are 0, for every state of the program's qubits.
     let (x, y) = (unitary(&want.ops, n), unitary(&d.circuit.ops, n));
@@ -311,7 +316,16 @@ fn moved(op: &Op, to: &[usize]) -> Op {
         Op::Cx(a, b) => Op::Cx(to[*a], to[*b]),
         Op::Ccx(a, b, t) => Op::Ccx(to[*a], to[*b], to[*t]),
         Op::Matrix(m) => Op::matrix(m.base, all(&m.controls), all(&m.targets)),
-        other => other.clone(),
+        Op::Measure { qubit, bit } => Op::Measure {
+            qubit: to[*qubit],
+            bit: *bit,
+        },
+        Op::Reset(q) => Op::Reset(to[*q]),
+        Op::If { bit, value, body } => Op::If {
+            bit: *bit,
+            value: *value,
+            body: body.iter().map(|op| moved(op, to)).collect(),
+        },
     }
 }
 
@@ -324,7 +338,7 @@ fn a_thousand_circuits_keep_their_matrix_on_a_device() {
         let n = 1 + r.below(5);
         let ops = (0..1 + r.below(25)).map(|_| r.gate(n)).collect();
         let c = circuit(n, 0, ops);
-        let d = c.compile_within(device, EPS).unwrap();
+        let d = c.compile_within(device, 0.0).unwrap();
         assert_compiled(&c, &d, device, &format!("circuit {k}"));
     }
 }
@@ -401,4 +415,92 @@ fn deeply_nested_branches_take_linear_time() {
     }
     let c = circuit(3, 60, vec![op]);
     assert_eq!(c.compile(&Device::line(3)).unwrap().circuit.ops.len(), 1);
+}
+
+// Small steps add up, whether they meet directly or with other gates in between.
+#[test]
+fn many_small_rotations_are_not_lost() {
+    let step = || Op::matrix(crate::gates::Base::Rzz(5e-5), vec![], vec![0, 1]);
+    for between in [None, Some(Op::Gate(crate::Gate::Rx(5e-5), 0))] {
+        let ops = (0..2000)
+            .flat_map(|_| [Some(step()), between.clone()])
+            .flatten();
+        let c = circuit(2, 0, ops.collect());
+        let d = c.compile(&Device::line(2)).unwrap();
+        let off = distance(&c, &circuit(2, 0, d.circuit.ops));
+        assert!(off < 0.006, "{off}");
+    }
+}
+
+#[test]
+fn measured_circuits_keep_their_outcomes_on_a_device() {
+    let mut r = Random(SplitMix64(909));
+    let devices = [
+        Device::line(4),
+        Device::new(4, (1..4).map(|q| (0, q))),
+        Device::grid(2, 2),
+    ];
+    let mut moves = 0;
+    for k in 0..1000 {
+        let device = &devices[k % devices.len()];
+        let ops: Vec<Op> = (0..12)
+            .map(|_| match r.below(10) {
+                0 | 1 => Op::Measure {
+                    qubit: r.below(3),
+                    bit: r.below(2),
+                },
+                2 if r.below(2) == 0 => Op::Reset(r.below(3)),
+                3 | 4 => Op::If {
+                    bit: r.below(2),
+                    value: r.below(2) == 0,
+                    body: (0..1 + r.below(3)).map(|_| r.gate(3)).collect(),
+                },
+                _ => r.gate(3),
+            })
+            .collect();
+        let before: Vec<Op> = (0..6).map(|_| r.gate(3)).collect();
+        let c = circuit(3, 2, ops);
+        let d = c.compile_within(device, 0.0).unwrap();
+        assert_connected(&d.circuit.ops, device);
+        moves += usize::from(d.start != d.end);
+        // The state before the circuit, on the places where the qubits start.
+        let before: Vec<Op> = before.iter().map(|op| moved(op, &d.start)).collect();
+        let start: State = unitary(&before, 4)[..16].to_vec();
+        let want = on_device(&c, &d, device);
+        for (x, y) in densities(&want, &start)
+            .iter()
+            .zip(densities(&d.circuit, &start))
+        {
+            for (x, y) in x.iter().zip(y) {
+                let off = (x.re - y.re).hypot(x.im - y.im);
+                assert!(off < 1e-8, "circuit {k}: {off}\n{}", c.to_qasm());
+            }
+        }
+    }
+    assert!(moves > 200, "{moves}");
+}
+
+// Steps on different pairs that cannot be merged are left out only up to a total.
+#[test]
+fn rotations_left_out_have_a_total() {
+    let mut ops = Vec::new();
+    for _ in 0..500 {
+        for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+            ops.push(Op::matrix(
+                crate::gates::Base::Rzz(6e-5),
+                vec![],
+                vec![a, b],
+            ));
+            ops.push(Op::matrix(
+                crate::gates::Base::Rxx(6e-5),
+                vec![],
+                vec![b, a],
+            ));
+        }
+    }
+    let c = circuit(3, 0, ops);
+    let d = c.compile(&Device::all_to_all(3)).unwrap();
+    let want = on_device(&c, &d, &Device::all_to_all(3));
+    let off = distance(&want, &d.circuit);
+    assert!(off < 0.006, "{off}");
 }
