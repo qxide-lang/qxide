@@ -467,7 +467,6 @@ pub(super) fn route(
     bits: usize,
     device: &Device,
     part: &[usize],
-    trials: usize,
     slack: f64,
 ) -> Routed {
     let mut meet: Meetings = vec![Vec::new(); n];
@@ -489,6 +488,12 @@ pub(super) fn route(
         let back = plan.reversed();
         (plan, back)
     });
+    // Large circuits differ less from trial to trial, and each trial takes longer.
+    let (rounds, first, later) = match items.len() {
+        0..8_000 => (3, 16, 24),
+        8_000..40_000 => (2, 16, 8),
+        _ => (1, 8, 0),
+    };
     let path = long_path(device, part, &mut SplitMix64(7));
     // A way to route: whether in strict order, whether the qubits start in a row, and the taste.
     type Way = (usize, bool, usize);
@@ -524,7 +529,7 @@ pub(super) fn route(
             let way = go(back, &start);
             offer(backwards(start.clone(), way));
         }
-        for _ in 0..3 {
+        for _ in 0..rounds {
             let (steps, end, cost) = go(plan, &start);
             offer(Found {
                 start,
@@ -540,17 +545,17 @@ pub(super) fn route(
     };
     // Circuits differ in what suits them, so every way is tried once and the best ones often.
     let own = [[0, 1, 2, 3], [0, 1, 2, 4]];
-    let ways: Vec<Way> = (0..16)
-        .map(|k| (k / 8, k % 2 == 1, own[k / 8][k % 8 / 2]))
+    let ways: Vec<Way> = (0..first)
+        .map(|k| (k % 2, k / 2 % 2 == 1, own[k % 2][k / 4]))
         .collect();
     let mut tried = spread(ways.len(), &|k| trial(k, ways[k]));
     tried.sort_by_key(|t| t.0.cost);
     let good: Vec<Way> = tried.iter().take(3).map(|t| t.1).collect();
-    tried.extend(spread(trials, &|k| trial(100 + k, good[k % good.len()])));
+    tried.extend(spread(later, &|k| trial(100 + k, good[k % good.len()])));
     let mut found: Vec<Found> = tried.into_iter().map(|t| t.0).collect();
     found.sort_by_key(|f| f.cost);
     // The estimate is close; the real cost after merging decides between the best few.
-    found.truncate(4);
+    found.truncate(if later > 8 { 4 } else { 2 });
     let real = |k: usize| {
         emit(
             items,

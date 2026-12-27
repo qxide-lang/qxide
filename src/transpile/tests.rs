@@ -388,3 +388,17 @@ fn rotations_too_small_for_a_device_are_left_out() {
         0
     );
 }
+
+#[test]
+fn deeply_nested_branches_take_linear_time() {
+    let mut op = Op::Cx(0, 1);
+    for bit in 0..60 {
+        op = Op::If {
+            bit,
+            value: bit % 2 == 0,
+            body: vec![op],
+        };
+    }
+    let c = circuit(3, 60, vec![op]);
+    assert_eq!(c.compile(&Device::line(3)).unwrap().circuit.ops.len(), 1);
+}

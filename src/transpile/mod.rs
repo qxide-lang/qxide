@@ -71,8 +71,7 @@ impl Circuit {
         let mut labels: Vec<usize> = (0..n).collect();
         let items = items::from_ops(&self.ops, Some(&mut labels));
         let items = items::simplify(items, n, self.n_bits, slack);
-        let trials = 24;
-        let routed = route::route(&items, n, self.n_bits, device, &part, trials, slack);
+        let routed = route::route(&items, n, self.n_bits, device, &part, slack);
         Ok(Compiled {
             circuit: self.rebuilt(&routed.items, device.num_qubits(), slack),
             start: routed.start,

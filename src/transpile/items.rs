@@ -174,6 +174,12 @@ pub(super) fn cost(items: &[Item]) -> usize {
 /// Merges and cancels until nothing gets better. `n` is the number of qubits; rotations of pairs
 /// by less than `slack` are left out.
 pub(super) fn simplify(mut items: Vec<Item>, n: usize, bits: usize, slack: f64) -> Vec<Item> {
+    // Once and not in every sweep, or nested branches would take exponential time.
+    for item in &mut items {
+        if let Item::Branch { body, .. } = item {
+            *body = simplify(std::mem::take(body), n, bits, slack);
+        }
+    }
     let mut best = usize::MAX;
     for _ in 0..20 {
         items = sweep(items, n, bits, slack);
@@ -209,12 +215,7 @@ fn sweep(items: Vec<Item>, n: usize, bits: usize, slack: f64) -> Vec<Item> {
         match item {
             Item::One(q, u) => s.frame[q] = unit(mul(&u, &s.frame[q])),
             Item::Block(b) => s.block(b),
-            Item::Branch { bit, value, body } => {
-                let body = simplify(body, n, bits, slack);
-                if !body.is_empty() {
-                    s.fixed(Item::Branch { bit, value, body });
-                }
-            }
+            Item::Branch { body, .. } if body.is_empty() => {}
             fixed => s.fixed(fixed),
         }
     }
