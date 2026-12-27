@@ -200,7 +200,7 @@ Shared<Node> head = new Shared<Node>(new Node(1));
 
 켜는 방법: `qxide run --experimental value-semantics a.qx` 또는 환경 변수 `QXIDE_EXPERIMENTAL=value-semantics`. 언어 서버(`qxide lsp`)는 환경 변수로 켜며, 켜면 `codeActionProvider`를 알리고 빠른 수정을 준다. 끄면 서버 기능 목록도 그대로다.
 
-구조는 다음과 같다. 문법은 `src/lang/parser.rs`의 `inout_word`와 `call_args` 두 곳에만 있고, 규칙은 `src/lang/values.rs`에만 있다. 검사기(`check.rs`)는 플래그가 켜졌을 때 식과 변수의 타입을 기록하고, `.copy()`의 타입을 정하고, 고전 값의 `consume`에 `Q0221`을 내지 않는 일만 한다. 큐비트 규칙(`Q0301`~`Q0315`)은 손대지 않았고, 플래그를 켜도 오류 카탈로그의 큐비트 예제가 같은 결과를 낸다(`values_tests.rs`).
+구조는 다음과 같다. 문법은 `src/lang/parser/`의 `inout_word`와 `call_args` 두 곳에만 있고, 규칙은 `src/lang/values.rs`에만 있다. 검사기(`check/`)는 플래그가 켜졌을 때 식과 변수의 타입을 기록하고, `.copy()`의 타입을 정하고, 고전 값의 `consume`에 `Q0221`을 내지 않는 일만 한다. 큐비트 규칙(`Q0301`~`Q0315`)은 손대지 않았고, 플래그를 켜도 오류 카탈로그의 큐비트 예제가 같은 결과를 낸다(`values_tests.rs`).
 
 실행은 엔진을 고치지 않고 단형화가 끝난 프로그램을 `src/lang/values/lower.rs`가 보통 프로그램으로 바꿔서 한다.
 

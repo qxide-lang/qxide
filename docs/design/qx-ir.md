@@ -155,7 +155,7 @@ IR 인터프리터는 현재 인터프리터와 동일한 방식으로 호출 �
 
 ### 1. 구성
 
-- 파일: `src/lang/ir/mod.rs`(자료구조와 텍스트 덤프), `src/lang/ir/lower.rs`(하강), `src/lang/ir/exec.rs`(IR 인터프리터), `src/lang/ir/verify.rs`(검증기), `src/lang/ir/tests.rs`, `src/lang/machine.rs`(두 엔진이 공유하는 상태), `src/lang/engine.rs`(엔진 선택과 이중 실행). 모두 바이너리 전용 `src/lang` 아래에 있고 `std`만 사용하며, `crates/qxide-wasm`과 앱 런타임에서도 함께 컴파일된다.
+- 파일: `src/lang/ir/mod.rs`(자료구조와 텍스트 덤프), `src/lang/ir/lower/`(하강), `src/lang/ir/exec.rs`(IR 인터프리터), `src/lang/ir/verify.rs`(검증기), `src/lang/ir/tests.rs`, `src/lang/machine.rs`(두 엔진이 공유하는 상태), `src/lang/engine.rs`(엔진 선택과 이중 실행). 모두 바이너리 전용 `src/lang` 아래에 있고 `std`만 사용하며, `crates/qxide-wasm`과 앱 런타임에서도 함께 컴파일된다.
 - 트리 순회 인터프리터의 말단 연산(스텝·연산·출력 예산, 큐비트 풀과 슬롯 재사용, 출력 템플릿, 게이트, 측정, `if` 깊이, 호출 인자 에일리어싱 검사, `std` 호스트 호출)을 변경 없이 `machine.rs`의 `Machine`으로 옮겨 두 엔진이 모두 호출한다. 이에 따라 런타임 진단과 예산 계산은 같은 코드에서 나오며, 두 엔진의 차이는 제어 흐름과 평가 순서뿐이고 이는 하강이 재현한다.
 
 ### 2. 타입 (초안 표 수정)

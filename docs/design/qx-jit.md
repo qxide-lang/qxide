@@ -25,7 +25,10 @@
 
 구현과 연동에 관여하는 주요 파일과 인터페이스는 다음과 같다.
 
-- `src/lang/jit/mod.rs`: 컴파일 대상 분류, Cranelift 코드 생성, 런타임 헬퍼를 정의한다.
+- `src/lang/jit/mod.rs`: 네이티브 코드와 런타임이 함께 쓰는 자료구조와 런타임 헬퍼를 정의한다.
+- `src/lang/jit/checks.rs`: 컴파일 대상을 분류하고 레지스터의 쓰임을 분석한다.
+- `src/lang/jit/compile.rs`: `Jit`을 정의한다. 함수를 컴파일하고 실행한다.
+- `src/lang/jit/gen.rs`, `values.rs`, `calls.rs`: Cranelift 코드를 생성한다. 차례로 명령과 산술, 원소와 필드, 호출과 스텝 검사를 맡는다.
 - `src/lang/jit/tests.rs`: JIT 전용 단위 테스트를 포함한다.
 - `src/lang/ir/exec.rs`: `Native` 트레이트와 `ir::exec::run_with`를 제공한다.
 - `src/lang/engine.rs`: `Engine::Jit`과 `engine::run_lowered`를 정의한다.
