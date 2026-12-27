@@ -117,6 +117,10 @@ Configuration environment variables:
 
 Failing inputs are saved under `target/tmp/smoke-failures/`.
 
+### Differential testing
+
+`fuzz/differential` makes random valid programs and compares the interpreters, the JIT, the wasm build and a model of Java's rules. See its [README](differential/README.md).
+
 ## Known results to triage
 
 `run_limits` is expected to report time-outs and RSS-limit hits caused by unbounded loops and unbounded output (`BASELINE_FINDINGS` B-01, B-02, B-03) until the interpreter enforces a step and output budget. Triage these hits as duplicates of B-01, B-02, or B-03. Keep `-timeout` and `-rss_limit_mb` set so fuzzing runs remain bounded.
