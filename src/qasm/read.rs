@@ -1575,4 +1575,4 @@ fn real(op: &str, a: f64, b: f64) -> Num {
 
 #[cfg(test)]
 #[path = "read_tests.rs"]
-mod tests;
+pub(crate) mod tests;

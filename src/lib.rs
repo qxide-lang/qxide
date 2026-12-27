@@ -203,6 +203,7 @@ mod rng;
 mod sim;
 mod stabilizer;
 mod statevector;
+mod transpile;
 mod uncompute;
 mod unitary;
 

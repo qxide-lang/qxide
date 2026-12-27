@@ -34,10 +34,10 @@ fn refused(body: &str, part: &str) {
     assert!(e.contains(part), "{body}: {e}");
 }
 
-struct Random(SplitMix64);
+pub(crate) struct Random(pub(crate) SplitMix64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.0.next_u64() % n as u64) as usize
     }
 
@@ -49,7 +49,7 @@ impl Random {
     }
 
     // Any gate, sometimes inverted or with more controls than its name has.
-    fn gate(&mut self, n: usize) -> Op {
+    pub(crate) fn gate(&mut self, n: usize) -> Op {
         let all: Vec<StandardGate> = StandardGate::all()
             .filter(|g| g.num_qubits() <= n)
             .collect();
@@ -71,7 +71,7 @@ impl Random {
     }
 }
 
-fn circuit(n: usize, bits: usize, ops: Vec<Op>) -> Circuit {
+pub(crate) fn circuit(n: usize, bits: usize, ops: Vec<Op>) -> Circuit {
     let mut c = Circuit::new();
     c.grow(n);
     c.n_bits = bits;

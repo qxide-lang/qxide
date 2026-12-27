@@ -3,7 +3,7 @@
 use crate::{Circuit, Gate, Op};
 use std::collections::BTreeSet;
 
-mod read;
+pub(crate) mod read;
 pub use read::QasmError;
 
 impl Gate {
