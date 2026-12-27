@@ -100,6 +100,8 @@ struct Router<'a> {
     plan: &'a Plan,
     device: &'a Device,
     taste: Taste,
+    // How often to look for another way before going straight for the closest gate.
+    patience: usize,
     // Where each program qubit is, and which one is on each device qubit.
     at: Vec<usize>,
     who: Vec<usize>,
@@ -136,7 +138,13 @@ fn pair_cost((_, swapped, cost): (usize, bool, u8)) -> i64 {
 }
 
 impl<'a> Router<'a> {
-    fn new(plan: &'a Plan, device: &'a Device, start: &[usize], taste: Taste) -> Router<'a> {
+    fn new(
+        plan: &'a Plan,
+        device: &'a Device,
+        start: &[usize],
+        taste: Taste,
+        patience: usize,
+    ) -> Router<'a> {
         let mut who = vec![NOBODY; device.num_qubits()];
         for (q, &p) in start.iter().enumerate() {
             who[p] = q;
@@ -145,6 +153,7 @@ impl<'a> Router<'a> {
             plan,
             device,
             taste,
+            patience,
             at: start.to_vec(),
             who,
             group: vec![0; plan.wires.len()],
@@ -379,6 +388,7 @@ impl<'a> Router<'a> {
 
     fn finish(mut self, r: &mut SplitMix64) -> (Vec<Step>, Vec<usize>, i64) {
         let mut idle = 0;
+        let mut stuck = 0;
         let mut recent = vec![0.0f64; self.device.num_qubits()];
         self.settle();
         while !self.front.is_empty() {
@@ -388,9 +398,10 @@ impl<'a> Router<'a> {
                 let (a, b) = self.best_swap(&recent, r);
                 let back = self.tail[a] == (b, true, 0) && self.tail[b] == (a, true, 0);
                 self.swap(a, b);
-                if back {
-                    // The best step is to undo the last one, so this way leads nowhere: go for the
-                    // closest gate instead.
+                stuck += usize::from(back);
+                if back && stuck > self.patience {
+                    stuck = 0;
+                    // The best step is to undo the last one, again, so this way leads nowhere.
                     self.force();
                 }
                 recent[a] += 0.1;
@@ -399,6 +410,7 @@ impl<'a> Router<'a> {
             }
             if self.settle() {
                 idle = 0;
+                stuck = 0;
                 recent.fill(0.0);
             }
         }
@@ -477,12 +489,18 @@ pub(super) fn route(
 ) -> Routed {
     let mut meet: Meetings = vec![Vec::new(); n];
     count_meetings(items, &mut meet);
-    if let Some(order) = ring(&meet) {
-        if let Some(places) = ring_of(n, device, part, &mut SplitMix64(11)) {
-            let mut start = vec![0; n];
-            for (q, p) in order.into_iter().zip(places) {
-                start[q] = p;
-            }
+    let order = ring(&meet);
+    // Places for a ring of program qubits on a ring of the device.
+    let around = |len: usize| -> Option<Vec<usize>> {
+        let places = ring_of(len, device, part, &mut SplitMix64(11))?;
+        let mut start = vec![0; n];
+        for (&q, p) in order.as_ref()?.iter().zip(places) {
+            start[q] = p;
+        }
+        Some(start)
+    };
+    if order.is_some() {
+        if let Some(start) = around(n) {
             return emit(items, n, bits, device, &start, None, slack);
         }
     }
@@ -501,11 +519,17 @@ pub(super) fn route(
         8_000..40_000 => (2, 16, 8),
         _ => (1, 8, 0),
     };
-    let path = long_path(device, part, &mut SplitMix64(7));
+    // Rings of a device have few lengths: on heavy-hex ones, multiples of 4. The next longer one
+    // leaves a gap that is cheap to cross.
+    let path = order
+        .as_ref()
+        .and_then(|_| (n + 1..n + 5).find_map(around))
+        .unwrap_or_else(|| long_path(device, part, &mut SplitMix64(7)));
     // A way to route: whether in strict order, whether the qubits start in a row, and the taste.
     type Way = (usize, bool, usize);
     let trial = |k: usize, way: Way| -> (Found, Way) {
         let (strict, row, taste) = way;
+        let patience = if k % 2 == 1 && k > first { 8 } else { 2 };
         let mut r = SplitMix64(0x5ab7e + k as u64);
         let (plan, back) = &plans[strict];
         let mut start = if row {
@@ -514,7 +538,7 @@ pub(super) fn route(
             greedy(&meet, device, part, &mut r)
         };
         let mut go = |plan: &Plan, start: &[usize]| {
-            Router::new(plan, device, start, TASTES[taste]).finish(&mut r)
+            Router::new(plan, device, start, TASTES[taste], patience).finish(&mut r)
         };
         let mut best: Option<Found> = None;
         let mut offer = |found: Found| {
@@ -695,7 +719,9 @@ fn replay(
 fn branch(body: &[Item], n: usize, bits: usize, device: &Device, at: &[usize]) -> Vec<Item> {
     let plan = Plan::new(body, n, bits, false);
     let mut r = SplitMix64(1);
-    let steps = Router::new(&plan, device, at, TASTES[0]).finish(&mut r).0;
+    let steps = Router::new(&plan, device, at, TASTES[0], 2)
+        .finish(&mut r)
+        .0;
     let mut out = replay(body, &steps, n, bits, device, &mut at.to_vec());
     for step in steps.iter().rev() {
         if let Step::Swap(a, b) = *step {
