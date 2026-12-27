@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone)]
 pub struct Device {
     pub(super) near: Vec<Vec<usize>>,
+    // Every connected pair once, and for each of its qubits the place of the other in `near`.
+    pub(super) pairs: Vec<[(usize, usize); 2]>,
     // Steps between two qubits, `n * a + b`; `FAR` if there is no way.
     dist: Vec<u16>,
 }
@@ -39,7 +41,17 @@ impl Device {
                 }
             }
         }
-        Device { near, dist }
+        let place = |a: usize, b: usize| near[a].iter().position(|&x| x == b).expect("a neighbor");
+        let pairs = (0..qubits)
+            .flat_map(|a| {
+                near[a]
+                    .iter()
+                    .filter(move |&&b| a < b)
+                    .map(move |&b| (a, b))
+            })
+            .map(|(a, b)| [(a, place(a, b)), (b, place(b, a))])
+            .collect();
+        Device { near, pairs, dist }
     }
 
     /// Qubits in a row.

@@ -12,7 +12,7 @@ pub use device::Device;
 use crate::circuit::Op;
 use crate::Circuit;
 use items::{Block, Item};
-use math::{hadamard, kak, mul, synthesize, Part, ID, M2};
+use math::{hadamard, kak, mul, synthesize, Part, EPS, ID, M2, TINY};
 
 impl Circuit {
     /// An equivalent circuit with fewer two-qubit gates, made of `cx` and one-qubit gates.
@@ -31,8 +31,8 @@ impl Circuit {
     /// ```
     pub fn optimize(&self) -> Circuit {
         let items = items::from_ops(&self.ops, None);
-        let items = items::simplify(items, self.n_qubits, self.n_bits);
-        self.rebuilt(&items, self.n_qubits)
+        let items = items::simplify(items, self.n_qubits, self.n_bits, EPS);
+        self.rebuilt(&items, self.n_qubits, EPS)
     }
 
     /// The circuit for a device where only some pairs of qubits are connected, with few `cx`.
@@ -40,6 +40,9 @@ impl Circuit {
     /// Every `cx` of the result acts on a connected pair. Program qubits move during the circuit;
     /// [`Compiled`] says where each one starts and ends. Measurements write to the same classical
     /// bits as before.
+    ///
+    /// Two-qubit rotations that are too small to matter on a device are left out: each one
+    /// changes the average fidelity by less than 1e-9. [`Circuit::optimize`] keeps them.
     ///
     /// ```
     /// use qxide::{Circuit, Device};
@@ -52,6 +55,10 @@ impl Circuit {
     /// # Ok::<(), qxide::DeviceTooSmall>(())
     /// ```
     pub fn compile(&self, device: &Device) -> Result<Compiled, DeviceTooSmall> {
+        self.compile_within(device, TINY)
+    }
+
+    fn compile_within(&self, device: &Device, slack: f64) -> Result<Compiled, DeviceTooSmall> {
         let n = self.n_qubits;
         let part = device.largest_part();
         if part.len() < n {
@@ -63,22 +70,22 @@ impl Circuit {
         // A swap in the program only changes which qubit is meant from there on.
         let mut labels: Vec<usize> = (0..n).collect();
         let items = items::from_ops(&self.ops, Some(&mut labels));
-        let items = items::simplify(items, n, self.n_bits);
+        let items = items::simplify(items, n, self.n_bits, slack);
         let trials = 24;
-        let routed = route::route(&items, n, self.n_bits, device, &part, trials);
+        let routed = route::route(&items, n, self.n_bits, device, &part, trials, slack);
         Ok(Compiled {
-            circuit: self.rebuilt(&routed.items, device.num_qubits()),
+            circuit: self.rebuilt(&routed.items, device.num_qubits(), slack),
             start: routed.start,
             end: labels.iter().map(|&w| routed.end[w]).collect(),
         })
     }
 
-    fn rebuilt(&self, items: &[Item], qubits: usize) -> Circuit {
+    fn rebuilt(&self, items: &[Item], qubits: usize, slack: f64) -> Circuit {
         let mut out = Circuit::new();
         out.grow(qubits);
         out.n_bits = self.n_bits;
         out.memory_limit = self.memory_limit;
-        out.ops = to_ops(items, qubits);
+        out.ops = to_ops(items, qubits, slack);
         for op in &out.ops.clone() {
             out.join_groups(op);
         }
@@ -117,13 +124,13 @@ impl std::fmt::Display for DeviceTooSmall {
 impl std::error::Error for DeviceTooSmall {}
 
 // Writes the items out as `cx` and one-qubit gates.
-fn to_ops(items: &[Item], n: usize) -> Vec<Op> {
+fn to_ops(items: &[Item], n: usize, slack: f64) -> Vec<Op> {
     let mut out = Vec::with_capacity(items.len() * 4);
     let mut wait: Vec<M2> = vec![ID; n];
     for item in items {
         match item {
             Item::One(q, u) => wait[*q] = mul(u, &wait[*q]),
-            Item::Block(b) => write_block(b, &mut wait, &mut out),
+            Item::Block(b) => write_block(b, slack, &mut wait, &mut out),
             Item::Fixed(op) => {
                 op.each_qubit(&mut |q| flush(q, &mut wait, &mut out));
                 out.push(op.clone());
@@ -137,7 +144,7 @@ fn to_ops(items: &[Item], n: usize) -> Vec<Op> {
                 out.push(Op::If {
                     bit: *bit,
                     value: *value,
-                    body: to_ops(body, n),
+                    body: to_ops(body, n, slack),
                 });
             }
         }
@@ -153,9 +160,9 @@ fn flush(q: usize, wait: &mut [M2], out: &mut Vec<Op>) {
     out.extend(named(q, &u));
 }
 
-fn write_block(b: &Block, wait: &mut [M2], out: &mut Vec<Op>) {
+fn write_block(b: &Block, slack: f64, wait: &mut [M2], out: &mut Vec<Op>) {
     let [p, q] = b.q;
-    for part in synthesize(&kak(&b.u)) {
+    for part in synthesize(&kak(&b.u, slack)) {
         match part {
             Part::One(k, u) => wait[b.q[k]] = mul(&u, &wait[b.q[k]]),
             Part::Cx => {

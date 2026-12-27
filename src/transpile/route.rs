@@ -5,11 +5,12 @@
 
 use super::device::Device;
 use super::items::{block, cost, relabel, simplify, swap, Item};
-use super::place::{exact, greedy, Meetings};
+use super::math::EPS;
+use super::place::{exact, greedy, in_order, long_path, ring, ring_of, Meetings};
 use crate::rng::SplitMix64;
 
 /// The items in the order in which they can run. On each wire they form groups; the items of a
-/// group commute, and wait for all items of the group before.
+/// group commute, and wait for all items of the group before. In a strict plan each item is a group.
 struct Plan {
     // For every wire, its items and where its groups end.
     wires: Vec<(Vec<u32>, Vec<u32>)>,
@@ -24,7 +25,7 @@ struct Node {
 }
 
 impl Plan {
-    fn new(items: &[Item], n: usize, bits: usize) -> Plan {
+    fn new(items: &[Item], n: usize, bits: usize, strict: bool) -> Plan {
         let mut wires = vec![(Vec::new(), Vec::new()); n + bits];
         let mut axes = vec![None; n + bits];
         let mut nodes = Vec::with_capacity(items.len());
@@ -37,7 +38,7 @@ impl Plan {
             });
             for &w in &own {
                 let w = w as usize;
-                let axis = item.axis(w);
+                let axis = if strict { None } else { item.axis(w) };
                 let (list, ends) = &mut wires[w];
                 let joins = matches!((axis, axes[w]), (Some(a), Some(b))
                     if super::math::parallel(a, b).is_some());
@@ -112,6 +113,12 @@ struct Router<'a> {
     // The next two-qubit gates on each qubit: the partner and the weight. Rebuilt when stale.
     next: Vec<Vec<(usize, f64)>>,
     stale: Vec<bool>,
+    // Per qubit: how much closer its next gates get on each neighboring place, whether that is out
+    // of date, whose sums depend on where this qubit is, and how many of its gates wait in front.
+    pull: Vec<Vec<f64>>,
+    moved: Vec<bool>,
+    watch: Vec<Vec<u32>>,
+    busy: Vec<u32>,
     // The last pair on each device qubit: the other qubit, whether it swapped, and its cost.
     tail: Vec<(usize, bool, u8)>,
     steps: Vec<Step>,
@@ -148,6 +155,10 @@ impl<'a> Router<'a> {
             front: Vec::new(),
             next: vec![Vec::new(); plan.n],
             stale: vec![true; plan.n],
+            pull: vec![Vec::new(); plan.n],
+            moved: vec![true; plan.n],
+            watch: vec![Vec::new(); plan.n],
+            busy: vec![0; plan.n],
             tail: vec![(NOBODY, false, 0); device.num_qubits()],
             steps: Vec::with_capacity(plan.nodes.len() * 2),
             cost: 0,
@@ -226,6 +237,10 @@ impl<'a> Router<'a> {
         for p in [a, b] {
             if self.who[p] != NOBODY {
                 self.at[self.who[p]] = p;
+                self.stale[self.who[p]] = true;
+                for q in std::mem::take(&mut self.watch[self.who[p]]) {
+                    self.moved[q as usize] = true;
+                }
             }
         }
     }
@@ -237,6 +252,7 @@ impl<'a> Router<'a> {
         while k < self.front.len() {
             if self.fits(self.front[k]) {
                 let node = self.front.swap_remove(k);
+                self.count(node, u32::wrapping_sub);
                 self.run(node);
                 any = true;
             } else {
@@ -249,9 +265,16 @@ impl<'a> Router<'a> {
                 any = true;
             } else {
                 self.front.push(k);
+                self.count(k, u32::wrapping_add);
             }
         }
         any
+    }
+
+    fn count(&mut self, k: u32, step: fn(u32, u32) -> u32) {
+        for q in self.plan.nodes[k as usize].pair.expect("a pair").0 {
+            self.busy[q] = step(self.busy[q], 1);
+        }
     }
 
     fn fits(&self, k: u32) -> bool {
@@ -262,48 +285,96 @@ impl<'a> Router<'a> {
     }
 
     fn look_ahead(&mut self, q: usize) {
-        if !std::mem::take(&mut self.stale[q]) {
-            return;
-        }
+        self.moved[q] = true;
         let (list, ends) = &self.plan.wires[q];
         let g = self.group[q] as usize;
-        let start = if g == 0 { 0 } else { ends[g - 1] } as usize;
-        let mut weight = 1.0;
-        let next = &mut self.next[q];
+        let mut start = if g == 0 { 0 } else { ends[g - 1] as usize };
+        let mut next = std::mem::take(&mut self.next[q]);
         next.clear();
-        for &k in &list[start..] {
+        let mut weight = 1.0;
+        for &end in &ends[g..] {
+            // Within a group the closest gates come first, as they are likely to run first.
+            let from = next.len();
+            for &k in &list[start..end as usize] {
+                if let (false, Some(([a, b], _))) =
+                    (self.ran[k as usize], self.plan.nodes[k as usize].pair)
+                {
+                    let other = if a == q { b } else { a };
+                    next.push((
+                        other,
+                        f64::from(self.device.dist(self.at[q], self.at[other])),
+                    ));
+                }
+            }
+            next[from..].sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            next.truncate(self.taste.ahead);
+            for x in &mut next[from..] {
+                x.1 = weight;
+                weight *= self.taste.fade;
+            }
+            start = end as usize;
             if next.len() == self.taste.ahead {
                 break;
             }
-            if self.ran[k as usize] {
-                continue;
-            }
-            if let Some(([a, b], _)) = self.plan.nodes[k as usize].pair {
-                // A gate that waits for nothing counts in full, however many others do too.
-                let now = self.waits[k as usize] == 0;
-                next.push((if a == q { b } else { a }, if now { 1.0 } else { weight }));
-                weight *= self.taste.fade;
-            }
         }
+        self.next[q] = next;
     }
 
-    // How much closer the coming gates get if a and b trade places; less is better.
-    fn judge(&self, a: usize, b: usize) -> f64 {
-        let mut sum = 0.0;
-        for (from, to) in [(a, b), (b, a)] {
-            if self.who[from] == NOBODY {
-                continue;
-            }
-            for &(other, weight) in &self.next[self.who[from]] {
+    // Brings `pull` up to date for a qubit.
+    fn refresh(&mut self, q: usize) {
+        if std::mem::take(&mut self.stale[q]) {
+            self.look_ahead(q);
+        }
+        if !std::mem::take(&mut self.moved[q]) {
+            return;
+        }
+        let from = self.at[q];
+        let mut pull = std::mem::take(&mut self.pull[q]);
+        pull.clear();
+        for &to in &self.device.near[from] {
+            let mut sum = 0.0;
+            for &(other, weight) in &self.next[q] {
                 let p = self.at[other];
+                // Two qubits that trade places stay as close as they were.
                 if p != to {
-                    let d =
+                    let gain =
                         i32::from(self.device.dist(to, p)) - i32::from(self.device.dist(from, p));
-                    sum += weight * f64::from(d);
+                    sum += weight * f64::from(gain);
                 }
             }
+            pull.push(sum);
         }
-        sum + self.taste.price * self.after(a, b, true, 0).1 as f64
+        for x in &self.next[q] {
+            if self.watch[x.0].last() != Some(&(q as u32)) {
+                self.watch[x.0].push(q as u32);
+            }
+        }
+        self.pull[q] = pull;
+    }
+
+    // The swap that brings the coming gates closest together for its price.
+    fn best_swap(&mut self, recent: &[f64], r: &mut SplitMix64) -> (usize, usize) {
+        for q in 0..self.plan.n {
+            self.refresh(q);
+        }
+        let device = self.device;
+        let mut best = (f64::INFINITY, 0, 0);
+        for &[(a, to_b), (b, to_a)] in &device.pairs {
+            let (x, y) = (self.who[a], self.who[b]);
+            let waits = |q: usize| q != NOBODY && self.busy[q] > 0;
+            if !waits(x) && !waits(y) {
+                continue;
+            }
+            let pull = |q: usize, k: usize| if q == NOBODY { 0.0 } else { self.pull[q][k] };
+            // Qubits that just moved wait a little, so the swaps do not go around.
+            let mut score = pull(x, to_b) + pull(y, to_a) + recent[a].max(recent[b]);
+            score += self.taste.price * self.after(a, b, true, 0).1 as f64;
+            score += (r.next_u64() >> 40) as f64 * 1e-10;
+            if score < best.0 {
+                best = (score, a, b);
+            }
+        }
+        (best.1, best.2)
     }
 
     fn finish(mut self, r: &mut SplitMix64) -> (Vec<Step>, Vec<usize>, i64) {
@@ -314,31 +385,10 @@ impl<'a> Router<'a> {
             if idle > 20 + self.plan.n / 4 {
                 self.force();
             } else {
-                let mut best = (f64::INFINITY, 0, 0);
-                for k in 0..self.front.len() {
-                    let (q, _) = self.plan.nodes[self.front[k] as usize]
-                        .pair
-                        .expect("a pair");
-                    for q in q {
-                        let a = self.at[q];
-                        self.look_ahead(q);
-                        for &b in &self.device.near[a] {
-                            if self.who[b] != NOBODY {
-                                self.look_ahead(self.who[b]);
-                            }
-                            // Qubits that just moved wait a little, so the swaps do not go around.
-                            let noise = (r.next_u64() >> 40) as f64 * 1e-10;
-                            let s = self.judge(a, b) + recent[a].max(recent[b]) + noise;
-                            if s < best.0 {
-                                best = (s, a, b);
-                            }
-                        }
-                    }
-                }
-                let (_, a, b) = best;
+                let (a, b) = self.best_swap(&recent, r);
                 self.swap(a, b);
-                recent[a] += 0.05;
-                recent[b] += 0.05;
+                recent[a] += 0.1;
+                recent[b] += 0.1;
                 idle += 1;
             }
             if self.settle() {
@@ -381,30 +431,36 @@ struct Found {
     cost: i64,
 }
 
-const TASTES: [Taste; 4] = [
+const TASTES: [Taste; 5] = [
+    Taste {
+        ahead: 1,
+        fade: 1.0,
+        price: 0.1,
+    },
+    Taste {
+        ahead: 4,
+        fade: 0.7,
+        price: 0.4,
+    },
     Taste {
         ahead: 12,
-        fade: 0.7,
-        price: 0.3,
+        fade: 0.6,
+        price: 0.4,
     },
     Taste {
-        ahead: 20,
+        ahead: 12,
         fade: 0.85,
-        price: 0.3,
+        price: 1.0,
     },
     Taste {
-        ahead: 8,
-        fade: 0.5,
-        price: 0.5,
-    },
-    Taste {
-        ahead: 20,
-        fade: 0.8,
-        price: 0.15,
+        ahead: 12,
+        fade: 0.6,
+        price: 0.1,
     },
 ];
 
 /// Routes the items, which must have no more qubits than `part`, a connected part of the device.
+/// Rotations of pairs by less than `slack` are left out.
 pub(super) fn route(
     items: &[Item],
     n: usize,
@@ -412,43 +468,100 @@ pub(super) fn route(
     device: &Device,
     part: &[usize],
     trials: usize,
+    slack: f64,
 ) -> Routed {
     let mut meet: Meetings = vec![Vec::new(); n];
     count_meetings(items, &mut meet);
-    if let Some(start) = exact(&meet, device, part, 20_000 + 50 * n) {
-        return emit(items, n, bits, device, &start, None);
+    if let Some(order) = ring(&meet) {
+        if let Some(places) = ring_of(n, device, part, &mut SplitMix64(11)) {
+            let mut start = vec![0; n];
+            for (q, p) in order.into_iter().zip(places) {
+                start[q] = p;
+            }
+            return emit(items, n, bits, device, &start, None, slack);
+        }
     }
-    let plan = Plan::new(items, n, bits);
-    let back = plan.reversed();
-    let trial = |k: usize| -> Found {
+    if let Some(start) = exact(&meet, device, part, 20_000 + 50 * n) {
+        return emit(items, n, bits, device, &start, None, slack);
+    }
+    let plans = [false, true].map(|strict| {
+        let plan = Plan::new(items, n, bits, strict);
+        let back = plan.reversed();
+        (plan, back)
+    });
+    let path = long_path(device, part, &mut SplitMix64(7));
+    // A way to route: whether in strict order, whether the qubits start in a row, and the taste.
+    type Way = (usize, bool, usize);
+    let trial = |k: usize, way: Way| -> (Found, Way) {
+        let (strict, row, taste) = way;
         let mut r = SplitMix64(0x5ab7e + k as u64);
-        let taste = TASTES[k % TASTES.len()];
-        let mut start = greedy(&meet, device, part, &mut r);
-        let go = |plan: &Plan, start: &[usize], r: &mut SplitMix64| {
-            Router::new(plan, device, start, taste).finish(r)
+        let (plan, back) = &plans[strict];
+        let mut start = if row {
+            in_order(n, device, part, &path)
+        } else {
+            greedy(&meet, device, part, &mut r)
+        };
+        let mut go = |plan: &Plan, start: &[usize]| {
+            Router::new(plan, device, start, TASTES[taste]).finish(&mut r)
         };
         let mut best: Option<Found> = None;
-        for _ in 0..3 {
-            let (steps, end, cost) = go(&plan, &start, &mut r);
-            let better = best.as_ref().is_none_or(|b| cost < b.cost);
-            let from = std::mem::take(&mut start);
-            start = go(&back, &end, &mut r).1;
-            if better {
-                best = Some(Found {
-                    start: from,
-                    steps,
-                    end,
-                    cost,
-                });
+        let mut offer = |found: Found| {
+            if best.as_ref().is_none_or(|b| found.cost < b.cost) {
+                best = Some(found);
             }
+        };
+        // Routing from the end to the start, read backwards, is a way to route as well.
+        let backwards = |from: Vec<usize>, (mut steps, to, cost): (Vec<Step>, Vec<usize>, i64)| {
+            steps.reverse();
+            Found {
+                start: to,
+                steps,
+                end: from,
+                cost,
+            }
+        };
+        if row {
+            let way = go(back, &start);
+            offer(backwards(start.clone(), way));
         }
-        best.expect("a pass ran")
+        for _ in 0..3 {
+            let (steps, end, cost) = go(plan, &start);
+            offer(Found {
+                start,
+                steps,
+                end: end.clone(),
+                cost,
+            });
+            let way = go(back, &end);
+            start = way.1.clone();
+            offer(backwards(end, way));
+        }
+        (best.expect("a pass ran"), way)
     };
-    let mut found = spread(trials, &trial);
+    // Circuits differ in what suits them, so every way is tried once and the best ones often.
+    let own = [[0, 1, 2, 3], [0, 1, 2, 4]];
+    let ways: Vec<Way> = (0..16)
+        .map(|k| (k / 8, k % 2 == 1, own[k / 8][k % 8 / 2]))
+        .collect();
+    let mut tried = spread(ways.len(), &|k| trial(k, ways[k]));
+    tried.sort_by_key(|t| t.0.cost);
+    let good: Vec<Way> = tried.iter().take(3).map(|t| t.1).collect();
+    tried.extend(spread(trials, &|k| trial(100 + k, good[k % good.len()])));
+    let mut found: Vec<Found> = tried.into_iter().map(|t| t.0).collect();
     found.sort_by_key(|f| f.cost);
     // The estimate is close; the real cost after merging decides between the best few.
     found.truncate(4);
-    let real = |k: usize| emit(items, n, bits, device, &found[k].start, Some(&found[k]));
+    let real = |k: usize| {
+        emit(
+            items,
+            n,
+            bits,
+            device,
+            &found[k].start,
+            Some(&found[k]),
+            slack,
+        )
+    };
     let done = spread(found.len(), &real);
     done.into_iter()
         .min_by_key(|r| r.cost)
@@ -479,7 +592,7 @@ fn spread<T: Send>(n: usize, f: &(impl Fn(usize) -> T + Sync)) -> Vec<T> {
     } else {
         std::thread::available_parallelism()
             .map_or(1, |t| t.get())
-            .min(8)
+            .min(16)
             .min(n)
     };
     if threads < 2 {
@@ -513,13 +626,14 @@ fn emit(
     device: &Device,
     start: &[usize],
     way: Option<&Found>,
+    slack: f64,
 ) -> Routed {
     let mut end = start.to_vec();
     let all: Vec<Step> = (0..items.len() as u32).map(Step::Run).collect();
     let steps = way.map_or(&all, |w| &w.steps);
     let out = replay(items, steps, n, bits, device, &mut end);
     debug_assert!(way.is_none_or(|w| w.end == end));
-    let items = simplify(out, device.num_qubits(), bits);
+    let items = simplify(out, device.num_qubits(), bits, slack);
     Routed {
         cost: cost(&items),
         items,
@@ -552,7 +666,7 @@ fn replay(
                 out.push(item);
             }
             Step::Swap(a, b) => {
-                out.push(Item::Block(block([a, b], swap())));
+                out.push(Item::Block(block([a, b], swap(), EPS)));
                 who.swap(a, b);
                 for p in [a, b] {
                     if who[p] != NOBODY {
@@ -567,13 +681,13 @@ fn replay(
 
 // The body of an `if`, routed from the places `at`. As it may not run, it brings all qubits back.
 fn branch(body: &[Item], n: usize, bits: usize, device: &Device, at: &[usize]) -> Vec<Item> {
-    let plan = Plan::new(body, n, bits);
+    let plan = Plan::new(body, n, bits, false);
     let mut r = SplitMix64(1);
     let steps = Router::new(&plan, device, at, TASTES[0]).finish(&mut r).0;
     let mut out = replay(body, &steps, n, bits, device, &mut at.to_vec());
     for step in steps.iter().rev() {
         if let Step::Swap(a, b) = *step {
-            out.push(Item::Block(block([a, b], swap())));
+            out.push(Item::Block(block([a, b], swap(), EPS)));
         }
     }
     out

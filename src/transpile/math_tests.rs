@@ -37,7 +37,7 @@ fn same<const N: usize>(a: &[[C; N]; N], b: &[[C; N]; N]) -> bool {
 }
 
 fn check(u: &M4, cost: usize) {
-    let k = kak(u);
+    let k = kak(u, EPS);
     assert_eq!(k.cost(), cost, "{:?}", k.angles);
     let [x, y, z] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let core = mul(
@@ -73,7 +73,7 @@ fn a_gate_takes_as_many_cx_as_it_needs() {
         let mut angle = || (r.next_u64() % 9) as f64 * FRAC_PI_4 - 3.0;
         let [x, y, z] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let u = mul(&pair_rotation(x, y, angle()), &pair_rotation(z, x, angle()));
-        let k = kak(&u);
+        let k = kak(&u, EPS);
         check(&u, k.cost());
     }
     check(&CX, 1);
@@ -116,7 +116,7 @@ fn close_eigenvalues_are_told_apart() {
                 u = mul(&kron(&random2(&mut r), &ID), &u);
             }
         }
-        let k = kak(&u);
+        let k = kak(&u, EPS);
         check(&u, k.cost());
     }
 }

@@ -324,7 +324,7 @@ fn a_thousand_circuits_keep_their_matrix_on_a_device() {
         let n = 1 + r.below(5);
         let ops = (0..1 + r.below(25)).map(|_| r.gate(n)).collect();
         let c = circuit(n, 0, ops);
-        let d = c.compile(device).unwrap();
+        let d = c.compile_within(device, EPS).unwrap();
         assert_compiled(&c, &d, device, &format!("circuit {k}"));
     }
 }
@@ -335,4 +335,56 @@ fn a_device_without_enough_connected_qubits_is_an_error() {
     let split = Device::new(4, [(0, 1), (2, 3)]);
     let e = c.compile(&split).unwrap_err();
     assert_eq!((e.needed, e.connected), (3, 2));
+}
+// The connections of current IBM devices: rows of qubits, joined by single qubits between them.
+fn heavy_hex(rows: usize, columns: usize) -> Device {
+    let mut pairs = Vec::new();
+    let mut joint = rows * columns;
+    for row in 0..rows {
+        let at = |c: usize| row * columns + c;
+        pairs.extend((1..columns).map(|c| (at(c - 1), at(c))));
+        if row + 1 < rows {
+            for c in (row % 2 * 2..columns).step_by(4) {
+                pairs.extend([(at(c), joint), (joint, at(c) + columns)]);
+                joint += 1;
+            }
+        }
+    }
+    Device::new(joint, pairs)
+}
+
+#[test]
+fn long_paths_and_rings_are_found_on_a_device() {
+    let device = heavy_hex(7, 15);
+    let part = device.largest_part();
+    let row = |p: &[usize]| p.windows(2).all(|w| device.connected(w[0], w[1]));
+    for seed in 0..4 {
+        let path = place::long_path(&device, &part, &mut SplitMix64(seed));
+        assert!(
+            row(&path) && path.len() >= 95,
+            "{} of {}",
+            path.len(),
+            part.len()
+        );
+        let ring = place::ring_of(100, &device, &part, &mut SplitMix64(seed)).unwrap();
+        assert!(ring.len() == 100 && row(&ring) && device.connected(ring[0], ring[99]));
+        let mut own = ring.clone();
+        own.sort_unstable();
+        own.dedup();
+        assert_eq!(own.len(), 100);
+    }
+}
+
+#[test]
+fn rotations_too_small_for_a_device_are_left_out() {
+    let ops = vec![
+        Op::Gate(crate::Gate::H, 0),
+        Op::matrix(crate::gates::Base::Rzz(5e-5), vec![], vec![0, 1]),
+    ];
+    let c = circuit(2, 0, ops);
+    assert_eq!(cx_count(&c.optimize().ops), 2);
+    assert_eq!(
+        cx_count(&c.compile(&Device::line(2)).unwrap().circuit.ops),
+        0
+    );
 }
