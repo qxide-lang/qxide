@@ -13,11 +13,15 @@ use super::machine::{Gate1, Rot};
 pub mod exec;
 #[cfg(test)]
 mod heap_tests;
+#[cfg(test)]
+mod loop_tests;
 pub mod lower;
 pub mod objects;
 pub mod places;
 #[cfg(test)]
 mod random_tests;
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub mod ranges;
 pub mod regs;
 pub mod verify;
 

@@ -1085,6 +1085,91 @@ void main() {
 }
 
 #[test]
+fn loops_without_checks_do_what_the_others_do() {
+    flat_lines(
+        "struct V { int k; double x; }
+int pick(int[] a, int i, int n) { if n > 3 { return a[n - 1 - i]; } return -1; }
+int upto(int[] a, int from, int to, int step) {
+    int s = 0;
+    for i in from..to { if a[i * step] < 0 { continue; } if a[i * step] == 77 { break; } s += a[i * step] + pick(a, i, to); if s > 1000 { return -s; } a[i * step] += 1; }
+    return s;
+}
+int turned(int n) { int[] a = new int[n]; int[] b = new int[n]; for i in 0..n { a[i] = i; b[n - 1 - i] = i * 2; } int s = 0; for i in 0..n { int[] t = a; a = b; b = t; s += a[i] - b[n - i - 1]; } return s; }
+int wraps(int[] a, int big) { int s = 0; for i in 0..12 { s = s * 3 + a[i * big * 4 + i]; } return s; }
+int moved(int[] a, int n) { int s = 0; int off = 0; for i in 0..n { s += a[i + off] * (i + 1); if i == 9 { off = -5; } } return s; }
+long grid(int n, int m) { long[] g = new long[n * m]; V[] vs = new V[m]; for r in 0..n { for c in 0..m { g[r * m + c] = r * 100 + c; vs[c].k += r; vs[c].x += g[r * m + c]; } } long s = 0L; for c in 0..m { s += vs[c].k * 3 + (long) vs[c].x + g[(n - 1) * m + c]; } return s; }
+void main() {
+    int[] a = new int[24]; for i in 0..24 { a[i] = i; }
+    println(\"{} {}\", upto(a, 0, 12, 1), upto(a, 0, 12, 2)); println(\"{}\", a[2]);
+    a[8] = -4; a[10] = 77; println(\"{}\", upto(a, 0, 12, 1));
+    println(\"{} {}\", turned(10), turned(11)); println(\"{}\", wraps(a, 1073741824)); println(\"{}\", moved(a, 20));
+    println(\"{} {}\", grid(3, 10), grid(9, 3));
+    int none = 0; for i in 5..-5 { none += a[i]; } for i in 2147483630..2147483647 { none += i - 2147483630; } for i in -2147483648..-2147483638 { none += 1; } println(\"{}\", none);
+}",
+        // Worked out by a Python program.
+        "138 220\n4\n180\n0 5\n863370\n2958\n5270 13554\n146\n",
+    );
+}
+
+#[test]
+fn a_loop_fails_in_the_same_iteration() {
+    for (body, code) in [
+        ("for i in 0..12 { println(\"{}\", i); a[i] += 1; }", "Q0403"),
+        (
+            "for i in -1..12 { a[i + 1] = a[i + 1] / (i - 5); }",
+            "Q0402",
+        ),
+        (
+            "for i in 0..10 { a[i] = i; } for i in 0..10 { println(\"{}\", a[9 - i * 2]); }",
+            "Q0403",
+        ),
+        ("int n = 11; for i in 0..n { a[n - 2 - i] = i; }", "Q0403"),
+        (
+            "int k = 2147483647; for i in 0..9 { println(\"{}\", i); a[i + k] = 1; }",
+            "Q0403",
+        ),
+        (
+            "checked { for i in 0..9 { println(\"{}\", i); a[i * 600000000] = 1; } }",
+            "Q04",
+        ),
+        (
+            "for i in 0..10 { if i == 8 { a = new int[4]; } a[i] = 1; }",
+            "Q0403",
+        ),
+    ] {
+        flat_modes(
+            &format!("void main() {{ int[] a = new int[10]; {body} }}"),
+            code,
+        );
+    }
+}
+
+#[test]
+fn loops_are_made_twice_where_every_index_follows_the_variable() {
+    let twice = |body: &str| {
+        let src = format!("void f(int[] a, int[] b, int n, int k) {{ {body} }} void main() {{ f(new int[9], new int[9], 9, 1); }}");
+        let m = features::with_edition(true, || super::build(&front(&src).unwrap()));
+        let f = &m.funcs[m.index["f"] as usize];
+        super::ranges::split(f).map_or(0, |(_, l)| l.guards[0].items.len())
+    };
+    for (body, items) in [
+        ("for i in 0..n { a[i] = b[i]; }", 2),
+        ("for i in 0..n { a[i] = a[i] + 1; a[i * k + 1] = i; }", 2),
+        (
+            "for j in 0..n { for i in 0..n { a[j * k + i] = b[n - i]; } }",
+            2,
+        ),
+        ("for i in 0..n { a[i * i] = 0; }", 0),
+        ("for i in 0..n { a[b[i]] = 0; }", 1),
+        ("for i in 0..n { a[i] = 0; a = b; }", 0),
+        ("for i in 0..n { a[k] = 0; k += 1; }", 0),
+        ("int i = 0; while i < n { a[i] = 0; i += 1; }", 0),
+    ] {
+        assert_eq!(twice(body), items, "{body}");
+    }
+}
+
+#[test]
 fn maps_are_searched_the_same_by_native_code() {
     all_modes(
         "class Node { int v; }

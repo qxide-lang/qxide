@@ -396,7 +396,12 @@ impl<'m> Jit<'m> {
             let f = *f;
             let (body, entry) = self.ids[f as usize].ok_or("undeclared")?;
             ctx.func.signature = cl.declarations().get_function_decl(body).signature.clone();
-            self.body(cl, &mut ctx.func, src)?;
+            let split = self.traced.as_ref().and_then(|_| ranges::split(src));
+            let (src, loops) = match &split {
+                Some((f, loops)) => (f, Some(loops)),
+                None => (&**src, None),
+            };
+            self.body(cl, &mut ctx.func, src, loops)?;
             cl.define_function(body, &mut ctx)
                 .map_err(|e| format!("fn {}: {e:?}", self.ir.funcs[f as usize].name))?;
             cl.clear_context(&mut ctx);
@@ -442,6 +447,7 @@ impl<'m> Jit<'m> {
         cl: &mut JITModule,
         func: &mut cl::Function,
         src: &Func,
+        loops: Option<&ranges::Checked>,
     ) -> Result<(), String> {
         let ir = self.ir;
         let mut callees = std::collections::HashMap::new();
@@ -526,6 +532,8 @@ impl<'m> Jit<'m> {
             held: flat::Held::default(),
             now: flat::Now::default(),
             lens: std::collections::HashMap::new(),
+            loops,
+            sure: false,
             budget: self.budget,
             steps: Variable::from_u32(0),
             limit: Variable::from_u32(0),

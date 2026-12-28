@@ -46,6 +46,7 @@ impl Cells {
     /// src/lang/ir/places.rs showed not to be used after the list changes.
     ///
     /// SAFETY: a live array has more than `i` such elements there.
+    #[inline]
     pub unsafe fn load(&self, data: usize, i: usize) -> Value {
         match self.within {
             Some(ty) => Value::Part(Part {
@@ -102,6 +103,7 @@ impl Objects {
     }
 
     // `v`, or an object of its own if it is a place.
+    #[inline]
     pub(super) fn apart(&mut self, v: Value, span: Span) -> R<Value> {
         match v {
             Value::Part(p) => enclosed(&mut self.heap, &self.shapes, p, span),
@@ -110,6 +112,7 @@ impl Objects {
     }
 
     // Stores `v` as the element `i` of those at `data`. What was there was shown to `leave`.
+    #[inline]
     pub(super) unsafe fn put_cell(
         &mut self,
         cells: Cells,

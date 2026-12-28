@@ -571,8 +571,10 @@ impl Gen<'_, '_> {
         if let Some(at) = self.now.elems.get(&(w, k)) {
             return Ok(*at);
         }
-        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
-        self.leave_unless(inside, i)?;
+        if !self.sure {
+            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, k, n);
+            self.leave_unless(inside, i)?;
+        }
         if let Some(size) = flat {
             let off = self.b.ins().imul_imm_s(k, size as i64);
             let at = self.b.ins().iadd(w, off);

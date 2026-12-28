@@ -2,6 +2,7 @@
 // a call without the call. `Inst::Enter` and `Inst::Leave` stand where the call began and ended,
 // so the step, the depth limit and the diagnostics stay those of `Machine::enter_call`.
 
+use super::super::ir::regs::rename;
 use super::super::ir::{Block, BlockId, Func, FuncId, Inst, Module, Reg, Slot, SlotId, Term};
 use super::super::{diag, msg};
 use super::{
@@ -304,89 +305,11 @@ struct Args(Vec<Option<(usize, SlotId)>>);
 
 // Moves the registers, slots and charges of `i` to those of the copy.
 fn remap(i: &mut Inst, by: Reg, slots: &[SlotId], charges: u32) {
-    use Inst::*;
-    let list = |rs: &mut [Reg]| rs.iter_mut().for_each(|r| *r += by);
+    rename(i, &|r| r + by);
     match i {
-        Charge { first, .. } => *first += charges,
-        Const { dst, .. } | Str { dst, .. } | Null { dst } | QAlloc { dst, .. } => *dst += by,
-        Load { dst, slot } => {
-            *dst += by;
-            *slot = slots[*slot as usize];
-        }
-        Store { slot, src } => {
-            *src += by;
-            *slot = slots[*slot as usize];
-        }
-        Widen { dst, src }
-        | NonNull { dst, src, .. }
-        | As { dst, src, .. }
-        | Upcast { dst, src }
-        | Unary { dst, src, .. }
-        | Cast { dst, src, .. }
-        | View { dst, src, .. }
-        | EnumTag { dst, src, .. }
-        | EnumField { dst, src, .. }
-        | Measure { dst, src, .. }
-        | Len { dst, src, .. } => {
-            *dst += by;
-            *src += by;
-        }
-        Same { dst, a, b, .. }
-        | IntOp { dst, a, b, .. }
-        | FloatOp { dst, a, b, .. }
-        | BoolOp { dst, a, b, .. }
-        | StrOp { dst, a, b, .. }
-        | DynOp { dst, a, b, .. } => list_of([dst, a, b], by),
-        Index {
-            dst, base, index, ..
-        } => list_of([dst, base, index], by),
-        GetField { dst, recv, .. } => list_of([dst, recv], by),
-        SetField { base, value, .. } => list_of([base, value], by),
-        SetIndex {
-            base, index, value, ..
-        } => list_of([base, index, value], by),
-        NewArray { dst, dims: rs, .. }
-        | ArrayLit { dst, elems: rs, .. }
-        | NewStruct { dst, args: rs, .. }
-        | NewEnum { dst, args: rs, .. }
-        | NewNative { dst, args: rs, .. }
-        | Call { dst, args: rs, .. }
-        | CallDyn { dst, args: rs, .. } => {
-            *dst += by;
-            list(rs);
-        }
-        StrMethod {
-            dst, recv, args, ..
-        }
-        | NativeMethod {
-            dst, recv, args, ..
-        } => {
-            *dst += by;
-            *recv += by;
-            list(args);
-        }
-        StdCall { dst, args, .. } => {
-            *dst += by;
-            args.iter_mut().for_each(|(r, _)| *r += by);
-        }
-        Print { args, .. } => list(args),
-        HostText { src, .. } | Discard { src, .. } => *src += by,
+        Inst::Charge { first, .. } => *first += charges,
+        Inst::Load { slot, .. } | Inst::Store { slot, .. } => *slot = slots[*slot as usize],
         // Functions with qubits have no native code, and copies are not copied again.
-        QAllocReg { .. }
-        | Gate { .. }
-        | Rotate { .. }
-        | Cx { .. }
-        | Ccx { .. }
-        | StdGate { .. }
-        | Modified { .. }
-        | IfBit { .. }
-        | Enter { .. }
-        | Leave { .. } => {}
-    }
-}
-
-fn list_of<const N: usize>(rs: [&mut Reg; N], by: Reg) {
-    for r in rs {
-        *r += by;
+        _ => {}
     }
 }

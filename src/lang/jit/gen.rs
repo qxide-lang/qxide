@@ -89,6 +89,9 @@ pub(super) struct Gen<'a, 'b> {
     pub(super) now: flat::Now,
     // The length of the array in a slot of the traced heap, kept while the slot holds it.
     pub(super) lens: std::collections::HashMap<u32, Variable>,
+    // The loops that are there twice, and whether the current instruction needs no checks.
+    pub(super) loops: Option<&'a ranges::Checked>,
+    pub(super) sure: bool,
     pub(super) budget: bool,
     // `ctx.steps` and the first step count that needs `qx_charge` (`Gen::load_budget`), kept in
     // registers: written back before every call that reads or charges the budget (`qx_charge`,
@@ -165,7 +168,13 @@ impl Gen<'_, '_> {
             self.refresh(i as u32);
         }
         self.b.ins().jump(blocks[0], &[]);
+        // How many copied calls deep each block begins.
+        let mut levels = Vec::with_capacity(blocks.len());
         for (k, blk) in src.blocks.iter().enumerate() {
+            if let Some(of) = self.loops.and_then(|l| l.copies.get(&(k as BlockId))) {
+                self.level = levels[*of as usize];
+            }
+            levels.push(self.level);
             self.b.switch_to_block(blocks[k]);
             let sets = match self.traced {
                 true => Default::default(),
@@ -210,11 +219,22 @@ impl Gen<'_, '_> {
                         continue;
                     }
                 }
+                let sure = self.loops.map(|l| l.sure.contains(&(k as BlockId, at)));
+                self.sure = sure == Some(true);
                 self.inst(&blk.insts[at])?;
+                self.sure = false;
                 self.after(&blk.insts[at]);
                 at += 1;
             }
-            self.term(&blk.term, &blocks)?;
+            let mut guards = self.loops.iter().flat_map(|l| &l.guards);
+            match (guards.find(|g| g.block == k as BlockId), &blk.term) {
+                (Some(g), Term::Br { then, els, .. }) => {
+                    let ok = self.guard(g)?;
+                    let (then, els) = (blocks[*then as usize], blocks[*els as usize]);
+                    self.b.ins().brif(ok, then, &[], els, &[]);
+                }
+                (_, t) => self.term(t, &blocks)?,
+            }
         }
         self.b.switch_to_block(self.err);
         self.release_all(true);
@@ -593,6 +613,67 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
+    // Whether the loop of `g` can run without checks.
+    fn guard(&mut self, g: &ranges::Guard) -> Result<cl::Value, String> {
+        let first = self.read_var(self.slots[g.from as usize]);
+        let end = self.get(g.to)?;
+        // Right as an unsigned number if `first < end`, however far apart they are.
+        let some = self.b.ins().icmp(IntCC::SignedLessThan, first, end);
+        let n = self.b.ins().isub(end, first);
+        let cc = IntCC::UnsignedGreaterThanOrEqual;
+        let many = self.b.ins().icmp_imm_u(cc, n, ranges::FEW);
+        let mut ok = self.b.ins().band(some, many);
+        let last = self.b.ins().iadd_imm_s(end, -1);
+        for (slot, x) in &g.items {
+            let Some(&len) = self.lens.get(slot) else {
+                return Ok(self.b.ins().iconst(types::I8, 0));
+            };
+            let len = self.b.use_var(len);
+            // One look is enough at an index that does not change.
+            let ends = [first, last];
+            for i in ends.into_iter().take(1 + usize::from(x.moves())) {
+                let at = self.index_at(x, i, &mut ok)?;
+                let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, at, len);
+                ok = self.b.ins().band(ok, inside);
+            }
+        }
+        Ok(ok)
+    }
+
+    // The index `x` where the variable of the loop is `i`. `ok` becomes 0 if a step on the way
+    // leaves the range of its type.
+    fn index_at(
+        &mut self,
+        x: &ranges::Index,
+        i: cl::Value,
+        ok: &mut cl::Value,
+    ) -> Result<cl::Value, String> {
+        use ranges::Index;
+        Ok(match x {
+            Index::Var => i,
+            Index::Const(c) => self.b.ins().iconst(types::I64, *c),
+            Index::Slot(s) => self.read_var(self.slots[*s as usize]),
+            Index::Reg(r) => self.get(*r)?,
+            Index::Op { op, narrow, a, b } => {
+                let a = self.index_at(a, i, ok)?;
+                let b = self.index_at(b, i, ok)?;
+                let (v, of) = match op {
+                    BinOp::Add => self.b.ins().sadd_overflow(a, b),
+                    BinOp::Sub => self.b.ins().ssub_overflow(a, b),
+                    _ => self.b.ins().smul_overflow(a, b),
+                };
+                *ok = self.b.ins().band_not(*ok, of);
+                if *narrow {
+                    let cut = self.b.ins().ireduce(types::I32, v);
+                    let back = self.b.ins().sextend(types::I64, cut);
+                    let same = self.b.ins().icmp(IntCC::Equal, back, v);
+                    *ok = self.b.ins().band(*ok, same);
+                }
+                v
+            }
+        })
+    }
+
     pub(super) fn int_op(
         &mut self,
         op: BinOp,
@@ -600,6 +681,15 @@ impl Gen<'_, '_> {
         y: cl::Value,
         span: Span,
     ) -> Result<cl::Value, String> {
+        // What the guard of the loop showed to stay in the range of its type.
+        if self.sure {
+            match op {
+                BinOp::Add | BinOp::In(_, Arith::Add) => return Ok(self.b.ins().iadd(x, y)),
+                BinOp::Sub | BinOp::In(_, Arith::Sub) => return Ok(self.b.ins().isub(x, y)),
+                BinOp::Mul | BinOp::In(_, Arith::Mul) => return Ok(self.b.ins().imul(x, y)),
+                _ => {}
+            }
+        }
         Ok(match op {
             BinOp::In(num, a) => return self.int_in(num, a, x, y, span),
             BinOp::Add | BinOp::Sub | BinOp::Mul => {

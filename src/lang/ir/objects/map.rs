@@ -227,6 +227,10 @@ impl Objects {
             match (p, d.key.kind) {
                 (Probe::Word(n), Kind::I64) => self.search(d, p, word::<i64>(d.keys, n)),
                 (Probe::Word(n), Kind::I32) => self.search(d, p, word::<i32>(d.keys, n)),
+                (Probe::Text(s), _) => {
+                    let text = |i| as_text(&load(Kind::Ref, d.keys + 8 * i));
+                    self.search(d, p, |i| text(i) == Some(s))
+                }
                 _ => self.search(d, p, |i| self.equal(&d.key.load(d.keys, i), p)),
             }
         }

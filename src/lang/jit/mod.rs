@@ -23,7 +23,8 @@ use std::rc::Rc;
 
 use super::ir::exec::{heap_inst, Frame, Native, Traced};
 use super::ir::objects::Objects;
-use super::ir::{Const, Func, FuncId, Inst, IrTy, Module, Reg, Term};
+use super::ir::ranges;
+use super::ir::{BlockId, Const, Func, FuncId, Inst, IrTy, Module, Reg, Term};
 use super::machine::{coerce, internal, Machine, MAX_CALL_DEPTH, R, STR_BYTE_STEPS};
 use super::msg;
 use super::pure;

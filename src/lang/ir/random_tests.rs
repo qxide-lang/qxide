@@ -11,10 +11,14 @@ use super::super::edition_tests::run;
 use super::super::features::{self, HeapMode};
 use super::super::front;
 
-struct Rng(u64);
+pub(super) struct Rng(u64);
 
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn new(seed: u64) -> Rng {
+        Rng(seed)
+    }
+
+    pub(super) fn below(&mut self, n: usize) -> usize {
         // splitmix64
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -486,7 +490,7 @@ fn agree(seed: u64) -> String {
     want.unwrap_or_default()
 }
 
-fn setting(name: &str, default: u64) -> u64 {
+pub(super) fn setting(name: &str, default: u64) -> u64 {
     let set = std::env::var(name).ok();
     set.and_then(|s| s.parse().ok()).unwrap_or(default)
 }

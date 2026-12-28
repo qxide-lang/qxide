@@ -60,6 +60,91 @@ pub fn defined(i: &Inst) -> Option<Reg> {
     }
 }
 
+/// Makes `to(r)` of every register `r` that `i` reads or defines.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub fn rename(i: &mut Inst, to: &dyn Fn(Reg) -> Reg) {
+    use Inst::*;
+    let all = |rs: &mut [&mut Reg]| rs.iter_mut().for_each(|r| **r = to(**r));
+    let list = |rs: &mut [Reg]| rs.iter_mut().for_each(|r| *r = to(*r));
+    match i {
+        Charge { .. } | Enter { .. } => {}
+        Const { dst, .. }
+        | Str { dst, .. }
+        | Load { dst, .. }
+        | Null { dst }
+        | QAlloc { dst, .. } => all(&mut [dst]),
+        Leave { result, .. } => {
+            if let Some((dst, _)) = result {
+                all(&mut [dst]);
+            }
+        }
+        Store { src, .. } | Discard { src, .. } | HostText { src, .. } => all(&mut [src]),
+        IfBit { bit, .. } => all(&mut [bit]),
+        Gate { q, .. } => all(&mut [q]),
+        Rotate { q, angle, .. } => all(&mut [q, angle]),
+        QAllocReg { dst, size, .. } => all(&mut [dst, size]),
+        Widen { dst, src, .. }
+        | NonNull { dst, src, .. }
+        | As { dst, src, .. }
+        | Upcast { dst, src, .. }
+        | Unary { dst, src, .. }
+        | Cast { dst, src, .. }
+        | View { dst, src, .. }
+        | EnumTag { dst, src, .. }
+        | EnumField { dst, src, .. }
+        | Measure { dst, src, .. }
+        | Len { dst, src, .. } => all(&mut [dst, src]),
+        Same { dst, a, b, .. }
+        | IntOp { dst, a, b, .. }
+        | FloatOp { dst, a, b, .. }
+        | BoolOp { dst, a, b, .. }
+        | StrOp { dst, a, b, .. }
+        | DynOp { dst, a, b, .. } => all(&mut [dst, a, b]),
+        Cx { a, b, .. } => all(&mut [a, b]),
+        Ccx { a, b, t, .. } => all(&mut [a, b, t]),
+        Index {
+            dst, base, index, ..
+        } => all(&mut [dst, base, index]),
+        GetField { dst, recv, .. } => all(&mut [dst, recv]),
+        SetField { base, value, .. } => all(&mut [base, value]),
+        SetIndex {
+            base, index, value, ..
+        } => all(&mut [base, index, value]),
+        NewArray { dst, dims: rs, .. }
+        | ArrayLit { dst, elems: rs, .. }
+        | NewStruct { dst, args: rs, .. }
+        | NewEnum { dst, args: rs, .. }
+        | NewNative { dst, args: rs, .. }
+        | Call { dst, args: rs, .. }
+        | CallDyn { dst, args: rs, .. } => {
+            all(&mut [dst]);
+            list(rs);
+        }
+        StrMethod {
+            dst, recv, args, ..
+        }
+        | NativeMethod {
+            dst, recv, args, ..
+        } => {
+            all(&mut [dst, recv]);
+            list(args);
+        }
+        Print { args, .. } => list(args),
+        StdCall { dst, args, .. } => {
+            all(&mut [dst]);
+            args.iter_mut().for_each(|(r, _)| *r = to(*r));
+        }
+        StdGate { qubits, angles, .. } => {
+            list(qubits);
+            angles.iter_mut().for_each(|(r, _)| *r = to(*r));
+        }
+        Modified { controls, call, .. } => {
+            list(controls);
+            rename(call, to);
+        }
+    }
+}
+
 /// The registers an instruction reads.
 pub fn read_regs(i: &Inst) -> Vec<Reg> {
     use Inst::*;
