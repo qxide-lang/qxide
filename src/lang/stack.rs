@@ -15,8 +15,9 @@ const UNKNOWN_DEPTH: usize = 200;
 #[allow(dead_code)]
 const RESERVE: usize = 32 << 20;
 
-/// Native code with at most this many slots and registers makes calls without a look at the
-/// stack. If each took two words there, `MAX_CALL_DEPTH` frames would take 16 MiB.
+/// Native code with at most this many slots and registers, and no structs in its frame, makes
+/// calls without a look at the stack. If each took two words there, `MAX_CALL_DEPTH` frames would
+/// take 16 MiB.
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 pub const SMALL_FRAME: usize = 100;
 

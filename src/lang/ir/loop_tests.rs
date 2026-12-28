@@ -6,6 +6,7 @@
 //       cargo test --features jit --bin qxide random_loops -- --ignored --nocapture
 
 use super::super::edition_tests::run;
+use super::super::Engine;
 use super::random_tests::{setting, Rng};
 
 // An `int` index: the variable of the loop, a number, or the parameter `n`.
@@ -224,6 +225,34 @@ fn loops_over_arrays_do_what_a_model_says() {
     // Both kinds of both.
     assert!((60..=240).contains(&failed), "{failed} failed");
     assert!((60..=290).contains(&twice), "{twice} made twice");
+}
+
+// In the first edition an `int` has 64 bits, and arithmetic that leaves them is an error.
+#[test]
+fn loops_of_the_first_edition_fail_where_they_did() {
+    for (body, last, code) in [
+        ("a[i] = i;", 10, "Q0403"),
+        ("a[9 - i] = i;", 10, "Q0403"),
+        ("a[i * 4611686018427387904 * 2] = i;", 1, "Q0401"),
+        (
+            "a[9223372036854775807 + i - 9223372036854775807] = i;",
+            1,
+            "Q0401",
+        ),
+    ] {
+        // The first `last` iterations are fine, and the next one fails.
+        let src = |to: i64| {
+            format!("void main() {{ int[] a = new int[10]; for i in 0..{to} {{ {body} }} println(\"end\"); }}")
+        };
+        let on = super::super::edition_tests::on;
+        let want = on(Engine::Ast, &src(40));
+        assert!(want.contains(code), "{body}: {want}");
+        assert!(on(Engine::Ast, &src(last)).contains("end"), "{body}");
+        for e in [Engine::Ir, Engine::Jit] {
+            assert_eq!(on(e, &src(40)), want, "{body}");
+            assert_eq!(on(e, &src(last)), on(Engine::Ast, &src(last)), "{body}");
+        }
+    }
 }
 
 #[test]

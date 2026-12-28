@@ -174,7 +174,8 @@ impl Gen<'_, '_> {
         span: Span,
     ) -> Result<Vec<cl::Value>, String> {
         self.go_deeper(span);
-        if self.src.slots.len() + self.src.regs.len() > stack::SMALL_FRAME {
+        let values = self.src.slots.len() + self.src.regs.len();
+        if values > stack::SMALL_FRAME || self.places.any || self.frame.is_some() {
             self.stack_left(span);
         }
         let deeper = self
