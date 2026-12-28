@@ -101,7 +101,7 @@ Options:
   --edition 2026                     Read a file outside a package in the 2026 edition
   --experimental value-semantics     {}
   --experimental old-heap            {}
-  --experimental flat                {}
+  --experimental boxed-structs       {}
   -V, --version                      Print version
   -h, --help                         Print help
 ",
@@ -119,7 +119,7 @@ Options:
         NO_BUDGET_HELP,
         EXPERIMENTAL_HELP,
         OLD_HEAP_HELP,
-        FLAT_HELP
+        BOXED_STRUCTS_HELP
     )
 }
 
@@ -129,8 +129,8 @@ const EXPERIMENTAL_HELP: &str =
 const OLD_HEAP_HELP: &str =
     "Make --engine ir and jit count references instead of collecting garbage (also QXIDE_EXPERIMENTAL)";
 
-const FLAT_HELP: &str =
-    "Store value structs inside arrays and objects with --engine ir and jit (also QXIDE_EXPERIMENTAL)";
+const BOXED_STRUCTS_HELP: &str =
+    "Keep value structs apart from the arrays and objects they are in with --engine ir and jit (also QXIDE_EXPERIMENTAL)";
 
 const BACKEND_HELP: &str =
     "Run a .qx program on an IBM quantum computer (prompts before submitting; uses QPU time)";
@@ -182,8 +182,8 @@ fn main() -> ExitCode {
     if let Some(cmd @ ("build" | "app")) = args.first().map(String::as_str) {
         let feature = if lang::features::value_semantics() {
             Some(lang::features::VALUE_SEMANTICS)
-        } else if lang::features::flat() {
-            Some(lang::features::FLAT)
+        } else if lang::features::cli_boxed_structs() {
+            Some(lang::features::BOXED_STRUCTS)
         } else {
             lang::features::cli_old_heap().then_some(lang::features::OLD_HEAP)
         };

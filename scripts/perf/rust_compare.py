@@ -20,7 +20,7 @@ qxide build in the same rounds, for a before and after table.
 
 `--variant` prints another table: `jit --no-budget` with the given flags, and perhaps another
 build, next to Rust, with the peak memory of each. To compare a build with and without a flag:
-    --variant "old=PATH/qxide" --variant "new=" --variant "flat=--experimental flat"
+    --variant "old=PATH/qxide" --variant "new=" --variant "boxed=--experimental boxed-structs"
 
 Each program times its own kernel (Qxide: `std.time.monotonicMillis`, 1 ms resolution; Rust:
 `Instant`) and prints `result=R ms=T`. Runs are interleaved (Rust, Qxide jit, Qxide ir per

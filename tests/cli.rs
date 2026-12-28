@@ -1494,7 +1494,7 @@ fn experimental_flags_are_named_and_kept_from_bundles() {
     let err = String::from_utf8(unknown.stderr).unwrap();
     assert!(err.contains("unknown experimental feature `nope`"), "{err}");
     let file = format!("{}/bench/compare/qx/matmul.qx", env!("CARGO_MANIFEST_DIR"));
-    for name in ["value-semantics", "old-heap", "flat"] {
+    for name in ["value-semantics", "old-heap", "boxed-structs"] {
         let build = qxide_io(&["build", &file, "--experimental", name], &[], "");
         assert_eq!(build.status.code(), Some(2));
         let err = String::from_utf8(build.stderr).unwrap();
@@ -1520,6 +1520,8 @@ fn the_old_heap_can_be_turned_back_on() {
             &[][..],
             &["--experimental", "old-heap"],
             &["--experimental", "heap"],
+            &["--experimental", "flat"],
+            &["--experimental", "boxed-structs"],
         ] {
             let out = qxide_io(&[&run[..], heap].concat(), &[], "");
             let text = String::from_utf8(out.stdout).unwrap();
@@ -1599,7 +1601,7 @@ fn rust_comparison_programs_match_the_rust_results() {
         ("qx", &["--edition", "2026"][..], &modern[..]),
         (
             "qx",
-            &["--edition", "2026", "--experimental", "flat"][..],
+            &["--edition", "2026", "--experimental", "boxed-structs"][..],
             &modern[..],
         ),
         (

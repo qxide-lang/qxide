@@ -16,15 +16,16 @@ pub const VALUE_SEMANTICS: &str = "value-semantics";
 /// (docs/design/heap.md). It changes no result, so it goes with every edition and feature.
 pub const OLD_HEAP: &str = "old-heap";
 
-/// Arrays and objects hold value structs themselves, not their addresses, in the `ir`
-/// and `jit` engines with the traced heap. It changes no result.
-pub const FLAT: &str = "flat";
+/// Arrays, lists, maps and objects hold the addresses of value structs, not the structs
+/// themselves, in the `ir` and `jit` engines with the traced heap. It changes no result.
+pub const BOXED_STRUCTS: &str = "boxed-structs";
 
-// The traced heap, from when it was not the default. Accepted, and changes nothing.
-const HEAP: &str = "heap";
+// The traced heap and structs in place, from when they were not the default. Accepted, and
+// change nothing.
+const NOW_DEFAULT: [&str; 2] = ["heap", "flat"];
 
 /// Every experimental feature this build knows.
-pub const ALL: &[&str] = &[VALUE_SEMANTICS, OLD_HEAP, FLAT];
+pub const ALL: &[&str] = &[VALUE_SEMANTICS, OLD_HEAP, BOXED_STRUCTS];
 
 thread_local! {
     static VALUES: Cell<Option<bool>> = const { Cell::new(None) };
@@ -58,8 +59,8 @@ pub fn take_cli_flags(args: Vec<String>) -> Result<Vec<String>, String> {
         match rest.next() {
             Some(name) if name == VALUE_SEMANTICS => CLI_VALUES.store(true, Ordering::Relaxed),
             Some(name) if name == OLD_HEAP => CLI_OLD_HEAP.store(true, Ordering::Relaxed),
-            Some(name) if name == FLAT => CLI_FLAT.store(true, Ordering::Relaxed),
-            Some(name) if name == HEAP => {}
+            Some(name) if name == BOXED_STRUCTS => CLI_BOXED.store(true, Ordering::Relaxed),
+            Some(name) if NOW_DEFAULT.contains(&name.as_str()) => {}
             Some(name) => return Err(name),
             None => return Err(String::new()),
         }
@@ -93,8 +94,8 @@ pub fn take_env() {
     if from_env(OLD_HEAP) {
         CLI_OLD_HEAP.store(true, Ordering::Relaxed);
     }
-    if from_env(FLAT) {
-        CLI_FLAT.store(true, Ordering::Relaxed);
+    if from_env(BOXED_STRUCTS) {
+        CLI_BOXED.store(true, Ordering::Relaxed);
     }
     if from_env(VALUE_SEMANTICS) {
         CLI_VALUES.store(true, Ordering::Relaxed);
@@ -106,17 +107,24 @@ fn from_env(name: &str) -> bool {
     std::env::var("QXIDE_EXPERIMENTAL").is_ok_and(|s| s.split(',').any(|f| f.trim() == name))
 }
 
-static CLI_FLAT: AtomicBool = AtomicBool::new(false);
+// `--experimental boxed-structs` on the command line.
+static CLI_BOXED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static HELD_FLAT: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Whether arrays and objects hold value structs in place (`FLAT`).
+/// Whether `--experimental boxed-structs` was given.
+pub fn cli_boxed_structs() -> bool {
+    CLI_BOXED.load(Ordering::Relaxed)
+}
+
+/// Whether arrays, lists, maps and objects hold value structs in place. Tests turn it off with
+/// `QXIDE_TEST_FLAT=off`.
 pub fn flat() -> bool {
-    let cli = || CLI_FLAT.load(Ordering::Relaxed);
+    let cli = || !cli_boxed_structs();
     #[cfg(test)]
-    let cli = || cli() || std::env::var_os("QXIDE_TEST_FLAT").is_some();
+    let cli = || cli() && std::env::var("QXIDE_TEST_FLAT").as_deref() != Ok("off");
     HELD_FLAT.with(|f| f.get()).unwrap_or_else(cli)
 }
 
