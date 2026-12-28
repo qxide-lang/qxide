@@ -64,7 +64,7 @@ pub fn run_with(
     let objects = match features::heap() {
         HeapMode::Off => None,
         mode => {
-            let o = Objects::new(&module.layouts, mode, features::flat());
+            let o = Objects::new(module, mode, features::flat());
             Some(o.ok_or_else(|| internal(Span::default()))?)
         }
     };

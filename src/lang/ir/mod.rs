@@ -15,8 +15,10 @@ pub mod exec;
 mod heap_tests;
 pub mod lower;
 pub mod objects;
+pub mod places;
 #[cfg(test)]
 mod random_tests;
+pub mod regs;
 pub mod verify;
 
 #[cfg(test)]

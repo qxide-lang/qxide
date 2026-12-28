@@ -10,6 +10,7 @@ use super::super::ir::exec::Traced;
 use super::super::ir::objects::list::{DATA, LEN};
 use super::super::ir::objects::map::LIVE;
 use super::super::ir::objects::{from_word, to_word};
+use super::super::ir::places;
 use super::super::native::{self, ELEM_BYTES};
 use super::flat::{inline, place_at};
 use super::*;
@@ -227,7 +228,10 @@ pub struct Traces {
 
 impl Traces {
     pub fn of(m: &Module, mode: HeapMode) -> Option<Traces> {
-        let (shapes, _) = Shapes::of(&m.layouts, features::flat())?;
+        let (mut shapes, _) = Shapes::of(&m.layouts, features::flat())?;
+        if features::flat() {
+            shapes.hold_in_lists(places::in_lists(m));
+        }
         Some(Traces {
             shapes,
             inline: mode == HeapMode::On,
@@ -609,6 +613,7 @@ impl Gen<'_, '_> {
     ) -> Result<bool, String> {
         let (key, val) = self.map_types(recv).ok_or("map type")?;
         let kind = Kind::of(val).ok_or("value kind")?;
+        let flat = self.listed_elem(val).is_some();
         if let ("size" | "isEmpty", []) = (name, args) {
             let w = self.object_in(recv, i)?;
             self.charge(1, vec![(1, span)]);
@@ -624,8 +629,8 @@ impl Gen<'_, '_> {
         let Some(k) = args.first().copied() else {
             return Ok(false);
         };
-        // A place would have to be copied first.
-        let whole = |g: &Self, r: Reg| g.flat_struct(r).is_none();
+        // A place would have to be copied first, unless it is copied into the array.
+        let whole = |g: &Self, r: Reg| flat || g.flat_struct(r).is_none();
         let native = match (name, args) {
             ("containsKey", [_]) => true,
             ("getOrDefault", [_, v]) => {
@@ -664,9 +669,14 @@ impl Gen<'_, '_> {
         );
         self.b.ins().brif(at, found, &[], not, &[]);
         self.b.switch_to_block(found);
-        if name == "put" {
+        if name == "put" && flat {
+            self.charge(1, vec![(1, span)]);
+            self.copy_to(args[1], at, false)?;
+        } else if name == "put" {
             // It charges the 1 of the call.
             self.write(at, None, args[1], val, span)?;
+        } else if flat {
+            self.set_place(dst, at, 0)?;
         } else {
             self.read(dst, at, val)?;
         }
@@ -715,10 +725,14 @@ impl Gen<'_, '_> {
         self.slot_at(w, k, t)
     }
 
-    // The address of slot `k` of the array of the list `w`.
+    // The address of slot `k` of the array of the list `w`, or the place of the struct there.
     fn slot_at(&mut self, w: cl::Value, k: cl::Value, t: Ty) -> Result<cl::Value, String> {
         let size = Kind::of(t).ok_or("element kind")?.size();
         let data = self.word(w, DATA);
+        if let Some(size) = self.listed_elem(t) {
+            let off = self.b.ins().imul_imm_s(k, size as i64);
+            return Ok(self.b.ins().iadd(data, off));
+        }
         let off = self.b.ins().ishl_imm_u(k, i64::from(size.trailing_zeros()));
         let at = self.b.ins().iadd(data, off);
         Ok(self.b.ins().iadd_imm_s(at, HEADER as i64))
@@ -726,7 +740,10 @@ impl Gen<'_, '_> {
 
     fn list_read(&mut self, dst: Reg, base: Reg, at: cl::Value) -> Result<bool, String> {
         let t = self.list_elem(base).ok_or("list type")?;
-        self.read(dst, at, t)?;
+        match self.listed_elem(t) {
+            Some(_) => self.set_place(dst, at, 0)?,
+            None => self.read(dst, at, t)?,
+        }
         Ok(true)
     }
 
@@ -768,7 +785,12 @@ impl Gen<'_, '_> {
             // A store charges as much as the call.
             ("set", [index, value]) if self.storable(*value, t, None) => {
                 let at = self.list_at(i, recv, *index)?;
-                self.write(at, None, *value, t, span)?;
+                if self.listed_elem(t).is_some() {
+                    self.charge(1, vec![(1, span)]);
+                    self.copy_to(*value, at, false)?;
+                } else {
+                    self.write(at, None, *value, t, span)?;
+                }
             }
             ("add", [value]) if self.storable(*value, t, None) => {
                 let w = self.object_in(recv, i)?;
@@ -793,17 +815,22 @@ impl Gen<'_, '_> {
                 self.b.switch_to_block(fast);
                 let bytes = ELEM_BYTES * STR_BYTE_STEPS;
                 self.charge(1 + bytes, vec![(1, span), (bytes, span)]);
-                let v = self.copied(*value)?;
-                let at = self.slot_at(w, n, t)?;
-                let v = match v {
-                    Some(v) => v,
-                    None => self.get(*value)?,
-                };
                 // The slot is empty: no reference is lost.
-                match number(Kind::of(t).ok_or("element kind")?) {
-                    Some(kind) => self.save_kind(at, v, kind, t),
-                    None => {
-                        self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
+                if self.listed_elem(t).is_some() {
+                    let at = self.slot_at(w, n, t)?;
+                    self.copy_to(*value, at, true)?;
+                } else {
+                    let v = self.copied(*value)?;
+                    let at = self.slot_at(w, n, t)?;
+                    let v = match v {
+                        Some(v) => v,
+                        None => self.get(*value)?,
+                    };
+                    match number(Kind::of(t).ok_or("element kind")?) {
+                        Some(kind) => self.save_kind(at, v, kind, t),
+                        None => {
+                            self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
+                        }
                     }
                 }
                 let n = self.b.ins().iadd_imm_s(n, 1);

@@ -28,7 +28,7 @@ use super::super::pure::Arg;
 use super::super::record::{EnumVal, Layouts, StructVal};
 use super::super::stdlib::HostValue;
 use super::exec::{int_of, Frame};
-use super::{Inst, IrTy, Reg};
+use super::{places, Inst, IrTy, Module, Reg};
 
 mod json;
 pub mod list;
@@ -75,8 +75,11 @@ pub struct Objects {
 
 impl Objects {
     /// `None` if a type of the program cannot be an object.
-    pub fn new(layouts: &Layouts, mode: HeapMode, flat: bool) -> Option<Objects> {
-        let (shapes, refs) = Shapes::of(layouts, flat)?;
+    pub fn new(module: &Module, mode: HeapMode, flat: bool) -> Option<Objects> {
+        let (mut shapes, refs) = Shapes::of(&module.layouts, flat)?;
+        if flat {
+            shapes.hold_in_lists(places::in_lists(module));
+        }
         let mut heap = Heap::new(refs, LEAST, mode == HeapMode::Always);
         if mode == HeapMode::Busy {
             heap.poison();
@@ -257,7 +260,7 @@ impl Objects {
                 if let Some((_, len, data, held)) = self.list(&base) {
                     let k = checked_index(i, len, *span)?;
                     // SAFETY: as above.
-                    return Ok(unsafe { load(held.kind, data + k * held.kind.size()) });
+                    return Ok(unsafe { held.cells.load(data, k) });
                 }
                 if let Some((owner, len, ty, size)) = self.flat(&base) {
                     let at = checked_index(i, len, *span)? * size;
@@ -402,13 +405,20 @@ impl Objects {
                 span,
                 ..
             } => {
-                let mut args = all(args);
-                for v in &mut args {
-                    if let Value::Part(p) = *v {
-                        *v = enclosed(&mut self.heap, &self.shapes, p, *span)?;
+                let (recv, mut args) = (get(*recv), all(args));
+                let held = match recv {
+                    Value::Obj(r) => self.held_of(r).map(|h| h.cells.kind),
+                    _ => None,
+                };
+                // The value, always last, is copied into such an array.
+                let last = args.len().saturating_sub(1);
+                let within = |i: usize| held == Some(Kind::Inline) && i == last;
+                for (i, v) in args.iter_mut().enumerate() {
+                    if let (Value::Part(p), false) = (&*v, within(i)) {
+                        *v = enclosed(&mut self.heap, &self.shapes, *p, *span)?;
                     }
                 }
-                self.native_method(m, name, get(*recv), args, *span)
+                self.native_method(m, name, recv, args, *span)
             }
             Inst::Len { src, span, .. } => {
                 let v = get(*src);
@@ -1082,7 +1092,7 @@ impl Objects {
                 }
             } else if let Some((_, len, data, held)) = self.list(v) {
                 for i in 0..len {
-                    see(load(held.kind, data + i * held.kind.size()));
+                    see(held.cells.load(data, i));
                 }
             } else if let Some(pairs) = self.pairs(r) {
                 pairs.into_iter().for_each(|(_, v)| see(v));

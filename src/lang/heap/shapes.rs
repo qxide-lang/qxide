@@ -2,7 +2,7 @@
 // its fields are. Fields keep their declaration order, each aligned to its own size, and a class
 // begins with the fields of its parent, so a field has one place in a class and all below it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::super::ast::{Ty, TyId};
 use super::super::record::Layouts;
@@ -135,9 +135,26 @@ pub struct Shapes {
     objects: Vec<(Ty, u32, Object)>,
     // The shapes after those: arrays that hold structs, by the type and the bytes of an element.
     flat: Vec<(TyId, usize)>,
+    // Those of them that the arrays of `List`s and `Map`s hold too.
+    listed: HashSet<TyId>,
 }
 
 impl Shapes {
+    /// Lets the `List`s and `Map`s of `ids` hold the structs themselves, but for large ones: lists
+    /// move their elements.
+    pub fn hold_in_lists(&mut self, ids: HashSet<TyId>) {
+        let small = |id: &TyId| self.object(*id).is_some_and(|o| o.body <= INLINE);
+        self.listed = ids.into_iter().filter(small).collect();
+    }
+
+    /// `flat_array` for the array of a `List` or `Map` of `t`.
+    pub fn listed(&self, t: Ty) -> Option<(ShapeId, usize)> {
+        match t {
+            Ty::Struct(id) if self.listed.contains(&id) => self.flat_array(t),
+            _ => None,
+        }
+    }
+
     /// The shapes of the types of `layouts`, and what `Heap::new` needs to know of them. `None` if
     /// a type holds what the heap cannot. With `flat`, value structs lie in the arrays and
     /// objects that hold them.
@@ -169,6 +186,7 @@ impl Shapes {
             places: Vec::new(),
             objects: Vec::new(),
             flat: Vec::new(),
+            listed: HashSet::new(),
         };
         for (id, variants) in layouts.objects() {
             let first = all.objects.len();

@@ -8,6 +8,7 @@ use super::super::ast::TyId;
 use super::super::heap::shapes::{Kind, Shapes};
 use super::super::heap::HEADER;
 use super::super::ir::SlotId;
+use super::super::native;
 use super::*;
 use std::collections::HashMap;
 
@@ -124,11 +125,20 @@ impl Places {
                 };
                 let (place, here) = match i {
                     Inst::NewStruct { .. } => (kept[d as usize], kept[d as usize]),
-                    // Lists and maps refer to objects.
-                    Inst::NativeMethod { .. } => (false, false),
-                    Inst::Index { base, .. } => {
-                        (!matches!(f.regs[*base as usize], IrTy::Native(_)), false)
-                    }
+                    // `get` finds a place in a list that holds the structs, and `getOrDefault` may
+                    // return its argument. The others return objects.
+                    Inst::NativeMethod {
+                        name, recv, args, ..
+                    } => match &**name {
+                        "get" | "getOrDefault" if listed(traces, f.regs[*recv as usize]) => {
+                            (true, args.iter().any(|r| local[*r as usize]))
+                        }
+                        _ => (false, false),
+                    },
+                    Inst::Index { base, .. } => match f.regs[*base as usize] {
+                        t @ IrTy::Native(_) => (listed(traces, t), false),
+                        _ => (true, false),
+                    },
                     Inst::Load { slot, .. } => slots[*slot as usize],
                     Inst::Leave { result, .. } => {
                         result.map_or((true, true), |(_, s)| slots[s as usize])
@@ -152,6 +162,14 @@ impl Places {
             any,
         }
     }
+}
+
+// Whether `t` is a `List` or `Map` whose array holds the structs themselves.
+fn listed(traces: &Traces, t: IrTy) -> bool {
+    let IrTy::Native(id) = t else { return false };
+    let args = native::kind(Ty::Native(id)).filter(|(name, _)| matches!(*name, "List" | "Map"));
+    let elem = args.and_then(|(_, args)| args.last().copied());
+    elem.is_some_and(|t| traces.shapes().listed(t).is_some())
 }
 
 // The registers of the structs that are made in the frame: nothing takes them for an object right
@@ -198,6 +216,13 @@ fn kept(f: &Func, traces: &Traces) -> Vec<bool> {
                     base, index, value, ..
                 } => r != *value || inside(f.regs[*base as usize], *index as usize),
                 Inst::SetIndex { base, .. } => flat_array(*base),
+                // The value, always last, is copied into the array.
+                Inst::NativeMethod {
+                    name, recv, args, ..
+                } => {
+                    let stores = matches!(&**name, "add" | "set" | "put" | "getOrDefault");
+                    stores && k == args.len() && listed(traces, f.regs[*recv as usize])
+                }
                 Inst::NewStruct { dst, .. } => inside(f.regs[*dst as usize], k),
                 _ => false,
             };
@@ -227,6 +252,12 @@ impl Gen<'_, '_> {
     /// Whether an array of `t` holds the structs themselves: the bytes of each.
     pub fn flat_elem(&self, t: Ty) -> Option<usize> {
         let (_, size) = self.traces?.shapes().flat_array(t)?;
+        Some(size)
+    }
+
+    /// The same for the array of a `List` or `Map` of `t`.
+    pub fn listed_elem(&self, t: Ty) -> Option<usize> {
+        let (_, size) = self.traces?.shapes().listed(t)?;
         Some(size)
     }
 
@@ -340,6 +371,7 @@ impl Gen<'_, '_> {
             | Inst::Store { .. }
             | Inst::GetField { .. }
             | Inst::NewStruct { .. }
+            | Inst::NativeMethod { .. }
             | Inst::SetIndex { .. } => None,
             Inst::SetField { base, .. } => Some(*base).filter(|b| local(b)),
             i => read_regs(i).into_iter().find(|r| local(r)),

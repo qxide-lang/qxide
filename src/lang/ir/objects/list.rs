@@ -12,12 +12,50 @@ pub const DATA: usize = HEADER + 8;
 pub struct Held {
     pub ty: Ty,
     pub elem: Ty,
-    pub kind: Kind,
+    pub cells: Cells,
     // Of a `Map`.
     pub key: Ty,
-    pub key_kind: Kind,
+    pub keys: Cells,
     // What `get`, `pop` and `remove` return.
     pub opt: Ty,
+}
+
+/// How the array of a `List` or `Map` holds its elements.
+#[derive(Clone, Copy)]
+pub struct Cells {
+    pub kind: Kind,
+    // The bytes of one.
+    pub size: usize,
+    // Of the array.
+    shape: ShapeId,
+    // Of `Kind::Inline`: the array holds these structs themselves.
+    within: Option<TyId>,
+}
+
+impl Cells {
+    pub fn of(kind: Kind) -> Cells {
+        Cells {
+            kind,
+            size: kind.size(),
+            shape: Shapes::array(kind),
+            within: None,
+        }
+    }
+
+    /// The element `i` of those that begin at `data`. A struct in the array is a place, which
+    /// src/lang/ir/places.rs showed not to be used after the list changes.
+    ///
+    /// SAFETY: a live array has more than `i` such elements there.
+    pub unsafe fn load(&self, data: usize, i: usize) -> Value {
+        match self.within {
+            Some(ty) => Value::Part(Part {
+                owner: Ref((data - HEADER) as u64),
+                at: (i * self.size) as u32,
+                ty,
+            }),
+            None => unsafe { load(self.kind, data + i * self.size) },
+        }
+    }
 }
 
 // An array of references is followed `CHUNK` elements at a time (src/lang/heap), so one that moves
@@ -35,18 +73,57 @@ impl Objects {
             Some([key, elem]) => (*key, *elem),
             _ => return Err(internal(span)),
         };
-        let kind = |t| Kind::of(t).ok_or_else(|| internal(span));
+        let cells = |t| self.cells(t).ok_or_else(|| internal(span));
+        let (cells, keys) = (cells(elem)?, Kind::of(key).map(Cells::of));
         let i = self.types.len() as u32;
         self.types.push(Held {
             ty,
             elem,
-            kind: kind(elem)?,
+            cells,
             key,
-            key_kind: kind(key)?,
+            keys: keys.ok_or_else(|| internal(span))?,
             opt: option_of(elem),
         });
         self.type_ids.insert(ty, i);
         Ok(i)
+    }
+
+    // The elements of a `List` of `t`.
+    fn cells(&self, t: Ty) -> Option<Cells> {
+        match (t, self.shapes.listed(t)) {
+            (Ty::Struct(ty), Some((shape, size))) => Some(Cells {
+                kind: Kind::Inline,
+                size,
+                shape,
+                within: Some(ty),
+            }),
+            _ => Kind::of(t).map(Cells::of),
+        }
+    }
+
+    // `v`, or an object of its own if it is a place.
+    pub(super) fn apart(&mut self, v: Value, span: Span) -> R<Value> {
+        match v {
+            Value::Part(p) => enclosed(&mut self.heap, &self.shapes, p, span),
+            v => Ok(v),
+        }
+    }
+
+    // Stores `v` as the element `i` of those at `data`. What was there was shown to `leave`.
+    pub(super) unsafe fn put_cell(
+        &mut self,
+        cells: Cells,
+        data: usize,
+        i: usize,
+        v: Value,
+        span: Span,
+    ) -> R<()> {
+        let at = data + i * cells.size;
+        if let Some(ty) = cells.within {
+            return unsafe { copy_struct(&self.shapes, ty, at - HEADER, &v, span) };
+        }
+        let v = self.apart(v, span)?;
+        unsafe { put(cells.kind, at, v, span) }
     }
 
     pub(super) fn new_list(&mut self, ty: Ty, span: Span) -> R<Ref> {
@@ -67,19 +144,30 @@ impl Objects {
         }
     }
 
-    // Shows the barrier `n` references from `at` on that are about to be overwritten.
-    pub(super) unsafe fn leave(&mut self, kind: Kind, at: usize, n: usize) {
-        if kind == Kind::Ref && self.heap.marking() {
-            for i in 0..n {
-                self.heap.barrier(unsafe { *((at + 8 * i) as *const u64) });
+    // Shows the barrier the references in `n` elements from `at` on that are about to be
+    // overwritten.
+    pub(super) unsafe fn leave(&mut self, cells: Cells, at: usize, n: usize) {
+        if !self.heap.marking() {
+            return;
+        }
+        let first = [HEADER as u32];
+        let refs = match cells.within {
+            Some(ty) => self.shapes.object(ty).map_or(&[][..], |o| &o.refs),
+            None if cells.kind == Kind::Ref => &first[..],
+            None => return,
+        };
+        for i in 0..n {
+            for r in refs {
+                let at = at - HEADER + i * cells.size + *r as usize;
+                self.heap.barrier(unsafe { *(at as *const u64) });
             }
         }
     }
 
     // An array like the one at `old` (0 for none) with room for more, holding its first `n`
-    // elements. The old one is given up.
-    pub(super) unsafe fn grown(&mut self, kind: Kind, old: u64, n: usize, span: Span) -> R<Ref> {
-        let size = kind.size();
+    // elements.
+    pub(super) unsafe fn grown(&mut self, cells: Cells, old: u64, n: usize, span: Span) -> R<Ref> {
+        let size = cells.size;
         let held = if old == 0 {
             GRAIN
         } else {
@@ -87,8 +175,13 @@ impl Objects {
         };
         // Twice the bytes, header included: a cell is used to its end.
         let room = (2 * held.next_multiple_of(GRAIN) - HEADER) / size;
+        // Structs may be larger than the first array.
+        let room = room.max(n + 1);
         let len = u32::try_from(room).map_err(|_| too_long(span))?;
-        let new = self.heap.alloc(Shapes::array(kind), len, room * size);
+        if cells.within.is_some() && u32::try_from(room * size).is_err() {
+            return Err(too_long(span));
+        }
+        let new = self.heap.alloc(cells.shape, len, room * size);
         if old != 0 {
             // SAFETY: `n` is at most the length of the old array, and the new one is longer.
             unsafe {
@@ -99,13 +192,14 @@ impl Objects {
         Ok(new)
     }
 
-    // Puts `new` where the address of an array is that nothing else refers to.
+    // Puts `new` where the address of an array is that nothing else refers to but, if it holds
+    // structs itself, registers that are not read any more. Those would still be marked from.
     pub(super) unsafe fn swap_array(&mut self, at: usize, new: u64) {
         unsafe {
             let old = *(at as *const u64);
             self.heap.barrier(old);
             *(at as *mut u64) = new;
-            if old != 0 {
+            if old != 0 && self.shapes.flat_elem(Heap::header(Ref(old)).0).is_none() {
                 self.heap.give_up(Ref(old));
             }
         }
@@ -116,14 +210,14 @@ impl Objects {
     pub(super) unsafe fn room(
         &mut self,
         at: usize,
-        kind: Kind,
+        cells: Cells,
         len: usize,
         span: Span,
     ) -> R<usize> {
         unsafe {
             let data = *(at as *const u64);
             if data == 0 || Heap::header(Ref(data)).1 as usize == len {
-                let new = self.grown(kind, data, len, span)?;
+                let new = self.grown(cells, data, len, span)?;
                 self.swap_array(at, new.0);
             }
             Ok(*(at as *const usize) + HEADER)
@@ -133,11 +227,11 @@ impl Objects {
     /// Adds `v`, without charging for it.
     pub(super) fn push(&mut self, r: Ref, v: Value, span: Span) -> R<()> {
         let list = self.list(&Value::Obj(r)).ok_or_else(|| internal(span))?;
-        let (len, kind) = (list.1, list.3.kind);
+        let (len, cells) = (list.1, list.3.cells);
         // SAFETY: `r` is a list; the slot after its last element is 0.
         unsafe {
-            let data = self.room(r.0 as usize + DATA, kind, len, span)?;
-            put(kind, data + len * kind.size(), v, span)?;
+            let data = self.room(r.0 as usize + DATA, cells, len, span)?;
+            self.put_cell(cells, data, len, v, span)?;
             *((r.0 as usize + LEN) as *mut usize) = len + 1;
         }
         Ok(())
@@ -162,14 +256,15 @@ impl Objects {
         &mut self,
         m: &mut Machine,
         elem: Ty,
+        cells: Cells,
         data: usize,
         n: usize,
         span: Span,
     ) -> R<Value> {
         m.charge_elems(n, elem, span)?;
         if self.shapes.flat_array(elem).is_some() {
-            // SAFETY: the caller has the addresses of `n` structs there.
-            let v = |i| unsafe { load(Kind::Ref, data + 8 * i) };
+            // SAFETY: the caller has `n` structs or their addresses there.
+            let v = |i| unsafe { cells.load(data, i) };
             return self.array_of(elem, (0..n).map(v).collect(), span);
         }
         let (r, kind) = self.new_array(elem, n, span)?;
@@ -193,8 +288,8 @@ impl Objects {
         span: Span,
     ) -> Option<R<Value>> {
         let (r, len, data, held) = self.list(recv)?;
-        let (elem, kind, opt) = (held.elem, held.kind, held.opt);
-        Some(self.on_list(m, name, (r, len, data), (elem, kind, opt), args, span))
+        let (elem, cells, opt) = (held.elem, held.cells, held.opt);
+        Some(self.on_list(m, name, (r, len, data), (elem, cells, opt), args, span))
     }
 
     fn on_list(
@@ -202,14 +297,14 @@ impl Objects {
         m: &mut Machine,
         name: &str,
         (r, len, data): (Ref, usize, usize),
-        (elem, kind, opt): (Ty, Kind, Ty),
+        (elem, cells, opt): (Ty, Cells, Ty),
         args: &[Value],
         span: Span,
     ) -> R<Value> {
         m.charge(1, span)?;
         let arg = |i: usize| args.get(i).cloned().ok_or_else(|| internal(span));
         let int = |i: usize| int_of(arg(i)?, span);
-        let size = kind.size();
+        let size = cells.size;
         let shift = |from: usize, to: usize, n: usize| {
             let (from, to) = (data + from * size, data + to * size);
             // SAFETY: the caller stays within the array at `data`.
@@ -230,12 +325,12 @@ impl Objects {
                 }
                 "get" => {
                     let i = checked_index(int(0)?, len, span)?;
-                    Ok(load(kind, data + i * size))
+                    Ok(cells.load(data, i))
                 }
                 "set" => {
                     let i = checked_index(int(0)?, len, span)?;
-                    self.leave(kind, data + i * size, 1);
-                    put(kind, data + i * size, arg(1)?, span)?;
+                    self.leave(cells, data + i * size, 1);
+                    self.put_cell(cells, data, i, arg(1)?, span)?;
                     Ok(Value::Unit)
                 }
                 "insert" => {
@@ -244,30 +339,32 @@ impl Objects {
                         let text = msg::index_out_of_bounds(i, len);
                         return Err(Diagnostic::new(Code::IndexOutOfBounds, span, text));
                     };
-                    let v = arg(1)?;
                     m.charge_bytes(ELEM_BYTES, span)?;
                     m.charge((len - i) as u64, span)?;
-                    let data = self.room(r.0 as usize + DATA, kind, len, span)?;
+                    // It may be one of those that move.
+                    let v = self.apart(arg(1)?, span)?;
+                    let data = self.room(r.0 as usize + DATA, cells, len, span)?;
                     let at = data + i * size;
-                    self.leave(kind, at, len - i);
+                    self.leave(cells, at, len - i);
                     std::ptr::copy(at as *const u8, (at + size) as *mut u8, (len - i) * size);
-                    put(kind, at, v, span)?;
+                    self.put_cell(cells, data, i, v, span)?;
                     *((r.0 as usize + LEN) as *mut usize) = len + 1;
                     Ok(Value::Unit)
                 }
                 "removeAt" => {
                     let i = checked_index(int(0)?, len, span)?;
                     m.charge((len - i - 1) as u64, span)?;
-                    let old = load(kind, data + i * size);
-                    self.leave(kind, data + i * size, len - i);
+                    let old = self.apart(cells.load(data, i), span)?;
+                    self.leave(cells, data + i * size, len - i);
                     shift(i + 1, i, len - i - 1);
                     shorter(len - 1);
                     Ok(old)
                 }
                 "pop" => {
-                    let v = (len > 0).then(|| load(kind, data + (len - 1) * size));
+                    let mut v = None;
                     if len > 0 {
-                        self.leave(kind, data + (len - 1) * size, 1);
+                        v = Some(self.apart(cells.load(data, len - 1), span)?);
+                        self.leave(cells, data + (len - 1) * size, 1);
                         shorter(len - 1);
                     }
                     self.option(m, opt, v, span)
@@ -280,7 +377,7 @@ impl Objects {
                 }
                 "size" => Ok(Value::Int(len as i64)),
                 "isEmpty" => Ok(Value::Bool(len == 0)),
-                "toArray" => self.copied(m, elem, data, len, span),
+                "toArray" => self.copied(m, elem, cells, data, len, span),
                 _ => Err(internal(span)),
             }
         }

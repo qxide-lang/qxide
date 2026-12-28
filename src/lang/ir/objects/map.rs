@@ -3,6 +3,7 @@
 // holes than entries. The order of steps and errors is that of src/lang/native.rs.
 
 use super::super::super::native::{ENTRY_BYTES, KEY_BYTES};
+use super::list::Cells;
 use super::*;
 
 pub const KEYS: usize = HEADER;
@@ -56,8 +57,8 @@ pub struct Map {
     index: u64,
     used: usize,
     pub live: usize,
-    key: Kind,
-    val: Kind,
+    key: Cells,
+    val: Cells,
 }
 
 fn mix(a: u64, b: u64) -> u64 {
@@ -86,9 +87,9 @@ impl Objects {
             let (key, val) = match shape {
                 MAP => {
                     let held = &self.types[t as usize];
-                    (held.key_kind, held.kind)
+                    (held.keys, held.cells)
                 }
-                JSON_OBJECT => (Kind::Ref, Kind::Ref),
+                JSON_OBJECT => (Cells::of(Kind::Ref), Cells::of(Kind::Ref)),
                 _ => return None,
             };
             let word = |at| *((r.0 as usize + at) as *const u64);
@@ -155,10 +156,16 @@ impl Objects {
         fields.iter().map(|f| 1 + self.field_count(f)).sum()
     }
 
+    #[inline]
+    fn hash_word(&self, n: i64) -> u32 {
+        let [a, b] = self.seed;
+        (mix(n as u64 ^ a, b) >> 32) as u32
+    }
+
     fn hash(&self, p: Probe) -> u32 {
         let [a, b] = self.seed;
         let h = match p {
-            Probe::Word(n) => mix(n as u64 ^ a, b),
+            Probe::Word(n) => return self.hash_word(n),
             Probe::Tag(n) => mix(u64::from(n) ^ a, b),
             Probe::Text(s) => {
                 let mut h = a ^ s.len() as u64;
@@ -212,11 +219,34 @@ impl Objects {
 
     // The place of an entry and its slot in the index.
     unsafe fn find(&self, d: &Map, p: Probe) -> Option<(usize, usize)> {
-        let is = |i: usize| self.equal(&unsafe { load(d.key, d.keys + i * d.key.size()) }, p);
+        // SAFETY: as the keys of `d` are of this type.
+        unsafe fn word<T: Copy + Into<i64>>(keys: usize, n: i64) -> impl Fn(usize) -> bool {
+            move |i| unsafe { *(keys as *const T).add(i) }.into() == n
+        }
+        unsafe {
+            match (p, d.key.kind) {
+                (Probe::Word(n), Kind::I64) => self.search(d, p, word::<i64>(d.keys, n)),
+                (Probe::Word(n), Kind::I32) => self.search(d, p, word::<i32>(d.keys, n)),
+                _ => self.search(d, p, |i| self.equal(&d.key.load(d.keys, i), p)),
+            }
+        }
+    }
+
+    // `find`, where `is` says whether the key of an entry is `p`.
+    #[inline(always)]
+    unsafe fn search(
+        &self,
+        d: &Map,
+        p: Probe,
+        is: impl Fn(usize) -> bool,
+    ) -> Option<(usize, usize)> {
         if d.index == 0 {
             return (0..d.used).find(|i| is(*i)).map(|i| (i, 0));
         }
-        let h = self.hash(p);
+        let h = match p {
+            Probe::Word(n) => self.hash_word(n),
+            p => self.hash(p),
+        };
         unsafe {
             let (at, mask) = slots(d.index);
             let mut s = h as usize & mask;
@@ -256,7 +286,7 @@ impl Objects {
     unsafe fn entries(&self, d: &Map) -> Vec<(u32, u32)> {
         if d.index == 0 {
             let hash = |i: usize| {
-                let k = unsafe { load(d.key, d.keys + i * d.key.size()) };
+                let k = unsafe { d.key.load(d.keys, i) };
                 self.probe(&k, Span::default()).map_or(0, |p| self.hash(p))
             };
             return (0..d.used).map(|i| (i as u32, hash(i))).collect();
@@ -276,12 +306,12 @@ impl Objects {
     }
 
     /// Where the value is that the map `r` has for the key `w`, as native code holds it, or 0: a
-    /// number, a `boolean` or the address of a text.
+    /// number, a `boolean` or the address of a text. A struct in the array has a place there.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub fn value_at(&self, r: Ref, w: u64) -> usize {
         let Some(d) = self.map(r) else { return 0 };
         let text = Value::Obj(Ref(w));
-        let p = match d.key {
+        let p = match d.key.kind {
             Kind::Ref => match as_text(&text) {
                 Some(s) => Probe::Text(s),
                 None => return 0,
@@ -290,7 +320,11 @@ impl Objects {
         };
         // SAFETY: a live map.
         let found = unsafe { self.find(&d, p) };
-        found.map_or(0, |(i, _)| d.vals + i * d.val.size())
+        let first = match d.val.kind {
+            Kind::Inline => d.vals - HEADER,
+            _ => d.vals,
+        };
+        found.map_or(0, |(i, _)| first + i * d.val.size)
     }
 
     /// Puts an entry, without charging for it. A struct key is copied, so that changing it later
@@ -301,16 +335,15 @@ impl Objects {
         // SAFETY: as above; the places after the last used one are 0.
         unsafe {
             if let Some((i, _)) = self.find(&d, p) {
-                let at = d.vals + i * d.val.size();
-                self.leave(d.val, at, 1);
-                return put(d.val, at, v, span);
+                self.leave(d.val, d.vals + i * d.val.size, 1);
+                return self.put_cell(d.val, d.vals, i, v, span);
             }
             let i = d.used;
             let k = self.key_copy(k, span)?;
             let keys = self.room(r.0 as usize + KEYS, d.key, i, span)?;
-            put(d.key, keys + i * d.key.size(), k, span)?;
+            self.put_cell(d.key, keys, i, k, span)?;
             let vals = self.room(r.0 as usize + VALS, d.val, i, span)?;
-            put(d.val, vals + i * d.val.size(), v, span)?;
+            self.put_cell(d.val, vals, i, v, span)?;
             self.set_counts(r, i + 1, d.live + 1);
             if d.index == 0 {
                 if i + 1 > FEW {
@@ -353,11 +386,10 @@ impl Objects {
         let arrays = [(d.keys, d.key), (d.vals, d.val)];
         unsafe {
             if d.index == 0 {
-                for (at, kind) in arrays {
-                    let (size, n) = (kind.size(), d.used - i);
+                for (at, cells) in arrays {
+                    let (size, n) = (cells.size, d.used - i);
                     let at = at + i * size;
-                    // So few are marked at once: those that move are not missed.
-                    self.leave(kind, at, 1);
+                    self.leave(cells, at, n);
                     std::ptr::copy((at + size) as *const u8, at as *mut u8, (n - 1) * size);
                     std::ptr::write_bytes((at + (n - 1) * size) as *mut u8, 0, size);
                 }
@@ -365,9 +397,9 @@ impl Objects {
                 return Ok(());
             }
             *slots(d.index).0.add(slot) = GONE;
-            for (at, kind) in arrays {
-                self.leave(kind, at + i * kind.size(), 1);
-                std::ptr::write_bytes((at + i * kind.size()) as *mut u8, 0, kind.size());
+            for (at, cells) in arrays {
+                self.leave(cells, at + i * cells.size, 1);
+                std::ptr::write_bytes((at + i * cells.size) as *mut u8, 0, cells.size);
             }
             let live = d.live - 1;
             self.set_counts(d.r, d.used, live);
@@ -375,9 +407,9 @@ impl Objects {
                 return Ok(());
             }
             let mut all = self.entries(d);
-            for (at, kind) in arrays {
-                let size = kind.size();
-                self.leave(kind, at, d.used);
+            for (at, cells) in arrays {
+                let size = cells.size;
+                self.leave(cells, at, d.used);
                 for (to, (from, _)) in all.iter().enumerate() {
                     let (from, to) = (at + *from as usize * size, at + to * size);
                     std::ptr::copy(from as *const u8, to as *mut u8, size);
@@ -401,10 +433,7 @@ impl Objects {
         let d = self.map(r)?;
         // SAFETY: as above.
         unsafe {
-            let pair = |i: usize| {
-                let k = load(d.key, d.keys + i * d.key.size());
-                (k, load(d.val, d.vals + i * d.val.size()))
-            };
+            let pair = |i: usize| (d.key.load(d.keys, i), d.val.load(d.vals, i));
             Some(if d.used == d.live {
                 (0..d.used).map(pair).collect()
             } else {
@@ -443,7 +472,7 @@ impl Objects {
         let arg = |i: usize| args.get(i).ok_or_else(|| internal(span));
         // SAFETY: as above.
         unsafe {
-            let value = |i: usize| load(d.val, d.vals + i * d.val.size());
+            let value = |i: usize| d.val.load(d.vals, i);
             Ok(match name {
                 "put" => {
                     let p = self.key_arg(m, arg(0)?, span)?;
@@ -468,7 +497,7 @@ impl Objects {
                 "remove" => {
                     let p = self.key_arg(m, arg(0)?, span)?;
                     let found = self.find(d, p);
-                    let v = found.map(|(i, _)| value(i));
+                    let v = found.map(|(i, _)| self.apart(value(i), span)).transpose()?;
                     if let Some((i, slot)) = found {
                         self.remove_entry(d, i, slot, span)?;
                     }
@@ -483,9 +512,11 @@ impl Objects {
                 }
                 "size" => Value::Int(d.live as i64),
                 "isEmpty" => Value::Bool(d.live == 0),
-                "values" if d.used == d.live => self.copied(m, elem, d.vals, d.used, span)?,
+                "values" if d.used == d.live => {
+                    self.copied(m, elem, d.val, d.vals, d.used, span)?
+                }
                 "keys" if d.used == d.live && !matches!(key, Ty::Struct(_)) => {
-                    self.copied(m, key, d.keys, d.used, span)?
+                    self.copied(m, key, d.key, d.keys, d.used, span)?
                 }
                 "keys" | "values" => {
                     let pairs = self.pairs(d.r).unwrap_or_default();

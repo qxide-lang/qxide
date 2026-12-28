@@ -272,7 +272,9 @@ impl Objects {
             ("ofArray" | "ofList", Some(v)) => {
                 let (len, data) = match (self.array(v), self.list(v)) {
                     (Some((Kind::Ref, len, data)), _) => (len, data),
-                    (None, Some((_, len, data, held))) if held.kind == Kind::Ref => (len, data),
+                    (None, Some((_, len, data, held))) if held.cells.kind == Kind::Ref => {
+                        (len, data)
+                    }
                     _ => return Err(internal(span)),
                 };
                 // SAFETY: the elements of a live array or list of references.

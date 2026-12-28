@@ -6,8 +6,10 @@
 
 use std::fmt::Write;
 
+use super::super::ast::Ty;
 use super::super::edition_tests::run;
 use super::super::features::{self, HeapMode};
+use super::super::front;
 
 struct Rng(u64);
 
@@ -69,6 +71,7 @@ class Leaf extends Node { Box box; int bump(int k) { return super.bump(k) - this
 enum Tag { None, Num(int n), Pair(Vec v, Node n), Text(String s) }
 String cut(String s) { if s.length() > 24 { return s.substring(3, 11); } return s; }
 int at(int i, int n) { return (i & 2147483647) % n; }
+int longer(List<Vec> l, int k) { if l.size() < 24 { l.insert(0, vec(k)); } else { l.removeAt(0); } return k; }
 Vec vec(int i) { return new Vec(i, i * 0.25, \"v\" + i % 10); }
 Node node(int i) { if i % 3 == 0 { return new Leaf(i, vec(i), null, new List<Node>(), new Vec[4], new Box(vec(i + 1), (byte) i, null, vec(i + 2))); } return new Node(i, vec(i), null, new List<Node>(), new Vec[4]); }
 Box box(int i) { return new Box(vec(i), (byte) i, node(i), vec(i + 1)); }
@@ -336,7 +339,26 @@ impl Gen {
                 let (a, b) = (self.expr(T::Node, 1), self.expr(T::Node, 1));
                 format!("{a}.link({b});")
             }
-            12 => match self.rng.below(4) {
+            12 => match self.rng.below(9) {
+                // The list changes between finding the place and storing there.
+                8 => {
+                    let (i, k) = (int(self), int(self));
+                    format!("vl[at({i}, vl.size())].x = longer(vl, {k});")
+                }
+                4 => {
+                    let i = int(self);
+                    let to = self.pick(&["x += ", "x = ", "x ^= "]);
+                    format!("vl[at({i}, vl.size())].{to}{};", int(self))
+                }
+                5 => format!("vl[at({}, vl.size())].grow();", int(self)),
+                6 => {
+                    let (i, j) = (int(self), int(self));
+                    format!("if vl.size() < 24 {{ vl.insert(at({i}, vl.size()), vl[at({j}, vl.size())]); }}")
+                }
+                7 => format!(
+                    "if vl.size() > 2 {{ match vl.pop() {{ Some(p) => {{ {} = p; }} None => {{ }} }} }}",
+                    self.var(T::Vec)
+                ),
                 0 => format!(
                     "ns.add({}); if ns.size() > 20 {{ ns.removeAt(3); }}",
                     self.expr(T::Node, 2)
@@ -482,12 +504,27 @@ fn a_few_random_programs_agree() {
 fn random_programs_agree() {
     let first = setting("QXIDE_STRESS_SEED", 0);
     let cases = setting("QXIDE_STRESS_CASES", 100);
-    let mut failed = 0;
+    let (mut failed, mut listed) = (0, 0);
     for seed in first..first + cases {
         failed += usize::from(agree(seed).contains("error"));
+        listed += usize::from(lists_hold_structs(seed));
     }
     println!(
-        "seeds {first} to {}: {failed} stopped with an error",
+        "seeds {first} to {}: {failed} stopped with an error, {listed} with structs in lists",
         first + cases - 1
     );
+}
+
+// Whether the lists and maps of the program hold `Vec` in place.
+fn lists_hold_structs(seed: u64) -> bool {
+    let p = features::with_edition(true, || front(&program(seed)));
+    let ids = super::places::in_lists(&super::build(&p.unwrap()));
+    ids.iter()
+        .any(|id| Ty::Struct(*id) == Ty::struct_named("Vec"))
+}
+
+#[test]
+fn random_programs_keep_structs_in_lists_and_out_of_them() {
+    let held = (0..40).filter(|s| lists_hold_structs(*s)).count();
+    assert!((8..=36).contains(&held), "{held} of 40");
 }

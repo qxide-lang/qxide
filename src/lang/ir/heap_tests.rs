@@ -2,6 +2,7 @@
 // the reference counted values of the `ast` engine, however often the heap collects. The other
 // unit tests run this way too with `QXIDE_TEST_HEAP=off`, `always` or `busy`.
 
+use super::super::ast::Ty;
 use super::super::edition_tests::run;
 use super::super::engine::{self, Engine};
 use super::super::features::{self, HeapMode};
@@ -684,6 +685,125 @@ void main() {
     println(\"{} {} {}\", sum, at.s, at.id);
 }",
         "s4992 4992",
+    );
+}
+
+// Whether the lists and maps of `P` in `src` hold the structs themselves.
+fn in_place(src: &str) -> bool {
+    let m = features::with_edition(true, || super::build(&front(src).unwrap()));
+    let ids = super::places::in_lists(&m);
+    ids.iter()
+        .any(|id| Ty::Struct(*id) == Ty::struct_named("P"))
+}
+
+// `flat_modes` of a program that prints exactly `lines`.
+fn flat_lines(src: &str, lines: &str) {
+    flat_modes(src, &format!("\"{}\"", lines.replace('\n', "\\n")));
+}
+
+#[test]
+fn structs_in_lists_and_maps_are_values() {
+    let src = "struct In { byte b; String s; }
+struct P { int n; In in1; void up() { this.n += 1; } }
+P mk(int i) { return new P(i, new In((byte) i, \"s\" + i)); }
+void show(P p) { println(\"{} {} {}\", p.n, p.in1.b, p.in1.s); }
+void main() {
+    List<P> l = new List<P>();
+    for i in 0..5 { l.add(mk(i)); }
+    P first = l[0]; l[0].n = 50; l[0].in1.s += \"!\"; l[0].up(); show(first); show(l.get(0));
+    l.set(1, l[0]); l[0].n = 60; show(l[1]); l.add(l[1]); l[1].n = 61; show(l[5]);
+    P t = l[2]; l.set(2, l[3]); l.set(3, t); show(l[2]); show(l[3]);
+    l.insert(1, l[4]); l[1].n = 70; show(l[1]); show(l[5]); P gone = l.removeAt(1); l[1].n = 71; show(gone);
+    match l.pop() { Some(p) => { show(p); } None => { println(\"none\"); } } println(\"{}\", l.size());
+    P[] all = l.toArray(); all[0].n = -1; show(l[0]); int sum = 0; for p in l { sum += p.n; } println(\"sum {}\", sum);
+    Map<int, P> m = new Map<int, P>(); P none = mk(9);
+    for i in 0..12 { m.put(i, mk(i * 10)); } m.put(3, l[0]); l[0].n = 5; show(m.getOrDefault(3, none));
+    P got = m.getOrDefault(4, none); got.n += 1; show(m.getOrDefault(4, none)); m.put(4, got); got.n = 0; show(m.getOrDefault(4, none));
+    P miss = m.getOrDefault(99, none); miss.n = 1; show(none);
+    for i in 0..9 { m.remove(i); } show(m.getOrDefault(10, none)); println(\"{} {}\", m.size(), m.values()[2].in1.s);
+    l.clear(); l.add(none); show(l[0]);
+}";
+    // Worked out by hand.
+    flat_lines(
+        src,
+        "0 0 s0\n51 0 s0!\n51 0 s0!\n51 0 s0!\n3 3 s3\n2 2 s2\n70 4 s4\n4 4 s4\n70 4 s4\n51 0 s0!\n5\n60 0 s0!\nsum 140\n60 0 s0!\n40 40 s40\n41 40 s40\n9 9 s9\n100 100 s100\n3 s110\n9 9 s9\n",
+    );
+    assert!(in_place(src));
+}
+
+#[test]
+fn places_in_a_list_that_changes_keep_their_struct() {
+    let src = "struct P {
+    int x; int y;
+    void grow(List<P> xs) { for i in 0..50 { xs.add(new P(i, i)); } this.x += 100; }
+    void drop(List<P> xs) { xs.removeAt(0); this.x += 1000; }
+}
+int more(List<P> xs) { for i in 0..50 { xs.add(new P(i, i)); } return 5; }
+int less(List<P> xs) { xs.removeAt(0); return 6; }
+int swap(List<P> xs) { xs.set(0, new P(3, 3)); return 7; }
+void main() {
+    List<P> xs = new List<P>(); xs.add(new P(11, 2));
+    xs[0].grow(xs); println(\"{} {}\", xs[0].x, xs.size());
+    xs[0].y = more(xs); println(\"{} {}\", xs[0].y, xs.size());
+    xs[0].drop(xs); println(\"{} {}\", xs[0].x, xs[1].x);
+    xs[0].y = less(xs); println(\"{} {}\", xs[0].y, xs[1].y);
+    xs[0].y = swap(xs); println(\"{} {}\", xs[0].x, xs[0].y);
+}";
+    flat_lines(src, "111 51\n5 101\n0 1\n1 2\n3 3\n");
+    assert!(!in_place(src));
+}
+
+#[test]
+fn only_places_used_after_a_change_keep_structs_out_of_lists() {
+    let with = |body: &str| {
+        in_place(&format!(
+            "struct P {{ int x; int y; int sum() {{ return this.x + this.y; }} }}
+int more(List<P> l) {{ l.add(new P(1, 1)); return 1; }}
+P top(List<P> l) {{ return l[0]; }}
+void main() {{ List<P> l = new List<P>(); l.add(new P(1, 2)); Map<int, P> m = new Map<int, P>(); {body} }}"
+        ))
+    };
+    for body in [
+        "l[0].x = 4; more(l); l[0].x = 5;",
+        "P p = l[0]; more(l); p.x = 5; l.add(p);",
+        "for i in 0..9 { l[i].x += l[i].sum(); l.add(l[i]); }",
+        "P p = top(l); more(l); p.x += 1; m.put(1, l[0]);",
+        "int k = more(l); l[0].x = k; m.put(1, m.getOrDefault(2, l[0]));",
+        // The variable is a copy.
+        "for p in l { if p.x > 0 { l.add(new P(0, 0)); } println(\"{}\", p.y); }",
+    ] {
+        assert!(with(body), "{body}");
+    }
+    for body in [
+        "l[0].x = more(l);",
+        "l[0].x += l[0].y * more(l);",
+        "int k = l[0].x; l[0].y = k + more(l);",
+        "m.getOrDefault(1, l[0]); l[0].y = more(l);",
+    ] {
+        assert!(!with(body), "{body}");
+    }
+}
+
+#[test]
+fn what_leaves_a_struct_in_a_list_while_marking_stays() {
+    flat_modes(
+        "class N { int v; }
+struct S { int id; N a; String s; }
+S mk(int i) { return new S(i, new N(i), \"s\" + i); }
+int work(int k) { int n = 0; for i in 0..k { n += len(new int[60]); } return n; }
+void main() {
+    List<S> l = new List<S>(); Map<int, S> m = new Map<int, S>(); long sum = 0L;
+    for i in 0..3000 { l.add(mk(i)); m.put(i % 700, l[i]); }
+    for i in 0..3000 {
+        S old = l[i]; l.set(i, mk(-i)); work(3); sum += old.a.v + old.s.length();
+        if i % 40 == 0 { S out = l.removeAt(i / 2); l.insert(i / 3, out); sum += out.a.v; }
+        S was = m.getOrDefault(i % 700, old); m.put(i % 700, l[i]); work(2); sum += was.a.v * 3L + was.s.length();
+        if i % 90 == 0 { m.remove(i % 700); }
+    }
+    for s in l { sum += s.a.v * 7L + s.id; } for s in m.values() { sum += s.a.v + s.s.length(); }
+    l.clear(); println(\"end {}\", sum != 0L);
+}",
+        "end true",
     );
 }
 
