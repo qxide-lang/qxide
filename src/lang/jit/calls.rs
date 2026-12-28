@@ -174,10 +174,6 @@ impl Gen<'_, '_> {
         span: Span,
     ) -> Result<Vec<cl::Value>, String> {
         self.go_deeper(span);
-        let values = self.src.slots.len() + self.src.regs.len();
-        if values > stack::SMALL_FRAME || self.places.any || self.frame.is_some() {
-            self.stack_left(span);
-        }
         let deeper = self
             .b
             .ins()
@@ -203,18 +199,44 @@ impl Gen<'_, '_> {
             self.depth,
             max as i64 - i64::from(self.level),
         );
+        let fail = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.set_cold_block(fail);
+        self.b.ins().brif(deep, fail, &[], cont, &[]);
+        self.b.switch_to_block(fail);
+        if self.large_frame() {
+            let full = self.stack_full();
+            let d = Diagnostic::new(Code::RecursionLimit, span, msg::stack_full());
+            self.fail_if(full, d);
+        }
         let text = msg::recursion_limit(max);
-        self.fail_if(deep, Diagnostic::new(Code::RecursionLimit, span, text));
+        self.fail_here(Diagnostic::new(Code::RecursionLimit, span, text));
+        self.b.switch_to_block(cont);
     }
 
-    // The end of the stack, for a call that is not copied.
-    fn stack_left(&mut self, span: Span) {
+    // Whether so many frames of the function may not fit in what `stack` keeps for them.
+    fn large_frame(&self) -> bool {
+        let values = self.src.slots.len() + self.src.regs.len();
+        values > stack::SMALL_FRAME || self.places.any || self.frame.is_some()
+    }
+
+    fn stack_full(&mut self) -> cl::Value {
         let sp = self.b.ins().get_stack_pointer(types::I64);
         let flags = MemFlagsData::trusted();
         let floor = self.b.ins().load(types::I64, flags, self.ctx, FLOOR);
-        let full = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, floor);
-        let d = Diagnostic::new(Code::RecursionLimit, span, msg::stack_full());
-        self.fail_if(full, d);
+        self.b.ins().icmp(IntCC::UnsignedLessThan, sp, floor)
+    }
+
+    // Where the function begins: if the stack is used up, no call is allowed, as at the limit.
+    // One look is enough, since the frame does not grow.
+    pub(super) fn look_at_stack(&mut self) {
+        let calls = |i: &Inst| matches!(i, Inst::Call { .. } | Inst::CallDyn { .. });
+        let mut insts = self.src.blocks.iter().flat_map(|b| &b.insts);
+        if self.large_frame() && insts.any(calls) {
+            let full = self.stack_full();
+            let limit = self.b.ins().iconst(types::I64, i64::from(u32::MAX));
+            self.depth = self.b.ins().select(full, limit, self.depth);
+        }
     }
 
     // The end of a call with status `st`: back one level, then the error path or the result.

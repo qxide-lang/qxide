@@ -167,6 +167,7 @@ impl Gen<'_, '_> {
             self.write_var(self.slots[i], p);
             self.refresh(i as u32);
         }
+        self.look_at_stack();
         self.b.ins().jump(blocks[0], &[]);
         // How many copied calls deep each block begins.
         let mut levels = Vec::with_capacity(blocks.len());
