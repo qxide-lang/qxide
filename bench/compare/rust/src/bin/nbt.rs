@@ -1,4 +1,5 @@
 // Same algorithm as bench/classes/nbt.qx: trees of NBT-like tags built, copied and hashed.
+use qxide_compare as _;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;

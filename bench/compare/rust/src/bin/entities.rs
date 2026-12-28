@@ -1,4 +1,5 @@
 // Same algorithm as bench/compare/qx/entities.qx: entities behind one trait, ticked in a list.
+use qxide_compare as _;
 use std::hint::black_box;
 use std::time::Instant;
 

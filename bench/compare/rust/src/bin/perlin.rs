@@ -1,5 +1,6 @@
 // Same algorithm as bench/compare/qx/perlin.qx: `java.util.Random` and improved Perlin noise in
 // `f32` with `i32` hashes.
+use qxide_compare as _;
 use std::hint::black_box;
 use std::time::Instant;
 

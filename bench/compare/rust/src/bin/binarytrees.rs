@@ -1,4 +1,5 @@
 // Same algorithm as bench/compare/qx/binarytrees.qx: complete trees of boxed nodes.
+use qxide_compare as _;
 use std::hint::black_box;
 use std::time::Instant;
 

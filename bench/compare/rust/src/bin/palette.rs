@@ -1,4 +1,5 @@
 // Same algorithm as bench/compare/qx/palette.qx: palette-compressed chunk sections.
+use qxide_compare as _;
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::time::Instant;

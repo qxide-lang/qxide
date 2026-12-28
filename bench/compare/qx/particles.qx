@@ -1,0 +1,54 @@
+// Rust comparison, 2026 edition: particles that hold two `struct` values each, moved and bounced
+// in a box. particles_arrays.qx does the same with one `double[]` per number, to compare reading
+// and writing fields with plain arrays (same algorithm as rust/src/bin/particles.rs).
+// Usage: qxide run particles.qx --edition 2026 --engine jit --trusted -- STEPS
+import std.time;
+
+struct Vec3 {
+    double x;
+    double y;
+    double z;
+}
+
+struct Particle {
+    Vec3 pos;
+    Vec3 vel;
+}
+
+void step(Particle[] ps, double dt) {
+    int n = len(ps);
+    for i in 0..n {
+        ps[i].vel.y -= 9.8 * dt;
+        ps[i].pos.x += ps[i].vel.x * dt;
+        ps[i].pos.y += ps[i].vel.y * dt;
+        ps[i].pos.z += ps[i].vel.z * dt;
+        if ps[i].pos.y < 0.0 {
+            ps[i].pos.y = -ps[i].pos.y;
+            ps[i].vel.y = -ps[i].vel.y;
+        }
+    }
+}
+
+double simulate(int steps) {
+    int n = 20000;
+    Particle[] ps = new Particle[n];
+    for i in 0..n {
+        ps[i] = new Particle(new Vec3(i * 0.5, 10.0 + i % 7, i * 0.25), new Vec3(1.0, i % 5 * 0.5, -1.0));
+    }
+    for s in 0..steps {
+        step(ps, 0.001);
+    }
+    double sum = 0.0;
+    for i in 0..n {
+        sum += ps[i].pos.x + ps[i].pos.y + ps[i].pos.z;
+    }
+    return sum;
+}
+
+void main(String[] args) {
+    int steps = args[0].parseInt();
+    long t0 = time.monotonicMillis();
+    double sum = simulate(steps);
+    long t1 = time.monotonicMillis();
+    println("result={} ms={}", sum, t1 - t0);
+}

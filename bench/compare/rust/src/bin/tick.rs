@@ -1,5 +1,6 @@
 // Same algorithm as bench/classes/tick.qx: a level of entities that point at each other. A target
 // that was replaced stays alive, so entities are shared.
+use qxide_compare as _;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;

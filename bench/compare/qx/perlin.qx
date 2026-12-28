@@ -5,7 +5,7 @@
 // Usage: qxide run perlin.qx --edition 2026 --engine jit --trusted -- N
 import std.time;
 
-struct JavaRandom {
+class JavaRandom {
     long seed;
 
     int next(int bits) {

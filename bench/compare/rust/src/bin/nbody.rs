@@ -1,4 +1,5 @@
 // Same algorithm as bench/compare/qx/nbody.qx: five planets, `STEPS` steps of 0.01, energy.
+use qxide_compare as _;
 use std::hint::black_box;
 use std::time::Instant;
 

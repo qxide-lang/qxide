@@ -1,4 +1,5 @@
 // Same algorithm as bench/compare/qx/noise.qx: four octaves of 3-D value noise.
+use qxide_compare as _;
 use std::hint::black_box;
 use std::time::Instant;
 

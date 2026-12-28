@@ -1,4 +1,5 @@
 // Same algorithm as bench/compare/qx/strings.qx: build words, join, split, count in a map.
+use qxide_compare as _;
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::time::Instant;

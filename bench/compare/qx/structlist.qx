@@ -1,0 +1,54 @@
+// Rust comparison, 2026 edition: `struct` values in a `List` and a `Map`, as a game keeps block
+// positions to update (same algorithm as rust/src/bin/structlist.rs).
+// Usage: qxide run structlist.qx --edition 2026 --engine jit --trusted -- ROUNDS
+import std.time;
+
+struct Pos {
+    int x;
+    int y;
+    int z;
+}
+
+struct Cell {
+    Pos pos;
+    double heat;
+    int age;
+}
+
+long run(int rounds) {
+    long sum = 0;
+    for r in 0..rounds {
+        List<Cell> cells = new List<Cell>();
+        for i in 0..2000 {
+            cells.add(new Cell(new Pos(i % 16, i / 256, i / 16 % 16), i * 0.5, r));
+        }
+        for i in 0..cells.size() {
+            Cell c = cells.get(i);
+            c.heat = c.heat * 0.5 + c.pos.y;
+            c.age += 1;
+            cells.set(i, c);
+        }
+        Map<int, Pos> found = new Map<int, Pos>();
+        for i in 0..cells.size() {
+            Cell c = cells.get(i);
+            if c.heat > 100.0 {
+                found.put(i % 512, c.pos);
+            }
+            sum += c.age + c.pos.x;
+        }
+        Pos none = new Pos(0, 0, 0);
+        for i in 0..512 {
+            Pos p = found.getOrDefault(i, none);
+            sum += p.x * 31 + p.y * 7 + p.z;
+        }
+    }
+    return sum;
+}
+
+void main(String[] args) {
+    int rounds = args[0].parseInt();
+    long t0 = time.monotonicMillis();
+    long sum = run(rounds);
+    long t1 = time.monotonicMillis();
+    println("result={} ms={}", sum, t1 - t0);
+}

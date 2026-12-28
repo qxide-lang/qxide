@@ -1581,6 +1581,13 @@ fn rust_comparison_programs_match_the_rust_results() {
         ("entities", "30", "732447.0490793317"),
         ("palette", "2", "6935328"),
     ];
+    let modern = [
+        ("perlin", "6", "-1835183285"),
+        ("nbody_struct", "200", "-0.16902690858133132"),
+        ("particles", "3", "150252555.82400456"),
+        ("particles_arrays", "3", "150252555.82400456"),
+        ("structlist", "2", "327008"),
+    ];
     let mut engines = vec!["ast", "ir"];
     if cfg!(feature = "jit") {
         engines.push("jit");
@@ -1589,6 +1596,12 @@ fn rust_comparison_programs_match_the_rust_results() {
     for (dir, flags, cases) in [
         ("qx", &[][..], &cases[..]),
         ("qx", &[][..], &more[..]),
+        ("qx", &["--edition", "2026"][..], &modern[..]),
+        (
+            "qx",
+            &["--edition", "2026", "--experimental", "flat"][..],
+            &modern[..],
+        ),
         (
             "qx-values",
             &["--experimental", "value-semantics"][..],
