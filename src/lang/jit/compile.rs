@@ -326,6 +326,7 @@ impl<'m> Jit<'m> {
             rt: std::ptr::null_mut(),
             marking: std::ptr::null(),
             sizes: std::ptr::null_mut(),
+            floor: m.floor() as u64,
         };
         (rt, ctx)
     }

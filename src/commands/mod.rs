@@ -99,8 +99,12 @@ pub(crate) fn parse_value(flag: &str, value: Option<&String>) -> Result<String, 
 pub(crate) fn on_lang_stack<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    let worker = std::thread::Builder::new().stack_size(LANG_STACK).spawn(f);
-    worker.ok()?.join().ok()
+    let worker = std::thread::Builder::new().stack_size(LANG_STACK);
+    let run = move || {
+        lang::stack::own(LANG_STACK);
+        f()
+    };
+    worker.spawn(run).ok()?.join().ok()
 }
 
 pub(crate) fn read_source(path: &str) -> Result<String, ExitCode> {

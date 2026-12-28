@@ -1530,3 +1530,7 @@ pub fn help_generic_override() -> String {
     "a method with type parameters cannot replace another or be replaced; give it a name of its own"
         .into()
 }
+
+pub fn stack_full() -> String {
+    "the calls in progress use up the stack".into()
+}

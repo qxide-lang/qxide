@@ -97,7 +97,7 @@ Covers the parser, checker, linker, interpreter, and simulators across stack ove
 
 - **Stack overflow and nesting:**
   - Parser enforces `MAX_DEPTH = 128` across parenthesized expressions, unary chains, binary chains, blocks, and `else-if` chains, returning error `Q0106` (`src/lang/parser.rs`).
-  - Interpreter enforces `MAX_CALL_DEPTH = 200`, returning a recursion-limit diagnostic (`src/lang/interp.rs`).
+  - Every engine enforces a call depth and returns a recursion-limit diagnostic (`Q0405`). On threads that register the size of their stack, as those of the CLI do, the limit is `MAX_CALL_DEPTH = 10_000`, and a call that would begin in the last 32 MiB of the stack is refused as well. Native functions with small frames skip that look, since 10,000 of them fit in those 32 MiB. On all other threads and in WebAssembly the limit is 200 (`src/lang/stack.rs`, `src/lang/machine.rs`).
   - CLI executes language work on a dedicated thread with a `64 MiB` stack (`LANG_STACK` in `src/main.rs`).
   - WebAssembly build configures a `16 MiB` shadow stack (`crates/qxide-wasm/build.rs`).
 - **Memory blow-up and simulator limits:**

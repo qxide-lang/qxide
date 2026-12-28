@@ -13,9 +13,10 @@ use super::diag::{Code, Diagnostic, Span};
 use super::interp::{piece_bytes, BitsFmt, Elaborated, OpCounts, OutPiece, Usage, Value};
 use super::record::Layouts;
 use super::stdlib::{Host, HostValue, StdError, StdErrorKind};
-use super::{msg, Limits};
+use super::{msg, stack, Limits};
 
-pub const MAX_CALL_DEPTH: usize = 200;
+// On a thread whose stack is known to have room (`stack::max_depth`).
+pub const MAX_CALL_DEPTH: usize = 10_000;
 // Caps allocations so a huge `qreg(n)` fails with a diagnostic instead of aborting on OOM.
 pub const MAX_QUBITS: usize = 1 << 20;
 // How often (in budget steps) elaboration asks the host whether the call was cancelled.
@@ -246,6 +247,9 @@ pub struct Machine<'h> {
     output: Vec<OutPiece>,
     measured: Vec<qxide::Bit>,
     depth: usize,
+    // `stack::max_depth` and `stack::floor` of the thread.
+    max_depth: usize,
+    floor: usize,
     // Mirrors Circuit's slot reuse: `measure` frees a slot, the next `qubit()` takes it.
     slots: usize,
     free_slots: usize,
@@ -280,6 +284,8 @@ impl<'h> Machine<'h> {
             output: Vec::new(),
             measured: Vec::new(),
             depth: 0,
+            max_depth: stack::max_depth(),
+            floor: stack::floor(),
             slots: 0,
             free_slots: 0,
             limits: *limits,
@@ -358,7 +364,13 @@ impl<'h> Machine<'h> {
         self.next_poll = next_poll;
     }
 
-    /// Calls in progress, for native code that checks `MAX_CALL_DEPTH` itself.
+    /// The lowest address at which a call may begin, for native code.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn floor(&self) -> usize {
+        self.floor
+    }
+
+    /// Calls in progress, for native code that checks the limit itself.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub fn depth(&self) -> usize {
         self.depth
@@ -594,15 +606,15 @@ impl<'h> Machine<'h> {
         Ok(())
     }
 
-    /// Starts a call: one step, then the call-depth limit (`Q0405`).
+    /// Starts a call: one step, then the call-depth limit and the end of the stack (`Q0405`).
     pub fn enter_call(&mut self, at: Span) -> R<()> {
         self.charge(1, at)?;
-        if self.depth >= MAX_CALL_DEPTH {
-            return Err(Diagnostic::new(
-                Code::RecursionLimit,
-                at,
-                msg::recursion_limit(MAX_CALL_DEPTH),
-            ));
+        if self.depth >= self.max_depth {
+            let text = msg::recursion_limit(self.max_depth);
+            return Err(Diagnostic::new(Code::RecursionLimit, at, text));
+        }
+        if stack::here() < self.floor {
+            return Err(Diagnostic::new(Code::RecursionLimit, at, msg::stack_full()));
         }
         self.depth += 1;
         Ok(())

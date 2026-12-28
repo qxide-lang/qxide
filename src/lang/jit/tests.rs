@@ -462,6 +462,30 @@ fn deepest_recursion_of_the_widest_compiled_function_fits_the_stack() {
     assert_eq!(want, got);
 }
 
+// Where the calls may go 10,000 deep: a function with a large frame stops with an error before
+// the stack ends, and the largest that does not look at the stack fits in what is kept for it.
+#[test]
+fn native_code_stays_on_the_stack_ten_thousand_calls_deep() {
+    let own = |bytes: usize, src: String, engine: Engine| {
+        on_stack(bytes, move || {
+            stack::own(bytes);
+            outputs(engine, &src, Limits::CLI)
+        })
+    };
+    let wide = own(40 << 20, wide_recursion(400, 9_990), Engine::Jit);
+    assert!(wide.0.contains("use up the stack"), "{}", wide.0);
+
+    let size = |n: usize| {
+        let m = module(&wide_recursion(n, 1));
+        m.funcs[0].slots.len() + m.funcs[0].regs.len()
+    };
+    let n = (1..100).take_while(|n| size(*n) <= stack::SMALL_FRAME);
+    let src = wide_recursion(n.last().unwrap(), 9_990);
+    let want = own(super::super::STACK_SIZE, src.clone(), Engine::Ir);
+    assert!(want.0.starts_with("ok\n"), "{}", want.0);
+    assert_eq!(own(33 << 20, src, Engine::Jit), want);
+}
+
 // Outside tests, short functions are interpreted until their 16th call; loops and direct
 // recursion compile on the first call.
 #[test]

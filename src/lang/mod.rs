@@ -43,6 +43,9 @@ mod parser;
 mod pure;
 mod record;
 pub mod repl;
+pub mod stack;
+#[cfg(test)]
+mod stack_tests;
 pub mod stdlib;
 // Used by the desktop runtime for Qxide Studio (`std.qxide`).
 #[allow(dead_code)]
@@ -105,8 +108,10 @@ pub use link::{PackageRoot, Project, ReadFn};
 #[allow(unused_imports)]
 pub use diag::printable;
 
-// Stack for threads that run the interpreter. The deepest legal program nests 128 syntax levels
-// in each of 200 calls, except that `if` on a `Bit` nests at most `max_cond_depth` (64) deep
+// Stack for threads that run the interpreter. A thread that passes it to `stack::own` runs calls
+// 10,000 deep, or stops with an error before the stack ends: about 22 KiB for each call, which
+// was enough for a function with eight nested levels on every engine. On other threads the deepest legal
+// program nests 128 syntax levels in each of 200 calls, except that `if` on a `Bit` nests at most `max_cond_depth` (64) deep
 // across all calls; such programs need at most ~100 MiB in an unoptimized build and ~45 MiB
 // optimized (measured 2026-11-21 before the `Bit` limit, so an upper bound).
 pub const STACK_SIZE: usize = 256 << 20;

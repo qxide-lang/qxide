@@ -158,6 +158,7 @@ pub(crate) fn lang_command(cmd: &str, args: &[String]) -> ExitCode {
     let worker = std::thread::Builder::new()
         .stack_size(LANG_STACK)
         .spawn(move || {
+            lang::stack::own(LANG_STACK);
             lang::set_engine(engine);
             let limits = if trusted {
                 lang::Limits::TRUSTED

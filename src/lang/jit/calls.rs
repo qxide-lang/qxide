@@ -174,6 +174,9 @@ impl Gen<'_, '_> {
         span: Span,
     ) -> Result<Vec<cl::Value>, String> {
         self.go_deeper(span);
+        if self.src.slots.len() + self.src.regs.len() > stack::SMALL_FRAME {
+            self.stack_left(span);
+        }
         let deeper = self
             .b
             .ins()
@@ -192,19 +195,25 @@ impl Gen<'_, '_> {
     // The step and the depth limit of a call.
     pub(super) fn go_deeper(&mut self, span: Span) {
         self.charge(1, vec![(1, span)]);
+        // Native code runs on the thread that made it.
+        let max = stack::max_depth();
         let deep = self.b.ins().icmp_imm_s(
             IntCC::UnsignedGreaterThanOrEqual,
             self.depth,
-            MAX_CALL_DEPTH as i64 - i64::from(self.level),
+            max as i64 - i64::from(self.level),
         );
-        self.fail_if(
-            deep,
-            Diagnostic::new(
-                Code::RecursionLimit,
-                span,
-                msg::recursion_limit(MAX_CALL_DEPTH),
-            ),
-        );
+        let text = msg::recursion_limit(max);
+        self.fail_if(deep, Diagnostic::new(Code::RecursionLimit, span, text));
+    }
+
+    // The end of the stack, for a call that is not copied.
+    fn stack_left(&mut self, span: Span) {
+        let sp = self.b.ins().get_stack_pointer(types::I64);
+        let flags = MemFlagsData::trusted();
+        let floor = self.b.ins().load(types::I64, flags, self.ctx, FLOOR);
+        let full = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, floor);
+        let d = Diagnostic::new(Code::RecursionLimit, span, msg::stack_full());
+        self.fail_if(full, d);
     }
 
     // The end of a call with status `st`: back one level, then the error path or the result.

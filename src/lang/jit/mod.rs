@@ -25,9 +25,10 @@ use super::ir::exec::{heap_inst, Frame, Native, Traced};
 use super::ir::objects::Objects;
 use super::ir::ranges;
 use super::ir::{BlockId, Const, Func, FuncId, Inst, IrTy, Module, Reg, Term};
-use super::machine::{coerce, internal, Machine, MAX_CALL_DEPTH, R, STR_BYTE_STEPS};
+use super::machine::{coerce, internal, Machine, R, STR_BYTE_STEPS};
 use super::msg;
 use super::pure;
+use super::stack;
 use super::stdlib::HostValue;
 
 mod calls;
@@ -71,6 +72,8 @@ struct Ctx {
     // On the traced heap (`traced`), the two parts of its `View`.
     marking: *const u8,
     sizes: *mut u8,
+    // `Machine::floor`.
+    floor: u64,
 }
 
 const STEPS: i32 = 0;
@@ -80,8 +83,10 @@ const DEPTH: i32 = 24;
 const RET: i32 = 32;
 const MARKING: i32 = 48;
 const SIZES: i32 = 56;
+const FLOOR: i32 = 64;
 const _: () = assert!(
     std::mem::offset_of!(Ctx, marking) == MARKING as usize
+        && std::mem::offset_of!(Ctx, floor) == FLOOR as usize
         && std::mem::offset_of!(Ctx, sizes) == SIZES as usize
 );
 

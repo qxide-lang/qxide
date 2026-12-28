@@ -42,6 +42,7 @@ pub(crate) fn test_command(args: &[String]) -> ExitCode {
     let worker = std::thread::Builder::new()
         .stack_size(LANG_STACK)
         .spawn(move || {
+            lang::stack::own(LANG_STACK);
             lang::set_engine(engine);
             let (mut passed, mut failed) = (0usize, 0usize);
             let mut failures = String::new();
