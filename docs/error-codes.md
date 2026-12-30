@@ -2025,7 +2025,7 @@ void main() {
 
 ## Q0405: function call depth limit exceeded
 
-The runtime enforces a maximum function call depth of 200 and reports `Q0405` when nested calls go past that limit. This usually happens when a recursive function has no base case or never reaches one. Bounding the call depth stops runaway recursion from exhausting the stack and crashing execution.
+The runtime limits how deep function calls may nest and reports `Q0405` when a program goes past the limit: 10,000 calls on the command line, and 200 in the playground and in desktop apps. On the command line, calls that need a lot of stack space can report it before they reach 10,000. This usually happens when a recursive function has no base case or never reaches one. Bounding the call depth stops runaway recursion from exhausting the stack and crashing execution.
 
 Erroneous code example:
 
@@ -2039,7 +2039,7 @@ void main() {
 }
 ```
 
-To fix it, ensure every recursive function has a reachable base case that stops further calls before the depth reaches 200. In the corrected program, `count` returns `n` once `n >= 10`, terminating the recursion.
+To fix it, ensure every recursive function has a reachable base case that stops further calls before the depth reaches the limit. In the corrected program, `count` returns `n` once `n >= 10`, terminating the recursion.
 
 ```qx
 int count(int n) {
