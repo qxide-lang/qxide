@@ -1,5 +1,6 @@
 // The binding must print exactly what the `qxide` binary prints. These tests build the CLI once
-// and compare stdout, stderr and the exit code byte for byte.
+// and compare stdout, stderr and the exit code byte for byte. Only the call depth limit in the
+// message of Q0405 differs.
 
 use super::*;
 use std::path::{Path, PathBuf};
@@ -95,8 +96,11 @@ fn run_wasm(cmd: Command, path: &str, shots: u64, seed: u64) -> Outcome {
 }
 
 fn assert_same(cmd: Command, path: &str, shots: u64, seed: u64) -> Outcome {
-    let want = run_cli(cmd, path, shots, seed);
+    let mut want = run_cli(cmd, path, shots, seed);
     let got = run_wasm(cmd, path, shots, seed);
+    // Calls nest 200 deep in the playground and 10,000 deep on the command line.
+    let (cli, playground) = ("the limit of 10000\n", "the limit of 200\n");
+    want.stderr = want.stderr.replace(cli, playground);
     assert_eq!(got, want, "{cmd:?} {path} shots={shots} seed={seed}");
     got
 }

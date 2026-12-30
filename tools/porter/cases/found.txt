@@ -1,0 +1,149 @@
+=== List.of beside a set that has a null
+main:
+Set<Integer> s = new HashSet<>();
+System.out.println(s.add(null) + " " + s.containsAll(List.of(3, 8)) + " " + s.addAll(List.of(3, 8)) + " " + s.containsAll(List.of(3, 8)) + s);
+List<String> l = new ArrayList<>(List.of("a", "b"));
+l.add(null);
+System.out.println(l + " " + l.equals(List.of("a", "b")) + " " + l.containsAll(Set.of("a")));
+---
+true false true true[null, 3, 8]
+[a, b, null] false true
+=== the object of a compound assignment is computed once
+static class Cell {
+    long w = 7; char c = 'a'; String s = "x"; Integer n = 1;
+    Cell same() { System.out.print("same "); return this; }
+}
+main:
+Cell cell = new Cell();
+cell.same().w %= 2.5;
+cell.same().c++;
+cell.same().c += 1;
+cell.same().n++;
+System.out.println(cell.same().s += 1);
+System.out.println((cell.same().w += 3) + " " + ++cell.same().w + " " + cell.same().w--);
+System.out.println(cell.w + " " + cell.c + " " + cell.n + " " + cell.s);
+---
+same same same same same x1
+same same same 5 6 6
+5 c 2 x1
+=== constants that become smaller types
+static String kind(short s) { return "short " + s; }
+static String kind(int i) { return "int " + i; }
+static String kind(char c) { return "char " + c; }
+main:
+boolean yes = args.length == 0;
+System.out.println(kind(yes ? (byte) 200 : 7) + ", " + kind(yes ? 'x' : 98) + ", " + kind(yes ? 98 : 'x') + ", " + kind(yes ? 'x' : 70000));
+byte b = yes ? '{' / ((byte) 5 | 1) : (byte) '\\';
+short e = yes ? (byte) 3 : (short) 300;
+System.out.println(kind(yes ? b : e));
+byte c = 10 + 5;
+short s = 'a';
+char d = 97 + 1;
+System.out.println(b + " " + c + " " + s + " " + d);
+---
+short -56, char x, char b, int 120
+short 24
+24 15 97 b
+=== a break inside a case that goes on to the next
+static int pick(int v) {
+    return switch (v) {
+        case 1: System.out.print("one ");
+        case 2: if (v == 2) yield 20; System.out.print("on ");
+        case 3: yield 30;
+        default: yield 40;
+    };
+}
+main:
+for (int i = 0; i < 4; i++) {
+    switch (i) {
+        default:
+            if (i > 2) break;
+            System.out.print("default " + i + ", ");
+        case 1:
+            System.out.print("one " + i + ", ");
+    }
+}
+System.out.println(".");
+for (int i = 0; i < 5; i++) System.out.print(pick(i) + " ");
+System.out.println(".");
+---
+default 0, one 0, one 1, default 2, one 2, .
+40 one on 30 20 30 40 .
+=== the same jump from two depths
+main:
+out:
+for (int a = 0; a < 5; a++) {
+    for (int b = 0; b < 3; b++) {
+        if (a == 1) continue out;
+        for (int c = 0; c < 3; c++) {
+            if (b + c == 4) continue out;
+            if (a == 3) break out;
+        }
+        if (a == 2) continue out;
+        System.out.print(a + "" + b + " ");
+    }
+}
+System.out.println("end");
+---
+00 01 end
+=== types that look alike in Qxide
+main:
+List<Character> cs = new ArrayList<>(List.of('a', 'b'));
+List<Integer> is = new ArrayList<>(List.of(97, 98));
+int sum = 0;
+for (char c : cs) sum += c - 'a';
+System.out.println(is + " " + cs + " " + sum);
+Map<Integer, String> m = new LinkedHashMap<>();
+m.put(97, "x"); m.put(98, "y");
+System.out.println(is.hashCode() + " " + m.keySet().hashCode() + " " + m.keySet().equals(new HashSet<>(is)));
+Map<List<Character>, Integer> byList = new HashMap<>();
+byList.put(cs, 1);
+System.out.println(byList);
+---
+[97, 98] [a, b] 1
+4066 195 true
+{[a, b]=1}
+=== a list or null
+static List<Integer> maybe(boolean yes) { return yes ? List.of(1, 2) : null; }
+main:
+Map<Long, List<Integer>> m = new HashMap<>();
+System.out.println(m.compute(5L, (k, old) -> old == null ? List.of(2, 3) : null) + " " + maybe(true) + " " + maybe(false));
+System.out.println(m.compute(5L, (k, old) -> old == null ? List.of(2, 3) : null) + " " + m);
+---
+[2, 3] [1, 2] null
+null {}
+=== an object that holds itself
+static class Ring { Ring next = this; int v = 4; }
+main:
+Ring r = new Ring();
+System.out.println(r.next.next.v + " " + (r.next == r));
+---
+4 true
+=== a field that is used before a constructor sets it
+static class Part { int v = 3; }
+static class Whole {
+    Part part; Integer size;
+    int copy = log("copy", part == null ? 7 : part.v);
+    int bad = log("bad", part.v);
+    Whole() { part = new Part(); size = 1; }
+}
+static int log(String s, int v) { System.out.println(s + " " + v); return v; }
+main:
+System.out.println(new Whole().bad);
+---
+copy 7
+!stops
+=== a switch as an argument
+static String type(int i) { return "int " + i; }
+static String type(double d) { return "double " + d; }
+main:
+int v = args.length + 1;
+System.out.println(Math.abs(switch (v) { case 0 -> 100.0f; case 1, 3 -> -0.5f; default -> 0.5f; }));
+System.out.println(type(switch (v) { case 1 -> 2; default -> 2.5; }) + " " + type(switch (v) { case 1 -> 2; default -> 'c'; }));
+double wide = switch (v) { case 1 -> 16777217; default -> 1.5f; };
+double narrow = v == 1 ? 16777217 : 1.5f;
+System.out.println(wide + " " + narrow);
+---
+0.5
+double 2.0 int 2
+1.6777217E7 1.6777216E7

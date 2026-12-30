@@ -34,7 +34,7 @@ fn errors(src: &str) -> Vec<(&'static str, usize, usize)> {
     }
 }
 
-fn codes(src: &str) -> Vec<&'static str> {
+pub(super) fn codes(src: &str) -> Vec<&'static str> {
     errors(src).into_iter().map(|e| e.0).collect()
 }
 
@@ -51,14 +51,14 @@ fn runtime_error(src: &str) -> (&'static str, usize, usize) {
     }
 }
 
-fn run_ok(src: &str, shots: u64) -> String {
+pub(super) fn run_ok(src: &str, shots: u64) -> String {
     match run("t.qx", src, shots, 0) {
         Ok(s) => s,
         Err(Failure(d)) => panic!("run failed:\n{d}"),
     }
 }
 
-fn main_body(body: &str) -> String {
+pub(super) fn main_body(body: &str) -> String {
     format!("void main() {{\n{body}\n}}\n")
 }
 
@@ -1621,10 +1621,7 @@ fn array_errors() {
     assert_eq!(m("    boolean[] a = {true};\n    a[0] += 1;"), ["Q0204"]);
     // Arrays are not printable and have no `==`.
     assert_eq!(m("    int[] a = {1};\n    println(\"{}\", a);"), ["Q0212"]);
-    assert_eq!(
-        m("    int[] a = {1};\n    boolean b = a == a;"),
-        ["Q0204", "Q0204"]
-    );
+    assert_eq!(m("    int[] a = {1};\n    boolean b = a == a;"), ["Q0204"]);
     // Element stores may not run inside an `if` on a measured bit, directly or via a call.
     assert_eq!(
         m("    int[] a = {1};\n    Qubit q = qubit();\n    Bit b = measure(q);\n    if b {\n        a[0] = 2;\n    }"),
@@ -1958,7 +1955,7 @@ void main() {{
     assert_eq!(p("    E f = E.B(1);"), ["Q0203"]);
     assert_eq!(p("    E f = E.B(1.5, \"s\");"), ["Q0204"]);
     assert_eq!(p("    E f = E.C;"), ["Q0229"]);
-    assert_eq!(p("    boolean same = e == E.A;"), ["Q0204", "Q0204"]);
+    assert_eq!(p("    boolean same = e == E.A;"), ["Q0204"]);
     assert_eq!(p("    println(\"{}\", e);"), ["Q0212"]);
     assert_eq!(p("    var f = e;\n    E g = f;"), Vec::<&str>::new());
     // Exhaustiveness.
@@ -2913,4 +2910,53 @@ fn smallest_int_literal_follows_a_unary_minus() {
         format("t.qx", "void main() { int b = -9223372036854775808; }\n").unwrap(),
         "void main() {\n    int b = -9223372036854775808;\n}\n"
     );
+}
+
+// These gates once had no name, and the error spelled them out with older gates. The code people
+// copied from it must still mean the same gate: undoing the gate after it restores any state.
+#[test]
+fn gates_match_the_code_that_used_to_replace_them() {
+    for (call, body) in [
+        ("y(a);", "z(a); x(a);"),
+        ("cz(a, b);", "h(b); cx(a, b); h(b);"),
+        ("swap(a, b);", "cx(a, b); cx(b, a); cx(a, b);"),
+        (
+            "cp(a, b, t);",
+            "rz(a, t / 2.0); rz(b, t / 2.0); cx(a, b); rz(b, -t / 2.0); cx(a, b);",
+        ),
+    ] {
+        let src = format!(
+            "void prepare(Qubit a, Qubit b) {{ ry(a, 1.1); rx(b, 0.7); cx(a, b); ry(b, 0.4); s(a); }}
+void main() {{ double t = 0.5; Qubit a = qubit(); Qubit b = qubit(); prepare(a, b); {body}
+    adjoint {call} adjoint prepare(a, b); println(\"{{}}{{}}\", measure(a), measure(b)); }}"
+        );
+        for seed in 0..40 {
+            assert_eq!(
+                super::run("t.qx", &src, 1, seed).unwrap_or_else(|e| panic!("{}", e.0)),
+                "00\n",
+                "{call}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gate_names_of_other_languages_are_explained() {
+    for (name, args, gate) in [
+        ("cnot", "a, b", "cx"),
+        ("toffoli", "a, b, q", "ccx"),
+        ("H", "a", "h"),
+    ] {
+        let program = |name: &str| {
+            format!(
+                "void main() {{ Qubit q = qubit(); Qubit a = qubit(); Qubit b = qubit();
+    {name}({args}); discard(q); discard(a); discard(b); }}"
+            )
+        };
+        let failed = super::check_input(&super::Input::file("t.qx", &program(name))).unwrap_err();
+        let help = super::msg::help_missing_gate(name).unwrap();
+        assert!(failed.0.contains(&help), "{}", failed.0);
+        assert!(help.contains(&format!("`{gate}`")), "{help}");
+        super::check_input(&super::Input::file("t.qx", &program(gate))).unwrap();
+    }
 }

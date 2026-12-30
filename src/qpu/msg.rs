@@ -221,6 +221,10 @@ pub fn unsupported_instruction(device: &str, name: &str) -> String {
     )
 }
 
+pub fn unsupported_in_branch(what: &str) -> String {
+    format!("IBM devices cannot run {what} inside an `if` on a measured bit; nothing was submitted")
+}
+
 pub fn device_too_small(device: &str, need: usize, have: usize) -> String {
     format!(
         "program needs {need} qubits, but `{device}` has only {have}",

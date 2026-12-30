@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use qxide::{Bit, Circuit};
+use qxide::{Bit, Circuit, StandardGate};
 
 use super::ast::*;
 use super::diag::{Code, Diagnostic, Span};
@@ -88,27 +88,52 @@ pub struct Usage {
 }
 
 // Registers share their storage, so reading a variable or indexing `r[i]` copies no qubit list (B-09).
+//
+// `repr(u8)` fixes the layout (the tag byte, then the payload at its alignment), which native code
+// relies on to read values in place (src/lang/jit/layout.rs). The size is part of the step budget
+// (`array::elem_bytes`), so it must not change.
 #[derive(Debug, Clone)]
+#[repr(u8)]
 pub enum Value {
-    Int(i64),
-    Double(f64),
-    Bool(bool),
+    Int(i64) = value_tag::INT,
+    Double(f64) = value_tag::DOUBLE,
+    Bool(bool) = value_tag::BOOL,
     Str(Rc<str>),
     Bit(Bit),
     Bits(Rc<[Bit]>),
-    ShotView(Rc<[Bit]>, BitsFmt),
+    ShotView(BitsFmt, Rc<[Bit]>),
     Qubit(usize),
     QReg(Rc<[usize]>),
     // Shared and mutable, like a Java array reference (src/lang/array.rs).
-    Array(super::array::ArrayRef),
+    Array(super::array::ArrayRef) = value_tag::ARRAY,
     // Shared and mutable, like a Java object reference (src/lang/record.rs).
-    Struct(Rc<super::record::StructVal>),
+    Struct(Rc<super::record::StructVal>) = value_tag::STRUCT,
     // `List`, `Map` and `Random`: shared references (src/lang/native.rs).
-    Native(Rc<super::native::NativeVal>),
+    Native(Rc<super::native::NativeVal>) = value_tag::NATIVE,
     // Immutable: a variant tag and its payload (src/lang/record.rs).
-    Enum(Rc<super::record::EnumVal>),
-    Unit,
+    Enum(Rc<super::record::EnumVal>) = value_tag::ENUM,
+    Unit = value_tag::UNIT,
+    // An object of the traced heap (src/lang/heap), only in the frames of the `ir` engine.
+    Obj(super::heap::Ref) = value_tag::OBJ,
+    // A value struct inside an array of that heap, only there too.
+    Part(super::heap::Part),
 }
+
+/// The tag bytes native code compares with.
+pub mod value_tag {
+    pub const INT: u8 = 0;
+    pub const DOUBLE: u8 = 1;
+    pub const BOOL: u8 = 2;
+    pub const ARRAY: u8 = 32;
+    pub const STRUCT: u8 = 33;
+    pub const NATIVE: u8 = 34;
+    pub const ENUM: u8 = 35;
+    pub const UNIT: u8 = 36;
+    pub const OBJ: u8 = 37;
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Value>() == 24);
 
 enum Flow {
     Next,
@@ -205,16 +230,16 @@ pub fn elaborate_call(
     } else {
         args
     };
-    let ret = it.call_fn(&mut c, f, args, f.name.span)?;
+    let ret = it
+        .call_fn(&mut c, f, args, f.name.span)
+        .map_err(|d| it.m.stopped(d))?;
     Ok((it.m.finish(c), ret))
 }
 
 /// Method functions by (receiver type, method name): a method's first parameter is `this`.
 pub fn method_table(p: &Program) -> HashMap<(Ty, &str), &FnDecl> {
-    p.fns
-        .iter()
-        .filter_map(|f| Some(((f.params.first()?.ty, f.method.as_deref()?), f)))
-        .collect()
+    let table = p.dispatch();
+    table.into_iter().map(|(k, i)| (k, &p.fns[i])).collect()
 }
 
 /// The run-time type of a struct or enum value, which picks the method an interface call runs.
@@ -295,14 +320,19 @@ impl<'p> Interp<'p, '_> {
                 end,
                 body,
             } => self.for_stmt(c, f, var, start, end, body),
+            Stmt::Checked(b) => self.block(c, f, b),
             Stmt::While { cond, body, span } => self.while_stmt(c, f, cond, body, *span),
             Stmt::SetIndex {
                 base,
                 index,
                 op,
                 value,
+                index_first,
                 span,
-            } => self.set_index(c, f, base, index, *op, value, *span),
+            } => {
+                let first = *index_first;
+                self.set_index(c, f, (base, index, first), *op, value, *span)
+            }
             Stmt::SetField {
                 base,
                 name,
@@ -486,6 +516,20 @@ impl<'p> Interp<'p, '_> {
             ExprKind::Try { expr, .. } => self.try_expr(c, f, expr, e.span),
             // `values::lower` removes `inout` markers; an argument is its place.
             ExprKind::Inout { expr } => self.expr(c, f, expr),
+            ExprKind::Lambda { .. } => Err(machine::internal(e.span)),
+            ExprKind::Null => Ok(Value::Unit),
+            // `mono` makes calls of these.
+            ExprKind::Copy { .. } => Err(machine::internal(e.span)),
+            ExprKind::Is { expr, ty, bind } => {
+                let v = self.expr(c, f, expr)?;
+                let yes = self.m.layouts().is(&v, *ty);
+                if let Some(p) = bind {
+                    let scanned = f.set(&p.name, if yes { v } else { Value::Unit });
+                    self.m.charge(scanned, p.span)?;
+                }
+                Ok(Value::Bool(yes))
+            }
+            ExprKind::NonNull { expr } => machine::non_null(self.expr(c, f, expr)?, e.span),
         }
     }
 
@@ -549,8 +593,15 @@ impl<'p> Interp<'p, '_> {
     ) -> R<Flow> {
         let v = self.expr(c, f, scrutinee)?;
         for arm in arms {
-            self.m.charge(1, arm.pat.span)?;
-            if !self.pat_matches(&v, &arm.pat)? {
+            let mut found = false;
+            for p in arm.pat.choices() {
+                self.m.charge(1, p.span)?;
+                if self.pat_matches(&v, p)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
                 continue;
             }
             f.scopes.push(Vec::new());
@@ -688,14 +739,18 @@ impl<'p> Interp<'p, '_> {
         &mut self,
         c: &mut Circuit,
         f: &mut Frame<'p>,
-        base: &'p Expr,
-        index: &'p Expr,
+        (base, index, index_first): (&'p Expr, &'p Expr, bool),
         op: Option<BinOp>,
         value: &'p Expr,
         span: Span,
     ) -> R<Flow> {
         let a = self.expr(c, f, base)?;
         let i = self.int(c, f, index)?;
+        // `a[i] op= v` reads `a[i]` before it evaluates `v` (JLS 15.26.2). `v` calls nothing that
+        // could change the element (`compound::lower`), so only the error of the read shows.
+        if let (true, Value::Array(a)) = (index_first, &a) {
+            machine::checked_index(i, a.borrow().len(), span)?;
+        }
         let v = self.expr(c, f, value)?;
         self.m.set_index(a, i, op, v, span)?;
         Ok(Flow::Next)
@@ -761,7 +816,7 @@ impl<'p> Interp<'p, '_> {
         span: Span,
     ) -> R<Value> {
         let v = self.expr(c, f, expr)?;
-        machine::cast(*ty, v, span)
+        self.m.cast(*ty, v, span)
     }
 
     fn unary(
@@ -793,6 +848,9 @@ impl<'p> Interp<'p, '_> {
             _ => {}
         }
         let r = self.expr(c, f, rhs)?;
+        if matches!(op, BinOp::Same | BinOp::NotSame) {
+            return Ok(machine::same(*op, &l, &r));
+        }
         if matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)) {
             return self.m.str_binary(*op, l, r, span);
         }
@@ -863,10 +921,14 @@ impl<'p> Interp<'p, '_> {
             "discard" => self.discard(c, f, &args[0], span),
             "len" => self.len(c, f, &args[0], span),
             "println" => self.println(c, f, args, span),
+            "#adjoint" | "#control" => self.modified(c, f, n, args, span),
             _ if super::check::ROTATIONS.contains(&n) => self.rotation(c, f, n, args, span),
             _ if super::check::ONE_QUBIT_OPS.contains(&n) => self.one_qubit(c, f, n, args, span),
             _ if n.starts_with("std.") => self.std_call(c, f, n, args, span),
-            _ => return Ok(None),
+            _ => match super::check::std_gate(n) {
+                Some(g) => self.std_gate(c, f, g, args, span),
+                None => return Ok(None),
+            },
         };
         v.map(Some)
     }
@@ -964,6 +1026,147 @@ impl<'p> Interp<'p, '_> {
         self.m.one_qubit(c, g, i, span)
     }
 
+    fn std_gate(
+        &mut self,
+        c: &mut Circuit,
+        f: &mut Frame<'p>,
+        g: StandardGate,
+        args: &'p [Expr],
+        span: Span,
+    ) -> R<Value> {
+        let (qubits, angles) = args.split_at(g.num_qubits());
+        let mut idx = Vec::with_capacity(qubits.len());
+        for q in qubits {
+            idx.push(self.place(c, f, q)?);
+        }
+        let mut vals = Vec::with_capacity(angles.len());
+        for a in angles {
+            vals.push((self.expr(c, f, a)?, a.span));
+        }
+        self.m.std_gate(c, g, &idx, &vals, span)
+    }
+
+    // `adjoint f(q)`, `control(c) f(q)`: the controls, then the call.
+    fn modified(
+        &mut self,
+        c: &mut Circuit,
+        f: &mut Frame<'p>,
+        n: &str,
+        args: &'p [Expr],
+        span: Span,
+    ) -> R<Value> {
+        let planned = self.plan_modified(c, f, n, args, span)?;
+        self.perform(c, planned)
+    }
+
+    fn plan_modified(
+        &mut self,
+        c: &mut Circuit,
+        f: &mut Frame<'p>,
+        n: &str,
+        args: &'p [Expr],
+        span: Span,
+    ) -> R<Planned<'p>> {
+        let (call, controls) = args.split_last().ok_or_else(|| internal(span))?;
+        let controls = self.args(c, f, controls)?;
+        Ok(Planned::Modified {
+            adjoint: n == "#adjoint",
+            controls,
+            call: Box::new(self.plan(c, f, call)?),
+            span,
+        })
+    }
+
+    // Evaluates the arguments of the call `e`. They run outside the inverted or controlled part.
+    fn plan(&mut self, c: &mut Circuit, f: &mut Frame<'p>, e: &'p Expr) -> R<Planned<'p>> {
+        self.m.charge(1, e.span)?;
+        let span = e.span;
+        let (name, args) = match &e.kind {
+            ExprKind::Call { name, args } => (name, args),
+            ExprKind::Method { recv, name, args } => {
+                let v = self.expr(c, f, recv)?;
+                let func = dyn_type(&v)
+                    .and_then(|t| self.methods.get(&(t, name.name.as_str())).copied())
+                    .ok_or_else(|| internal(span))?;
+                let mut vals = vec![v];
+                vals.extend(self.args(c, f, args)?);
+                return Ok(Planned::User { func, vals, span });
+            }
+            _ => return Err(internal(span)),
+        };
+        let n = name.name.as_str();
+        if matches!(n, "#adjoint" | "#control") {
+            return self.plan_modified(c, f, n, args, span);
+        }
+        let gate = super::check::std_gate(n).or_else(|| {
+            let old = super::check::BUILTINS.contains(&n);
+            StandardGate::from_name(n).filter(|_| old)
+        });
+        let Some(gate) = gate else {
+            let func = self.user_fn(name)?;
+            let vals = self.args(c, f, args)?;
+            return Ok(Planned::User { func, vals, span });
+        };
+        let (qubits, angles) = args.split_at(gate.num_qubits());
+        let mut idx = Vec::with_capacity(qubits.len());
+        for q in qubits {
+            idx.push(self.place(c, f, q)?);
+        }
+        let mut vals = Vec::with_capacity(angles.len());
+        for a in angles {
+            vals.push((self.expr(c, f, a)?, a.span));
+        }
+        Ok(Planned::Gate {
+            gate,
+            idx,
+            angles: vals,
+            span,
+        })
+    }
+
+    fn perform(&mut self, c: &mut Circuit, p: Planned<'p>) -> R<Value> {
+        match p {
+            Planned::User { func, vals, span } => self.call_user(c, func, vals, span),
+            Planned::Gate {
+                gate,
+                idx,
+                mut angles,
+                span,
+            } => match (gate.name(), &idx[..]) {
+                ("cx", &[a, b]) => self.m.cx(c, a, b, span),
+                ("ccx", &[a, b, t]) => self.m.ccx(c, [a, b, t], span),
+                (n, &[q]) => {
+                    if let Some(g) = Gate1::from_name(n) {
+                        return self.m.one_qubit(c, g, q, span);
+                    }
+                    match (Rot::from_name(n), angles.pop()) {
+                        (Some(rot), Some((v, at))) => self.m.rotation(c, rot, q, v, at, span),
+                        (_, last) => {
+                            angles.extend(last);
+                            self.m.std_gate(c, gate, &idx, &angles, span)
+                        }
+                    }
+                }
+                _ => self.m.std_gate(c, gate, &idx, &angles, span),
+            },
+            Planned::Modified {
+                adjoint,
+                controls,
+                call,
+                span,
+            } => {
+                let region = self.m.open_region(&controls, span)?;
+                let mut res = Ok(());
+                region.record(c, adjoint, |c| {
+                    let done = self.perform(c, *call);
+                    res = done.and_then(|_| self.m.charge_region(&region, span));
+                });
+                self.m.close_region(region);
+                res.map(|()| Value::Unit)
+            }
+        }
+    }
+
     // `std.fs.readString(p)`: evaluates the arguments and lets the host run the effect.
     fn std_call(
         &mut self,
@@ -987,6 +1190,27 @@ impl<'p> Interp<'p, '_> {
             _ => Err(internal(e.span)),
         }
     }
+}
+
+// A call under `adjoint` or `control` whose arguments are evaluated.
+enum Planned<'p> {
+    Gate {
+        gate: StandardGate,
+        idx: Vec<usize>,
+        angles: Vec<(Value, Span)>,
+        span: Span,
+    },
+    User {
+        func: &'p FnDecl,
+        vals: Vec<Value>,
+        span: Span,
+    },
+    Modified {
+        adjoint: bool,
+        controls: Vec<Value>,
+        call: Box<Planned<'p>>,
+        span: Span,
+    },
 }
 
 #[cfg(test)]

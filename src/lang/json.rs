@@ -6,6 +6,7 @@
 // `parse(stringify(v))` gives back `v`. Every engine runs this code through `Machine`, so results
 // and step charges agree everywhere.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -15,6 +16,7 @@ use super::interp::Value;
 use super::machine::{checked_index, internal, Machine, R, STR_BYTE_STEPS};
 use super::msg;
 use super::native::{self, NativeVal, Obj};
+use super::pure::Arg;
 
 /// Deepest nesting of arrays and objects a `Json` value may have.
 pub const MAX_DEPTH: usize = 256;
@@ -40,26 +42,245 @@ pub struct JsonNode {
 impl std::fmt::Debug for JsonNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Shared members can make the text far larger than the value: show small values only.
-        if text_len(self, None, 0, 4096) > 4096 {
-            return write!(f, "Json({})", self.kind());
+        let nodes = Shared::READER;
+        if text_len(&nodes, Some(self), None, 0, 4096) > 4096 {
+            return write!(f, "Json({})", nodes.view(Some(self)).kind());
         }
         let mut out = String::new();
-        write_value(self, &mut out, None, 0);
+        write_value(&nodes, Some(self), &mut out, None, 0);
         f.write_str(&out)
     }
 }
 
-impl JsonNode {
+/// What a `Json` value is, in either heap; arrays and objects with their length.
+pub enum View<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    Str(&'a str),
+    Array(usize),
+    Object(usize),
+}
+
+impl View<'_> {
     /// `null`, `boolean`, `number`, `string`, `array` or `object`.
     pub fn kind(&self) -> &'static str {
-        match self.v {
-            Json::Null => "null",
-            Json::Bool(_) => "boolean",
-            Json::Int(_) | Json::Double(_) => "number",
-            Json::Str(_) => "string",
-            Json::Array(_) => "array",
-            Json::Object(..) => "object",
+        match self {
+            View::Null => "null",
+            View::Bool(_) => "boolean",
+            View::Int(_) | View::Double(_) => "number",
+            View::Str(_) => "string",
+            View::Array(_) => "array",
+            View::Object(_) => "object",
         }
+    }
+}
+
+/// A value to make; `Nodes::text` makes strings.
+pub enum New<N: Nodes + ?Sized> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    Array(Vec<N::Node>),
+    Object(N::Members),
+}
+
+/// Where the values are: reference counted (`Shared`) or in the traced heap (`ir::Objects`).
+/// Neither charges for anything.
+pub trait Nodes {
+    type Node: Clone;
+    type At<'a>: Copy
+    where
+        Self: 'a;
+    type Name;
+    // What helps to make the names of one text.
+    type Names: Default;
+    // The members of an object that is being built: a repeated name keeps its first position and
+    // takes the last value, like `Map.put`.
+    type Members: Default;
+
+    fn at(n: &Self::Node) -> Self::At<'_>;
+    /// The same for the same node only.
+    fn id(n: Self::At<'_>) -> usize;
+    fn view<'a>(&'a self, n: Self::At<'a>) -> View<'a>;
+    /// 0 for scalars, one more than the deepest member for arrays and objects.
+    fn depth(&self, n: Self::At<'_>) -> usize;
+    /// An item of an array or the value of a member, below the length `view` gives.
+    fn child<'a>(&'a self, n: Self::At<'a>, i: usize) -> Self::At<'a>;
+    fn node(&self, n: Self::At<'_>, i: usize) -> Self::Node;
+    fn name_at<'a>(&'a self, n: Self::At<'a>, i: usize) -> &'a str;
+    /// The member called `k`.
+    fn find(&self, n: Self::At<'_>, k: &str) -> Option<usize>;
+
+    fn name(&mut self, names: &mut Self::Names, s: &str, span: Span) -> R<Self::Name>;
+    /// Whether the name is new.
+    fn put(&self, o: &mut Self::Members, k: Self::Name, v: Self::Node) -> bool;
+    fn text(&mut self, s: &str, span: Span) -> R<Self::Node>;
+    fn make(&mut self, v: New<Self>, depth: usize, span: Span) -> R<Self::Node>;
+}
+
+/// The value `j` of `a` in `b`, with the same sharing.
+pub fn copy<'a, A: Nodes, B: Nodes>(
+    a: &'a A,
+    j: A::At<'a>,
+    b: &mut B,
+    done: &mut HashMap<usize, B::Node>,
+    span: Span,
+) -> R<B::Node> {
+    if let Some(n) = done.get(&A::id(j)) {
+        return Ok(n.clone());
+    }
+    let v = match a.view(j) {
+        View::Null => New::Null,
+        View::Bool(x) => New::Bool(x),
+        View::Int(x) => New::Int(x),
+        View::Double(x) => New::Double(x),
+        View::Str(s) => return b.text(s, span),
+        View::Array(n) => {
+            let items = (0..n).map(|i| copy(a, a.child(j, i), b, done, span));
+            New::Array(items.collect::<R<_>>()?)
+        }
+        View::Object(n) => {
+            let mut o = B::Members::default();
+            for i in 0..n {
+                let k = b.name(&mut B::Names::default(), a.name_at(j, i), span)?;
+                let v = copy(a, a.child(j, i), b, done, span)?;
+                b.put(&mut o, k, v);
+            }
+            New::Object(o)
+        }
+    };
+    let n = b.make(v, a.depth(j), span)?;
+    done.insert(A::id(j), n.clone());
+    Ok(n)
+}
+
+/// The values of the reference counted heap.
+pub struct Shared {
+    // `Option<Json>`.
+    opt: Ty,
+}
+
+impl Shared {
+    // For reading only: finding the type takes longer than most methods.
+    const READER: Shared = Shared { opt: Ty::Error };
+
+    pub fn new() -> Shared {
+        Shared {
+            opt: native::option_of(json_ty()),
+        }
+    }
+
+    fn val(&self, v: Json, depth: usize) -> Rc<NativeVal> {
+        native::json_val(JsonNode { v, depth }, self.opt)
+    }
+}
+
+#[derive(Default)]
+pub struct Members {
+    list: Vec<(Rc<str>, Rc<NativeVal>)>,
+    index: HashMap<Rc<str>, usize>,
+}
+
+impl Nodes for Shared {
+    type Node = Rc<NativeVal>;
+    // `None` never happens: every node is an `Obj::Json`.
+    type At<'a> = Option<&'a JsonNode>;
+    type Name = Rc<str>;
+    type Names = ();
+    type Members = Members;
+
+    fn at(n: &Rc<NativeVal>) -> Option<&JsonNode> {
+        match &n.obj {
+            Obj::Json(j) => Some(j),
+            _ => None,
+        }
+    }
+
+    fn id(n: Option<&JsonNode>) -> usize {
+        n.map_or(0, |j| std::ptr::from_ref(j) as usize)
+    }
+
+    fn view<'a>(&'a self, n: Option<&'a JsonNode>) -> View<'a> {
+        match n.map(|j| &j.v) {
+            None | Some(Json::Null) => View::Null,
+            Some(Json::Bool(b)) => View::Bool(*b),
+            Some(Json::Int(n)) => View::Int(*n),
+            Some(Json::Double(x)) => View::Double(*x),
+            Some(Json::Str(s)) => View::Str(s),
+            Some(Json::Array(items)) => View::Array(items.len()),
+            Some(Json::Object(members, _)) => View::Object(members.len()),
+        }
+    }
+
+    fn depth(&self, n: Option<&JsonNode>) -> usize {
+        n.map_or(0, |j| j.depth)
+    }
+
+    fn child<'a>(&'a self, n: Option<&'a JsonNode>, i: usize) -> Option<&'a JsonNode> {
+        match &n?.v {
+            Json::Array(items) => Shared::at(&items[i]),
+            Json::Object(members, _) => Shared::at(&members[i].1),
+            _ => None,
+        }
+    }
+
+    fn node(&self, n: Option<&JsonNode>, i: usize) -> Rc<NativeVal> {
+        match n.map(|j| &j.v) {
+            Some(Json::Array(items)) => items[i].clone(),
+            Some(Json::Object(members, _)) => members[i].1.clone(),
+            _ => self.val(Json::Null, 0),
+        }
+    }
+
+    fn name_at<'a>(&'a self, n: Option<&'a JsonNode>, i: usize) -> &'a str {
+        match n.map(|j| &j.v) {
+            Some(Json::Object(members, _)) => &members[i].0,
+            _ => "",
+        }
+    }
+
+    fn find(&self, n: Option<&JsonNode>, k: &str) -> Option<usize> {
+        match &n?.v {
+            Json::Object(_, index) => index.get(k).copied(),
+            _ => None,
+        }
+    }
+
+    fn name(&mut self, _names: &mut (), s: &str, _span: Span) -> R<Rc<str>> {
+        Ok(Rc::from(s))
+    }
+
+    fn put(&self, o: &mut Members, k: Rc<str>, v: Rc<NativeVal>) -> bool {
+        match o.index.get(&k) {
+            Some(&i) => {
+                o.list[i].1 = v;
+                false
+            }
+            None => {
+                o.index.insert(k.clone(), o.list.len());
+                o.list.push((k, v));
+                true
+            }
+        }
+    }
+
+    fn text(&mut self, s: &str, _span: Span) -> R<Rc<NativeVal>> {
+        Ok(self.val(Json::Str(Rc::from(s)), 0))
+    }
+
+    fn make(&mut self, v: New<Self>, depth: usize, _span: Span) -> R<Rc<NativeVal>> {
+        let v = match v {
+            New::Null => Json::Null,
+            New::Bool(b) => Json::Bool(b),
+            New::Int(n) => Json::Int(n),
+            New::Double(x) => Json::Double(x),
+            New::Array(items) => Json::Array(items),
+            New::Object(o) => Json::Object(o.list, o.index),
+        };
+        Ok(self.val(v, depth))
     }
 }
 
@@ -75,16 +296,6 @@ const MEMBER_BYTES: u64 = (std::mem::size_of::<(Rc<str>, Rc<NativeVal>)>()
     + std::mem::size_of::<(Rc<str>, usize)>()) as u64;
 const ITEM_BYTES: u64 = std::mem::size_of::<Rc<NativeVal>>() as u64;
 
-fn node(v: &Value) -> Option<&JsonNode> {
-    match v {
-        Value::Native(n) => match &n.obj {
-            Obj::Json(j) => Some(j),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn node_rc(v: Value, span: Span) -> R<Rc<NativeVal>> {
     match v {
         Value::Native(n) if matches!(n.obj, Obj::Json(_)) => Ok(n),
@@ -92,33 +303,8 @@ fn node_rc(v: Value, span: Span) -> R<Rc<NativeVal>> {
     }
 }
 
-fn kind_error(j: &JsonNode, want: &str, span: Span) -> Diagnostic {
+fn kind_error(j: &View, want: &str, span: Span) -> Diagnostic {
     Diagnostic::new(Code::JsonKind, span, msg::json_kind(j.kind(), want))
-}
-
-// Builds objects member by member: a repeated name keeps its first position and takes the last
-// value, like `Map.put`.
-#[derive(Default)]
-struct Members {
-    list: Vec<(Rc<str>, Rc<NativeVal>)>,
-    index: HashMap<Rc<str>, usize>,
-}
-
-impl Members {
-    // Whether the name is new.
-    fn put(&mut self, k: Rc<str>, v: Rc<NativeVal>) -> bool {
-        match self.index.get(&k) {
-            Some(&i) => {
-                self.list[i].1 = v;
-                false
-            }
-            None => {
-                self.index.insert(k.clone(), self.list.len());
-                self.list.push((k, v));
-                true
-            }
-        }
-    }
 }
 
 // A syntax error at a byte offset, or a diagnostic (step limit, cancellation) that ends the run.
@@ -133,14 +319,15 @@ impl From<Diagnostic> for Fail {
     }
 }
 
-struct Parser<'s> {
+struct Parser<'s, 'n, N: Nodes> {
     s: &'s [u8],
     i: usize,
     span: Span,
-    opt: Ty,
+    nodes: &'n mut N,
+    names: N::Names,
 }
 
-impl Parser<'_> {
+impl<'s, N: Nodes> Parser<'s, '_, N> {
     fn fail<T>(&self, what: String) -> Result<T, Fail> {
         Err(Fail::Syntax(self.i, what))
     }
@@ -176,12 +363,12 @@ impl Parser<'_> {
         }
     }
 
-    fn make(&self, m: &mut Machine<'_>, v: Json, depth: usize) -> Result<Rc<NativeVal>, Fail> {
-        m.charge_work(NODE_BYTES * STR_BYTE_STEPS, self.span)?;
-        Ok(native::json_val(JsonNode { v, depth }, self.opt))
+    fn make(&mut self, m: &mut Machine<'_>, v: New<N>, depth: usize) -> Result<N::Node, Fail> {
+        m.charge_json(self.span)?;
+        Ok(self.nodes.make(v, depth, self.span)?)
     }
 
-    fn value(&mut self, m: &mut Machine<'_>, level: usize) -> Result<Rc<NativeVal>, Fail> {
+    fn value(&mut self, m: &mut Machine<'_>, level: usize) -> Result<N::Node, Fail> {
         self.ws();
         match self.peek() {
             Some(b'{') => {
@@ -189,7 +376,7 @@ impl Parser<'_> {
                     return self.fail(msg::json_too_deep(MAX_DEPTH));
                 }
                 self.i += 1;
-                let mut members = Members::default();
+                let mut members = N::Members::default();
                 let mut depth = 0;
                 self.ws();
                 if self.peek() == Some(b'}') {
@@ -201,12 +388,13 @@ impl Parser<'_> {
                             return self.unexpected();
                         }
                         let k = self.string()?;
+                        let k = self.nodes.name(&mut self.names, &k, self.span)?;
                         self.ws();
                         self.expect(b':')?;
                         let v = self.value(m, level + 1)?;
-                        depth = depth.max(depth_of(&v) + 1);
-                        if members.put(k, v) {
-                            m.charge_work(MEMBER_BYTES * STR_BYTE_STEPS, self.span)?;
+                        depth = depth.max(self.nodes.depth(N::at(&v)) + 1);
+                        if self.nodes.put(&mut members, k, v) {
+                            m.charge_node(MEMBER_BYTES, self.span)?;
                         }
                         self.ws();
                         match self.peek() {
@@ -219,7 +407,7 @@ impl Parser<'_> {
                         }
                     }
                 }
-                self.make(m, Json::Object(members.list, members.index), depth.max(1))
+                self.make(m, New::Object(members), depth.max(1))
             }
             Some(b'[') => {
                 if level >= MAX_DEPTH {
@@ -234,8 +422,8 @@ impl Parser<'_> {
                 } else {
                     loop {
                         let v = self.value(m, level + 1)?;
-                        depth = depth.max(depth_of(&v) + 1);
-                        m.charge_work(ITEM_BYTES * STR_BYTE_STEPS, self.span)?;
+                        depth = depth.max(self.nodes.depth(N::at(&v)) + 1);
+                        m.charge_node(ITEM_BYTES, self.span)?;
                         items.push(v);
                         self.ws();
                         match self.peek() {
@@ -248,15 +436,16 @@ impl Parser<'_> {
                         }
                     }
                 }
-                self.make(m, Json::Array(items), depth.max(1))
+                self.make(m, New::Array(items), depth.max(1))
             }
             Some(b'"') => {
                 let s = self.string()?;
-                self.make(m, Json::Str(s), 0)
+                m.charge_json(self.span)?;
+                Ok(self.nodes.text(&s, self.span)?)
             }
-            Some(b't') => self.word(m, "true", Json::Bool(true)),
-            Some(b'f') => self.word(m, "false", Json::Bool(false)),
-            Some(b'n') => self.word(m, "null", Json::Null),
+            Some(b't') => self.word(m, "true", New::Bool(true)),
+            Some(b'f') => self.word(m, "false", New::Bool(false)),
+            Some(b'n') => self.word(m, "null", New::Null),
             Some(b'-' | b'0'..=b'9') => {
                 let v = self.number()?;
                 self.make(m, v, 0)
@@ -265,7 +454,7 @@ impl Parser<'_> {
         }
     }
 
-    fn word(&mut self, m: &mut Machine<'_>, w: &str, v: Json) -> Result<Rc<NativeVal>, Fail> {
+    fn word(&mut self, m: &mut Machine<'_>, w: &str, v: New<N>) -> Result<N::Node, Fail> {
         if self.s[self.i..].starts_with(w.as_bytes()) {
             self.i += w.len();
             self.make(m, v, 0)
@@ -276,7 +465,7 @@ impl Parser<'_> {
 
     // RFC 8259 numbers: an optional minus, an integer part without leading zeros, then an
     // optional fraction and exponent.
-    fn number(&mut self) -> Result<Json, Fail> {
+    fn number(&mut self) -> Result<New<N>, Fail> {
         let start = self.i;
         let digits = |p: &mut Self| {
             let from = p.i;
@@ -317,11 +506,11 @@ impl Parser<'_> {
         let text = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
         if integer {
             if let Ok(n) = text.parse::<i64>() {
-                return Ok(Json::Int(n));
+                return Ok(New::Int(n));
             }
         }
         match text.parse::<f64>() {
-            Ok(x) if x.is_finite() => Ok(Json::Double(x)),
+            Ok(x) if x.is_finite() => Ok(New::Double(x)),
             _ => {
                 self.i = start;
                 self.fail(msg::json_bad_number())
@@ -346,7 +535,8 @@ impl Parser<'_> {
     }
 
     // A string literal starting at the opening quote.
-    fn string(&mut self) -> Result<Rc<str>, Fail> {
+    fn string(&mut self) -> Result<Cow<'s, str>, Fail> {
+        let s = self.s;
         self.i += 1;
         let mut out = String::new();
         loop {
@@ -358,14 +548,19 @@ impl Parser<'_> {
                 self.i += 1;
             }
             // The run is a slice of UTF-8 text cut at ASCII bytes.
-            out.push_str(std::str::from_utf8(&self.s[run..self.i]).unwrap_or(""));
+            let text = std::str::from_utf8(&s[run..self.i]).unwrap_or("");
             match self.peek() {
                 None => return self.fail(msg::json_end()),
                 Some(b'"') => {
                     self.i += 1;
-                    return Ok(Rc::from(out));
+                    if out.is_empty() {
+                        return Ok(Cow::Borrowed(text));
+                    }
+                    out.push_str(text);
+                    return Ok(Cow::Owned(out));
                 }
                 Some(b'\\') => {
+                    out.push_str(text);
                     let at = self.i;
                     self.i += 1;
                     let c = match self.peek() {
@@ -421,13 +616,6 @@ impl Parser<'_> {
     }
 }
 
-fn depth_of(v: &NativeVal) -> usize {
-    match &v.obj {
-        Obj::Json(j) => j.depth,
-        _ => 0,
-    }
-}
-
 // `"line 2, column 5"` of a byte offset, counting characters.
 fn line_col(s: &str, at: usize) -> (usize, usize) {
     let before = &s[..at.min(s.len())];
@@ -461,117 +649,120 @@ fn write_double(x: f64, out: &mut String) {
 }
 
 // The text of `j`: compact, or indented by `indent` spaces per level.
-fn write_value(j: &JsonNode, out: &mut String, indent: Option<usize>, level: usize) {
+fn write_value<'a, N: Nodes>(
+    nodes: &'a N,
+    j: N::At<'a>,
+    out: &mut String,
+    indent: Option<usize>,
+    level: usize,
+) {
     let newline = |out: &mut String, level: usize| {
         if let Some(n) = indent {
             out.push('\n');
             out.extend(std::iter::repeat_n(' ', n * level));
         }
     };
-    match &j.v {
-        Json::Null => out.push_str("null"),
-        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Json::Int(n) => out.push_str(&n.to_string()),
-        Json::Double(x) => write_double(*x, out),
-        Json::Str(s) => write_str(s, out),
-        Json::Array(items) => {
-            out.push('[');
-            for (i, v) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                newline(out, level + 1);
-                if let Obj::Json(c) = &v.obj {
-                    write_value(c, out, indent, level + 1);
-                }
-            }
-            if !items.is_empty() {
-                newline(out, level);
-            }
-            out.push(']');
+    let (n, object) = match nodes.view(j) {
+        View::Null => return out.push_str("null"),
+        View::Bool(b) => return out.push_str(if b { "true" } else { "false" }),
+        View::Int(n) => return out.push_str(&n.to_string()),
+        View::Double(x) => return write_double(x, out),
+        View::Str(s) => return write_str(s, out),
+        View::Array(n) => (n, false),
+        View::Object(n) => (n, true),
+    };
+    out.push(if object { '{' } else { '[' });
+    for i in 0..n {
+        if i > 0 {
+            out.push(',');
         }
-        Json::Object(members, _) => {
-            out.push('{');
-            for (i, (k, v)) in members.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                newline(out, level + 1);
-                write_str(k, out);
-                out.push(':');
-                if indent.is_some() {
-                    out.push(' ');
-                }
-                if let Obj::Json(c) = &v.obj {
-                    write_value(c, out, indent, level + 1);
-                }
+        newline(out, level + 1);
+        if object {
+            write_str(nodes.name_at(j, i), out);
+            out.push(':');
+            if indent.is_some() {
+                out.push(' ');
             }
-            if !members.is_empty() {
-                newline(out, level);
-            }
-            out.push('}');
         }
+        write_value(nodes, nodes.child(j, i), out, indent, level + 1);
     }
+    if n > 0 {
+        newline(out, level);
+    }
+    out.push(if object { '}' } else { ']' });
 }
 
 // Length of `write_value`'s text, computed without building it, or some length above `cap`.
 // Shared members count once per occurrence, so the text can be far larger than the value; the
 // walk stops once it passes `cap`, so it visits at most `cap` values.
-fn text_len(j: &JsonNode, indent: Option<usize>, level: usize, cap: u64) -> u64 {
+fn text_len<'a, N: Nodes>(
+    nodes: &'a N,
+    j: N::At<'a>,
+    indent: Option<usize>,
+    level: usize,
+    cap: u64,
+) -> u64 {
     let nl = |level: usize| indent.map_or(0, |n| 1 + (n * level) as u64);
-    let child = |v: &NativeVal, level: usize, cap: u64| match &v.obj {
-        Obj::Json(c) => text_len(c, indent, level, cap),
-        _ => 0,
+    let quoted = |s: &str| {
+        let mut out = String::new();
+        write_str(s, &mut out);
+        out.len() as u64
     };
-    match &j.v {
-        Json::Null => 4,
-        Json::Bool(b) => 4 + u64::from(!*b),
-        Json::Int(n) => n.to_string().len() as u64,
-        Json::Double(x) => format!("{x:?}").len() as u64,
-        Json::Str(s) => {
-            let mut out = String::new();
-            write_str(s, &mut out);
-            out.len() as u64
+    let (count, object) = match nodes.view(j) {
+        View::Null => return 4,
+        View::Bool(b) => return 4 + u64::from(!b),
+        View::Int(n) => return n.to_string().len() as u64,
+        View::Double(x) => return format!("{x:?}").len() as u64,
+        View::Str(s) => return quoted(s),
+        View::Array(n) => (n, false),
+        View::Object(n) => (n, true),
+    };
+    let mut n: u64 = 2;
+    for i in 0..count {
+        if n > cap {
+            return n;
         }
-        Json::Array(items) => {
-            let mut n: u64 = 2;
-            for (i, v) in items.iter().enumerate() {
-                if n > cap {
-                    return n;
-                }
-                n = n
-                    .saturating_add(u64::from(i > 0))
-                    .saturating_add(nl(level + 1));
-                n = n.saturating_add(child(v, level + 1, cap.saturating_sub(n)));
-            }
-            if !items.is_empty() {
-                n = n.saturating_add(nl(level));
-            }
-            n
+        n = n
+            .saturating_add(u64::from(i > 0))
+            .saturating_add(nl(level + 1));
+        if object {
+            let name = quoted(nodes.name_at(j, i));
+            n = n.saturating_add(name + 1 + u64::from(indent.is_some()));
         }
-        Json::Object(members, _) => {
-            let mut n: u64 = 2;
-            for (i, (k, v)) in members.iter().enumerate() {
-                if n > cap {
-                    return n;
-                }
-                let mut key = String::new();
-                write_str(k, &mut key);
-                n = n
-                    .saturating_add(u64::from(i > 0))
-                    .saturating_add(nl(level + 1))
-                    .saturating_add(key.len() as u64 + 1 + u64::from(indent.is_some()));
-                n = n.saturating_add(child(v, level + 1, cap.saturating_sub(n)));
-            }
-            if !members.is_empty() {
-                n = n.saturating_add(nl(level));
-            }
-            n
-        }
+        let rest = cap.saturating_sub(n);
+        n = n.saturating_add(text_len(nodes, nodes.child(j, i), indent, level + 1, rest));
     }
+    if count > 0 {
+        n = n.saturating_add(nl(level));
+    }
+    n
+}
+
+/// What a method of a `Json` value gives, charged for except for what holds it.
+pub enum Got {
+    Plain(Value),
+    Kind(&'static str),
+    // The text the value is.
+    Text,
+    // A child.
+    Item(usize),
+    // `Some` or `None` of a child.
+    Maybe(Option<usize>),
+    // All names or items, as many as this.
+    Keys(usize),
+    Items(usize),
 }
 
 impl Machine<'_> {
+    fn charge_node(&mut self, bytes: u64, span: Span) -> R<()> {
+        self.charge_work(bytes.saturating_mul(STR_BYTE_STEPS), span)
+    }
+
+    /// Charges for one value.
+    pub fn charge_json(&mut self, span: Span) -> R<()> {
+        self.charge_node(NODE_BYTES, span)
+    }
+
     fn json_option(&mut self, v: Option<Value>, span: Span) -> R<Value> {
         let ty = native::option_of(json_ty());
         let name = if v.is_some() { "Some" } else { "None" };
@@ -582,7 +773,13 @@ impl Machine<'_> {
         self.new_enum(ty, tag, v.into_iter().collect(), span)
     }
 
-    fn json_new(&mut self, v: Json, depth: usize, span: Span) -> R<Value> {
+    fn json_new<N: Nodes>(
+        &mut self,
+        nodes: &mut N,
+        v: New<N>,
+        depth: usize,
+        span: Span,
+    ) -> R<N::Node> {
         if depth > MAX_DEPTH {
             return Err(Diagnostic::new(
                 Code::StdArgument,
@@ -590,101 +787,147 @@ impl Machine<'_> {
                 msg::json_too_deep(MAX_DEPTH),
             ));
         }
-        self.charge_work(NODE_BYTES * STR_BYTE_STEPS, span)?;
-        let opt = native::option_of(json_ty());
-        Ok(Value::Native(native::json_val(JsonNode { v, depth }, opt)))
+        self.charge_json(span)?;
+        nodes.make(v, depth, span)
     }
 
-    // An array value of the given members (each already a `Json`).
-    fn json_array(&mut self, items: Vec<Value>, span: Span) -> R<Value> {
-        self.charge_work(
-            (items.len() as u64).saturating_mul(ITEM_BYTES * STR_BYTE_STEPS),
-            span,
-        )?;
+    /// `json.ofArray` and `json.ofList`.
+    pub fn json_array<N: Nodes>(
+        &mut self,
+        nodes: &mut N,
+        items: Vec<N::Node>,
+        span: Span,
+    ) -> R<N::Node> {
+        self.charge_node((items.len() as u64).saturating_mul(ITEM_BYTES), span)?;
+        let deepest = items.iter().map(|v| nodes.depth(N::at(v))).max();
+        self.json_new(nodes, New::Array(items), 1 + deepest.unwrap_or(0), span)
+    }
+
+    /// `json.ofMap`.
+    pub fn json_object<N: Nodes>(
+        &mut self,
+        nodes: &mut N,
+        entries: Vec<(N::Name, N::Node)>,
+        span: Span,
+    ) -> R<N::Node> {
+        let steps = (entries.len() as u64).saturating_mul(MEMBER_BYTES * STR_BYTE_STEPS);
+        self.charge(steps, span)?;
+        let mut members = N::Members::default();
         let mut depth = 1;
-        let mut out = Vec::with_capacity(items.len());
-        for v in items {
-            let n = node_rc(v, span)?;
-            depth = depth.max(depth_of(&n) + 1);
-            out.push(n);
+        for (k, v) in entries {
+            depth = depth.max(nodes.depth(N::at(&v)) + 1);
+            nodes.put(&mut members, k, v);
         }
-        self.json_new(Json::Array(out), depth, span)
+        self.json_new(nodes, New::Object(members), depth, span)
     }
 
-    /// A function of `std.json`. Arguments are evaluated (text already charged).
-    pub fn json_fn(&mut self, function: &str, args: Vec<Value>, span: Span) -> R<Value> {
-        let mut args = args.into_iter();
-        let arg = args.next();
-        match (function, arg) {
-            ("parse", Some(Value::Str(s))) => self.json_parse(&s, span),
-            ("stringify" | "pretty", Some(v)) => {
-                let j = node(&v).ok_or_else(|| internal(span))?;
-                let indent = (function == "pretty").then_some(2);
-                // Size the text before building it, so the budget refuses huge results.
-                let cap = self.steps_left() / STR_BYTE_STEPS;
-                let n = text_len(j, indent, 0, cap);
-                self.charge_work(n.saturating_mul(STR_BYTE_STEPS), span)?;
-                let mut out = String::new();
-                write_value(j, &mut out, indent, 0);
-                Ok(Value::Str(Rc::from(out)))
-            }
-            ("ofNull", None) => self.json_new(Json::Null, 0, span),
-            ("ofBoolean", Some(Value::Bool(b))) => self.json_new(Json::Bool(b), 0, span),
-            ("ofInt", Some(Value::Int(n))) => self.json_new(Json::Int(n), 0, span),
+    /// `json.ofNull`, `ofBoolean`, `ofInt` and `ofDouble`.
+    pub fn json_plain<N: Nodes>(
+        &mut self,
+        nodes: &mut N,
+        function: &str,
+        arg: Option<&Value>,
+        span: Span,
+    ) -> R<N::Node> {
+        let v = match (function, arg) {
+            ("ofNull", None) => New::Null,
+            ("ofBoolean", Some(Value::Bool(b))) => New::Bool(*b),
+            ("ofInt", Some(Value::Int(n))) => New::Int(*n),
             ("ofDouble", Some(Value::Double(x))) => {
                 if !x.is_finite() {
                     return Err(Diagnostic::new(
                         Code::StdArgument,
                         span,
-                        msg::json_not_finite(x),
+                        msg::json_not_finite(*x),
                     ));
                 }
-                self.json_new(Json::Double(x), 0, span)
+                New::Double(*x)
             }
-            ("ofDouble", Some(Value::Int(n))) => self.json_new(Json::Double(n as f64), 0, span),
-            ("ofString", Some(Value::Str(s))) => self.json_new(Json::Str(s), 0, span),
-            ("ofArray", Some(Value::Array(a))) => {
-                let items: Vec<Value> = {
-                    let a = a.borrow();
-                    (0..a.len()).map(|i| a.get(i)).collect()
+            ("ofDouble", Some(Value::Int(n))) => New::Double(*n as f64),
+            _ => return Err(internal(span)),
+        };
+        self.json_new(nodes, v, 0, span)
+    }
+
+    /// `json.stringify` and `json.pretty`.
+    pub fn json_text<'a, N: Nodes>(
+        &mut self,
+        nodes: &'a N,
+        j: N::At<'a>,
+        pretty: bool,
+        span: Span,
+    ) -> R<String> {
+        let indent = pretty.then_some(2);
+        // Size the text before building it, so the budget refuses huge results.
+        let cap = self.steps_left() / STR_BYTE_STEPS;
+        let n = text_len(nodes, j, indent, 0, cap);
+        self.charge_work(n.saturating_mul(STR_BYTE_STEPS), span)?;
+        let mut out = String::new();
+        write_value(nodes, j, &mut out, indent, 0);
+        Ok(out)
+    }
+
+    /// A function of `std.json`. Arguments are evaluated (text already charged).
+    pub fn json_fn(&mut self, function: &str, args: Vec<Value>, span: Span) -> R<Value> {
+        let nodes = &mut Shared::new();
+        let arg = args.into_iter().next();
+        let made = match (function, arg) {
+            ("parse", Some(Value::Str(s))) => {
+                let ty = super::pure::parse_result(json_ty());
+                let made = self.json_parse(nodes, &s, span)?;
+                let tag = self.parsed_tag(ty, made.is_ok(), span)?;
+                let v = match made {
+                    Ok(v) => Value::Native(v),
+                    Err(e) => Value::Str(Rc::from(e)),
                 };
-                self.json_array(items, span)
+                return self.new_enum(ty, tag, vec![v], span);
+            }
+            ("stringify" | "pretty", Some(v)) => {
+                let j = node_rc(v, span)?;
+                let s = self.json_text(nodes, Shared::at(&j), function == "pretty", span)?;
+                return Ok(Value::Str(Rc::from(s)));
+            }
+            ("ofString", Some(Value::Str(s))) => {
+                self.charge_json(span)?;
+                nodes.val(Json::Str(s), 0)
+            }
+            ("ofArray", Some(Value::Array(a))) => {
+                let a = a.borrow();
+                let items = (0..a.len()).map(|i| node_rc(a.get(i), span));
+                self.json_array(nodes, items.collect::<R<_>>()?, span)?
             }
             ("ofList", Some(Value::Native(l))) => {
                 let items = native::list_items(&l).ok_or_else(|| internal(span))?;
-                self.json_array(items, span)
+                let items = items.into_iter().map(|v| node_rc(v, span));
+                self.json_array(nodes, items.collect::<R<_>>()?, span)?
             }
             ("ofMap", Some(Value::Native(m))) => {
                 let entries = native::map_entries(&m).ok_or_else(|| internal(span))?;
-                self.charge(
-                    (entries.len() as u64).saturating_mul(MEMBER_BYTES * STR_BYTE_STEPS),
-                    span,
-                )?;
-                let mut members = Members::default();
-                let mut depth = 1;
-                for (k, v) in entries {
-                    let Value::Str(k) = k else {
-                        return Err(internal(span));
-                    };
-                    let n = node_rc(v, span)?;
-                    depth = depth.max(depth_of(&n) + 1);
-                    members.put(k, n);
-                }
-                self.json_new(Json::Object(members.list, members.index), depth, span)
+                let entries = entries.into_iter().map(|(k, v)| match k {
+                    Value::Str(k) => Ok((k, node_rc(v, span)?)),
+                    _ => Err(internal(span)),
+                });
+                self.json_object(nodes, entries.collect::<R<_>>()?, span)?
             }
-            _ => Err(internal(span)),
-        }
+            (_, arg) => self.json_plain(nodes, function, arg.as_ref(), span)?,
+        };
+        Ok(Value::Native(made))
     }
 
-    // `Ok(value)`, or `Err("line L, column C: what")`.
-    fn json_parse(&mut self, s: &str, span: Span) -> R<Value> {
+    /// `json.parse`: the value, or `line L, column C: what`.
+    pub fn json_parse<N: Nodes>(
+        &mut self,
+        nodes: &mut N,
+        s: &str,
+        span: Span,
+    ) -> R<Result<N::Node, String>> {
         self.charge_text(s.len(), span)?;
-        let ty = super::pure::parse_result(json_ty());
         let mut p = Parser {
             s: s.as_bytes(),
             i: 0,
             span,
-            opt: native::option_of(json_ty()),
+            nodes,
+            names: N::Names::default(),
         };
         let parsed = p.value(self, 0).and_then(|v| {
             p.ws();
@@ -694,21 +937,74 @@ impl Machine<'_> {
                 Ok(v)
             }
         });
-        let (variant, payload) = match parsed {
-            Ok(v) => ("Ok", Value::Native(v)),
-            Err(Fail::Stop(d)) => return Err(d),
+        match parsed {
+            Ok(v) => Ok(Ok(v)),
+            Err(Fail::Stop(d)) => Err(d),
             Err(Fail::Syntax(at, what)) => {
                 let (line, col) = line_col(s, at);
                 let text = msg::json_syntax(line, col, &what);
                 self.charge_text(text.len(), span)?;
-                ("Err", Value::Str(Rc::from(text)))
+                Ok(Err(text))
             }
-        };
-        let (tag, _) = self
-            .layouts()
-            .variant(ty, variant)
-            .ok_or_else(|| internal(span))?;
-        self.new_enum(ty, tag, vec![payload], span)
+        }
+    }
+
+    /// A method of a `Json` value in either heap; the call is charged already.
+    pub fn json_got<'a, N: Nodes>(
+        &mut self,
+        nodes: &'a N,
+        j: N::At<'a>,
+        name: &str,
+        arg: Arg,
+        span: Span,
+    ) -> R<Got> {
+        let v = nodes.view(j);
+        let plain = |v| Ok(Got::Plain(v));
+        match (name, &v) {
+            ("kind", _) => {
+                let k = v.kind();
+                self.charge_text(k.len(), span)?;
+                Ok(Got::Kind(k))
+            }
+            ("isNull", _) => plain(Value::Bool(matches!(v, View::Null))),
+            ("asBoolean", View::Bool(b)) => plain(Value::Bool(*b)),
+            ("asBoolean", _) => Err(kind_error(&v, "boolean", span)),
+            ("asInt", View::Int(n)) => plain(Value::Int(*n)),
+            ("asInt", _) => Err(kind_error(&v, "int", span)),
+            ("asDouble", View::Int(n)) => plain(Value::Double(*n as f64)),
+            ("asDouble", View::Double(x)) => plain(Value::Double(*x)),
+            ("asDouble", _) => Err(kind_error(&v, "number", span)),
+            ("asString", View::Str(_)) => Ok(Got::Text),
+            ("asString", _) => Err(kind_error(&v, "string", span)),
+            ("size", View::Array(n) | View::Object(n)) => plain(Value::Int(*n as i64)),
+            ("size", _) => Err(kind_error(&v, "array or object", span)),
+            ("at", View::Array(n)) => {
+                let Arg::Int(i) = arg else {
+                    return Err(internal(span));
+                };
+                Ok(Got::Item(checked_index(i, *n, span)?))
+            }
+            ("items", View::Array(n)) => Ok(Got::Items(*n)),
+            ("at" | "items", _) => Err(kind_error(&v, "array", span)),
+            ("get" | "has", View::Object(_)) => {
+                let Arg::Text(k) = arg else {
+                    return Err(internal(span));
+                };
+                self.charge_text(k.len(), span)?;
+                let found = nodes.find(j, k);
+                if name == "has" {
+                    return plain(Value::Bool(found.is_some()));
+                }
+                Ok(Got::Maybe(found))
+            }
+            ("keys", View::Object(n)) => {
+                let bytes = (0..*n).map(|i| nodes.name_at(j, i).len()).sum();
+                self.charge_text(bytes, span)?;
+                Ok(Got::Keys(*n))
+            }
+            ("get" | "has" | "keys", _) => Err(kind_error(&v, "object", span)),
+            _ => Err(internal(span)),
+        }
     }
 
     /// A method of a `Json` value (`native_method` charged the call).
@@ -719,78 +1015,36 @@ impl Machine<'_> {
         args: Vec<Value>,
         span: Span,
     ) -> R<Value> {
-        let mut args = args.into_iter();
-        let mut arg = || args.next().ok_or_else(|| internal(span));
-        match name {
-            "kind" => {
-                let k = j.kind();
-                self.charge_text(k.len(), span)?;
-                Ok(Value::Str(Rc::from(k)))
-            }
-            "isNull" => Ok(Value::Bool(matches!(j.v, Json::Null))),
-            "asBoolean" => match j.v {
-                Json::Bool(b) => Ok(Value::Bool(b)),
-                _ => Err(kind_error(j, "boolean", span)),
-            },
-            "asInt" => match j.v {
-                Json::Int(n) => Ok(Value::Int(n)),
-                _ => Err(kind_error(j, "int", span)),
-            },
-            "asDouble" => match j.v {
-                Json::Int(n) => Ok(Value::Double(n as f64)),
-                Json::Double(x) => Ok(Value::Double(x)),
-                _ => Err(kind_error(j, "number", span)),
-            },
-            "asString" => match &j.v {
+        let nodes = Shared::READER;
+        let arg = match args.first() {
+            Some(Value::Int(n)) => Arg::Int(*n),
+            Some(Value::Str(s)) => Arg::Text(s),
+            _ => Arg::Other,
+        };
+        let at = Some(j);
+        match self.json_got(&nodes, at, name, arg, span)? {
+            Got::Plain(v) => Ok(v),
+            Got::Kind(k) => Ok(Value::Str(Rc::from(k))),
+            Got::Text => match &j.v {
                 Json::Str(s) => Ok(Value::Str(s.clone())),
-                _ => Err(kind_error(j, "string", span)),
+                _ => Err(internal(span)),
             },
-            "size" => match &j.v {
-                Json::Array(items) => Ok(Value::Int(items.len() as i64)),
-                Json::Object(members, _) => Ok(Value::Int(members.len() as i64)),
-                _ => Err(kind_error(j, "array or object", span)),
-            },
-            "at" => {
-                let Json::Array(items) = &j.v else {
-                    return Err(kind_error(j, "array", span));
-                };
-                let Value::Int(i) = arg()? else {
-                    return Err(internal(span));
-                };
-                let k = checked_index(i, items.len(), span)?;
-                Ok(Value::Native(items[k].clone()))
+            Got::Item(i) => Ok(Value::Native(nodes.node(at, i))),
+            Got::Maybe(i) => {
+                let v = i.map(|i| Value::Native(nodes.node(at, i)));
+                self.json_option(v, span)
             }
-            "get" | "has" => {
-                let Json::Object(members, index) = &j.v else {
-                    return Err(kind_error(j, "object", span));
-                };
-                let Value::Str(k) = arg()? else {
-                    return Err(internal(span));
-                };
-                self.charge_text(k.len(), span)?;
-                let found = index.get(&k).map(|&i| members[i].1.clone());
-                if name == "has" {
-                    return Ok(Value::Bool(found.is_some()));
-                }
-                self.json_option(found.map(Value::Native), span)
-            }
-            "keys" => {
+            Got::Keys(_) => {
                 let Json::Object(members, _) = &j.v else {
-                    return Err(kind_error(j, "object", span));
+                    return Err(internal(span));
                 };
-                let bytes = members.iter().map(|(k, _)| k.len()).sum();
-                self.charge_text(bytes, span)?;
                 let vals = members.iter().map(|(k, _)| Value::Str(k.clone())).collect();
                 self.array_lit(Ty::array_of(Ty::String), vals, span)
             }
-            "items" => {
-                let Json::Array(items) = &j.v else {
-                    return Err(kind_error(j, "array", span));
-                };
-                let vals = items.iter().map(|v| Value::Native(v.clone())).collect();
+            Got::Items(n) => {
+                let vals = (0..n).map(|i| Value::Native(nodes.node(at, i))).collect();
                 self.array_lit(Ty::array_of(json_ty()), vals, span)
             }
-            _ => Err(internal(span)),
         }
     }
 }

@@ -51,6 +51,7 @@ fn project(entry_module: Option<Vec<String>>) -> Project {
         name: name.into(),
         src_dir: PathBuf::from(name).join("src"),
         deps,
+        modern: false,
     };
     Project {
         packages: vec![
@@ -106,9 +107,22 @@ fn errs_in(
 }
 
 fn run_files(entry: &str, files: &[(&str, &str)], shots: u64) -> Result<String, String> {
+    run_editions(entry, files, shots, [false; 3])
+}
+
+// `run_files` with the packages `app`, `bell_utils` and `other` in the 2026 edition or not.
+fn run_editions(
+    entry: &str,
+    files: &[(&str, &str)],
+    shots: u64,
+    modern: [bool; 3],
+) -> Result<String, String> {
     let files = Files::new(files);
     let read = |p: &Path| files.read(p);
-    let p = project(None);
+    let mut p = project(None);
+    for (pkg, on) in p.packages.iter_mut().zip(modern) {
+        pkg.modern = on;
+    }
     let input = Input {
         name: "main.qx",
         src: entry,
@@ -492,7 +506,7 @@ fn dependencies_may_only_import_std_log() {
     assert_eq!(e, vec![("Q0703", path("bell_utils/src/lib.qx"), 1, 8)]);
 }
 
-// `qxide fix` with imports: a fix in the entry file is applied with the entry's own offsets, and
+// Quick fixes with imports: a fix in the entry file is applied with the entry's own offsets, and
 // an error inside an imported module is left alone (its fix would edit another file).
 #[test]
 fn fix_edits_only_the_entry_file() {
@@ -550,4 +564,195 @@ fn device_names_are_not_module_names() {
         );
     }
     assert!(errs("import app.console.f;\nvoid main() {}\n", &files).is_empty());
+}
+
+// Each package keeps the number rules of its own edition, on every engine.
+#[test]
+fn packages_of_different_editions_call_each_other() {
+    use super::engine::{self, Engine};
+    let new = "\
+struct Box { int n; float f; byte b; }
+public int next(int n) { return n + 1; }
+public long wide(long n) { return n + 1; }
+public float half(float x) { return x / 2; }
+public int[] ints(int n) { int[] a = new int[n]; for i in 0..n { a[i] = 2147483647; } return a; }
+public Box box(int n) { return new Box(n, 0.1f, 7); }
+public <T> T same(T x) { return x; }
+interface Op { int at(int a); }
+public Op adder(int n) { return a -> a + n; }
+public int twice(Op f, int x) { return f.at(f.at(x)); }
+";
+    let old = "\
+import other.next; import other.wide; import other.half; import other.ints; import other.box;
+import other.same; import other.adder; import other.twice;
+int sum(int[] a) { int t = 0; for x in a { t += x; } return t; }
+void main() {
+    int big = 2147483647;
+    var a = next(big);
+    println(\"{} {} {}\", next(5), a, a - 1);
+    println(\"{} {}\", wide(9223372036854775807), half(3));
+    println(\"{} {}\", half(0.1), half(big));
+    println(\"{} {}\", ints(2)[1] + 1, ints(2)[0] * 2);
+    var b = box(3);
+    b.n = 9; b.f = 0.5; b.b = 100;
+    println(\"{} {} {} {}\", b.n + big, b.f, b.b, same(big) + 1);
+    int[] mine = {big, 1}; println(\"{}\", sum(mine));
+    println(\"{} {}\", twice(adder(big), 1), adder(1).at(5) + big);
+}
+";
+    let want = "\
+6 -2147483648 -2147483649
+-9223372036854775808 1.5
+0.05000000074505806 1073741824.0
+2147483648 4294967294
+2147483656 0.5 100 2147483648
+2147483648
+-1 2147483653
+";
+    let files = [("other/src/lib.qx", new)];
+    let fails = [
+        ("next(big + 1)", "Q0401"),
+        ("next(0 - big - 2)", "Q0401"),
+        ("box(big + 1).n", "Q0401"),
+        ("big * big * big", "Q0401"),
+    ];
+    let engines = [
+        Engine::Ast,
+        Engine::Ir,
+        #[cfg(feature = "jit")]
+        Engine::Jit,
+    ];
+    for e in engines {
+        engine::set(e);
+        assert_eq!(
+            run_editions(old, &files, 1, [false, false, true]).as_deref(),
+            Ok(want)
+        );
+        for (x, code) in fails {
+            let src = format!(
+                "import other.next; import other.box;\nvoid main() {{ int big = 2147483647; println(\"{{}} {{}}\", next(1), {x}); }}"
+            );
+            let err = run_editions(&src, &files, 1, [false, false, true]).unwrap_err();
+            assert!(err.contains(code), "{x}: {err}");
+        }
+        // The other way: a new program calls a package of the first edition.
+        let lib = [(
+            "other/src/lib.qx",
+            "public int twice(int n) { return n * 2; }\npublic double third(double x) { return x / 3; }",
+        )];
+        let app = "import other.twice; import other.third;
+void main() {
+    int n = 2147483647;
+    long d = twice(n);
+    println(\"{} {} {} {}\", d, (int) twice(n), n * 2, third(1f));
+}";
+        assert_eq!(
+            run_editions(app, &lib, 1, [true, false, false]).as_deref(),
+            Ok("4294967294 -2 -2 0.3333333333333333\n")
+        );
+        // Constants are imported like functions, by either edition.
+        let lib = [(
+            "other/src/lib.qx",
+            "public final int SEA = LOW + 60; final int LOW = 3; public final float PART = 0.1f;",
+        )];
+        let app = "import other.*; void main() { println(\"{} {}\", SEA, PART); }";
+        for (modern, want) in [(true, "63 0.1\n"), (false, "63 0.10000000149011612\n")] {
+            assert_eq!(
+                run_editions(app, &lib, 1, [modern, false, true]).as_deref(),
+                Ok(want)
+            );
+        }
+        let private = "import other.LOW; void main() {}";
+        let err = run_editions(private, &lib, 1, [true, false, true]).unwrap_err();
+        assert!(err.contains("Q0504"), "{err}");
+        let lib = [(
+            "other/src/lib.qx",
+            "public int twice(int n) { return n * 2; }\npublic double third(double x) { return x / 3; }",
+        )];
+        let over = "import other.twice; import other.third;
+void main() { println(\"{} {}\", twice(9223372036854775807L), third(1)); }";
+        let err = run_editions(over, &lib, 1, [true, false, false]).unwrap_err();
+        assert!(err.contains("Q0401"), "{err}");
+    }
+    engine::set(Engine::Ast);
+}
+
+// A program's own `T`, `E` and `T1` are not the type parameters of the prelude.
+#[test]
+fn own_types_may_be_named_like_prelude_parameters() {
+    let src = "struct T { int n; }\nenum E { A, B(int k) }\ninterface T1 { int n(); }\n\nResult<T, E> half(int n) {\n    if n % 2 == 1 {\n        return Result.Err(E.B(n));\n    }\n    return Result.Ok(new T(n / 2));\n}\n\nResult<int, E> twice(int n) {\n    T t = half(n)?;\n    return Result.Ok(t.n * 4);\n}\n\nvoid main() {\n    List<T> l = new List();\n    l.add(new T(3));\n    Option<int> o = Option.Some(8);\n    Map<String, E> m = new Map();\n    m.put(\"a\", E.A);\n    println(\"{} {} {}\", l.get(0).n, o.orElse(0), m.size());\n    println(\"{} {}\", twice(6).orElse(0), half(4).orElse(new T(0)).n);\n    match twice(5) {\n        Ok(_) => {}\n        Err(e) => {\n            match e {\n                A => {}\n                B(k) => {\n                    println(\"B{}\", k);\n                }\n            }\n        }\n    }\n}\n";
+    for engine in [super::engine::Engine::Ast, super::engine::Engine::Ir] {
+        super::engine::set(engine);
+        let out = run_files(src, &[], 1);
+        super::engine::set(super::engine::Engine::Ast);
+        assert_eq!(out, Ok("3 8 1\n12 2\nB5\n".to_string()));
+    }
+}
+
+// `<T>` of a dependency and the program's `struct T` do not see each other, nor the other way
+// round; in one file they still clash.
+#[test]
+fn parameters_and_types_of_other_modules_do_not_clash() {
+    let lib = "struct Q {\n    int n;\n}\n\npublic <T> T same(T x) {\n    T T1 = x;\n    return T1;\n}\n\npublic <T> int count(List<T> l) {\n    return l.size();\n}\n";
+    let files = [("bell_utils/src/lib.qx", lib)];
+    let entry = "import bell_utils.same;\nimport bell_utils.count;\n\nstruct T {\n    int n;\n}\n\n<Q> Q mine(Q q) {\n    return same(q);\n}\n\nvoid main() {\n    List<T> l = new List();\n    l.add(mine(new T(4)));\n    println(\"{} {} {}\", same(5), same(l.get(0)).n, count(l));\n}\n";
+    assert_eq!(run_files(entry, &files, 1), Ok("5 4 1\n".to_string()));
+    let own = "struct T {\n    int n;\n}\n\n<T> T same(T x) {\n    return x;\n}\n\nvoid main() {\n    println(\"{}\", same(5));\n}\n";
+    assert_eq!(errs(own, &files)[0].0, "Q0205");
+}
+
+// Each `struct` is what its own file's edition says: shared in the first, a value in the 2026 one.
+#[test]
+fn structs_follow_the_edition_of_their_file() {
+    let entry = "import bell_utils.cell;
+void main() {
+    var a = cell(); var b = a; b.n = 5;
+    println(\"{}\", a.n);
+}";
+    let old = "struct Cell { int n; } public Cell cell() { return new Cell(1); }";
+    let class = "class Cell { int n; } public Cell cell() { return new Cell(1); }";
+    let run = |lib: &str, modern| {
+        let out = run_editions(entry, &[("bell_utils/src/lib.qx", lib)], 1, modern);
+        out.map(|o| {
+            o.contains(if modern[1] && lib == old {
+                "1\n"
+            } else {
+                "5\n"
+            })
+        })
+    };
+    for app in [false, true] {
+        assert_eq!(run(old, [app, false, false]), Ok(true), "shared, {app}");
+        assert_eq!(run(old, [app, true, false]), Ok(true), "value, {app}");
+        assert_eq!(run(class, [app, true, false]), Ok(true), "class, {app}");
+        assert!(run(class, [app, false, false]).is_err(), "{app}");
+    }
+}
+
+// The body of a default method calls the functions of its own file.
+#[test]
+fn default_methods_across_modules() {
+    let lib = "interface Base { int n(); default int more() { return helper(this.n()); } }\ninterface Top extends Base { }\nclass A implements Top { int k; int n() { return this.k; } }\nint helper(int n) { return n * 10; }\npublic A make(int n) { return new A(n); }\npublic Top top(int n) { return new A(n); }\npublic <T extends Base> int of(T t) { return t.more(); }\n";
+    let files = [("bell_utils/src/lib.qx", lib)];
+    let entry = "import bell_utils.make;\nimport bell_utils.top;\nimport bell_utils.of;\n\nint helper(int n) { return 0; }\nvoid main() {\n    var a = make(2);\n    var b = top(3);\n    println(\"{} {} {} {}\", a.more(), b.more(), of(a), helper(1));\n}\n";
+    for main in [true, false] {
+        let out = run_editions(entry, &files, 1, [main, true, false]);
+        assert_eq!(out, Ok("20 30 20 0\n".to_string()));
+    }
+}
+
+#[test]
+fn patterns_name_imported_constants() {
+    let files = [(
+        "bell_utils/src/lib.qx",
+        "public final int STONE = 4;\npublic final int DIRT = STONE + 1;\n",
+    )];
+    for import in [
+        "import bell_utils.*;",
+        "import bell_utils.STONE; import bell_utils.DIRT;",
+    ] {
+        let entry = format!("{import}\nvoid main() {{ for i in 3..7 {{ match i {{ STONE | DIRT => {{ println(\"y\"); }} _ => {{ println(\"n\"); }} }} }} }}\n");
+        let out = run_editions(&entry, &files, 1, [true, true, false]);
+        assert_eq!(out, Ok("n\ny\ny\nn\n".to_string()));
+    }
 }

@@ -1,0 +1,79 @@
+// Garbage collector baseline: a level and its entities that point at each other, ticked like a
+// game. Every tick some entities are replaced and each one gets a new position object, so there
+// is garbage in cycles all the time. Prints the longest tick (same algorithm as
+// ../compare/rust/src/bin/tick.rs).
+// Usage: qxide run tick.qx --engine jit --no-budget --edition 2026 -- TICKS
+import std.time;
+
+class Pos {
+    double x;
+    double y;
+    double z;
+}
+
+class Entity {
+    Level level;
+    Entity? target;
+    Pos pos;
+    double vy;
+    int age;
+
+    void tick() {
+        Entity? t = this.target;
+        double pull = 0.0;
+        if t != null { pull = (t.pos.x - this.pos.x) * 0.01; }
+        this.vy = (this.vy - 0.08) * 0.98;
+        double y = this.pos.y + this.vy;
+        if y < 0.0 { y = 0.0 - y; this.vy = 0.0 - this.vy * 0.5; }
+        this.pos = new Pos(this.pos.x + pull, y, this.pos.z + this.level.wind);
+        this.age += 1;
+    }
+}
+
+class Level {
+    Entity?[] entities;
+    double wind;
+    int spawned;
+
+    void spawn(int at) {
+        int k = this.spawned;
+        this.spawned += 1;
+        this.entities[at] = new Entity(this, null, new Pos(k % 256, 64.0, k % 251), 0.0, 0);
+    }
+
+    void tick(int now) {
+        Entity?[] es = this.entities;
+        int n = len(es);
+        for i in 0..n {
+            if (i + now) % 40 == 0 { this.spawn(i); }
+            Entity? e = es[i];
+            if e != null {
+                if (i + now) % 16 == 0 { e.target = es[(i * 7 + now) % n]; }
+                e.tick();
+            }
+        }
+    }
+
+    double sum() {
+        double s = 0.0;
+        for e in this.entities { if e != null { s += e.pos.x + e.pos.y + e.pos.z + e.age; } }
+        return s;
+    }
+}
+
+void main(String[] args) {
+    int ticks = args[0].parseInt();
+    int count = args[1].parseInt();
+    Level level = new Level(new Entity?[count], 0.01, 0);
+    for i in 0..count { level.spawn(i); }
+    long t0 = time.monotonicMillis();
+    long worst = 0;
+    long before = t0;
+    for t in 0..ticks {
+        level.tick(t);
+        long now = time.monotonicMillis();
+        if now - before > worst { worst = now - before; }
+        before = now;
+    }
+    println("result={} ms={} worst={}", level.sum(), before - t0, worst);
+}

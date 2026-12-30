@@ -20,6 +20,11 @@ qxide, out = sys.argv[1], pathlib.Path(sys.argv[2])
 programs = sys.argv[3:]
 out.mkdir(parents=True, exist_ok=True)
 
+# Examples that IBM devices cannot run, with the refusal that must be reported.
+REFUSED = {
+    "conditional_fn.qx": "IBM devices cannot run another `if` inside an `if` on a measured bit",
+}
+
 failed = 0
 for fake in [FakeTorino(), FakeFez(), FakeBrisbane()]:
     config = out / f"{fake.name}.json"
@@ -34,6 +39,15 @@ for fake in [FakeTorino(), FakeFez(), FakeBrisbane()]:
         # Classical-only examples (no measurement) are refused by design: nothing to submit.
         if run.returncode != 0 and "measures no qubits" in run.stderr:
             print(f"skip {name}: measures no qubits")
+            continue
+        refusal = REFUSED.get(pathlib.Path(program).name)
+        if refusal:
+            if run.returncode != 0 and refusal in run.stderr:
+                print(f"skip {name}: refused as expected")
+            else:
+                failed += 1
+                print(f"FAIL {name}: expected the refusal {refusal!r}, got exit {run.returncode}: "
+                      f"{run.stderr.strip()}")
             continue
         if run.returncode != 0:
             # Any other refusal is a failure.

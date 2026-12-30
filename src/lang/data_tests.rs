@@ -200,7 +200,10 @@ fn deepest_json_near_the_call_depth_limit() {
     let pretty = 2 * n + (0..n - 1).map(|k| 2 + 2 * k + 2 * (k + 1)).sum::<usize>();
     let out = std::thread::Builder::new()
         .stack_size(super::STACK_SIZE)
-        .spawn(move || run_ok(&src))
+        .spawn(move || {
+            super::stack::own(super::STACK_SIZE);
+            run_ok(&src)
+        })
         .unwrap()
         .join()
         .unwrap();

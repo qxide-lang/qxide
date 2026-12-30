@@ -1,0 +1,678 @@
+Small Java programs and what Java prints for them, written by hand from the language rules.
+A case is the body of `main`; with a `main:` line, what is above it goes outside `main`.
+A line `!J0301` instead of output means that the porter must report that code.
+
+=== precedence of bits and comparisons
+int a = 6, b = 3;
+System.out.println((a & b) == 2);
+System.out.println(a + b << 1 & 0xF ^ 1);
+System.out.println((a | b) != 7 || (a ^ b) > 4);
+---
+true
+3
+true
+
+=== int arithmetic wraps and truncates
+int m = Integer.MAX_VALUE; m++;
+System.out.println(m + " " + (-7 / 2) + " " + (-7 % 2) + " " + (-8 >>> 28) + " " + (1 << 33) + " " + (1L << 33));
+System.out.println((byte) 200 + " " + (short) 70000 + " " + (int) 3e10 + " " + (long) -2.9 + " " + (int) Double.NaN);
+System.out.println(Integer.MIN_VALUE / -1);
+---
+-2147483648 -3 -1 15 2 8589934592
+-56 4464 2147483647 -2 0
+-2147483648
+
+=== compound assignment narrows
+byte b = 127; b += 1;
+short s = 10; s *= 10000;
+int i = 5; i += 1.7; i -= 0.5;
+char c = 'a'; c += 2; c++;
+long n = 1; n <<= 40; n >>>= 1;
+System.out.println(b + " " + s + " " + i + " " + c + " " + n);
+---
+-128 -31072 5 d 549755813888
+
+=== a character is a number and a text
+char c = 'a';
+System.out.println(c + 1);
+System.out.println((char) (c + 1));
+System.out.println("" + c + 1);
+System.out.println('a' + 'b' + "c");
+System.out.println("x" + 'a' + 'b');
+int d = '7' - '0';
+System.out.println(d * 2);
+---
+98
+b
+a1
+195c
+xab
+14
+
+=== characters of a string
+String s = "Hello, World";
+int upper = 0, l = 0;
+for (int i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    if (c >= 'A' && c <= 'Z') upper++;
+    if (c == 'l') l++;
+}
+System.out.println(upper + " " + l + " " + s.hashCode() + " " + s.indexOf('o') + " " + s.lastIndexOf('o'));
+---
+2 3 -505841268 4 8
+
+=== increments inside expressions
+int i = 1;
+int a = i++ + ++i;
+int b = i-- * 2 + i;
+int[] x = {0, 0, 0, 0};
+int k = 0;
+x[k++] = k;
+x[k++] += k;
+System.out.println(a + " " + b + " " + i + " " + x[0] + x[1] + " " + k);
+---
+4 8 2 12 2
+
+=== short circuit keeps side effects
+static int calls = 0;
+static boolean hit(boolean v) { calls++; return v; }
+main:
+int i = 0;
+boolean p = hit(false) && i++ > 0;
+boolean q = hit(true) || i++ > 0;
+boolean r = hit(true) && i++ == 0;
+boolean s = hit(false) | hit(true);
+System.out.println(p + " " + q + " " + r + " " + s + " " + i + " " + calls);
+---
+false true true true 1 5
+
+=== continue runs the update of a for loop
+int sum = 0;
+for (int i = 0; i < 10; i += 2) {
+    if (i == 4) continue;
+    sum += i;
+}
+for (int i = 0, j = 10; i < j; i++, j--) sum += j - i;
+System.out.println(sum);
+---
+46
+
+=== the bound of a loop is read every time
+int n = 3, k = 0;
+for (int i = 0; i < n; i++) { if (i == 1) n = 6; k++; }
+int last = 0;
+for (int i = 0; i < 5; i++) { if (i == 2) i++; last = i; k += 10; }
+System.out.println(k + " " + last);
+---
+46 4
+
+=== do while with continue
+int i = 0, seen = 0;
+do {
+    i++;
+    if (i == 2) continue;
+    seen += i;
+} while (i < 4);
+System.out.println(i + " " + seen);
+---
+4 8
+
+=== labels
+int found = -1, steps = 0;
+outer:
+for (int i = 0; i < 5; i++) {
+    for (int j = 0; j < 5; j++) {
+        steps++;
+        if (j > i) continue outer;
+        if (i * j == 6) { found = i * 10 + j; break outer; }
+    }
+}
+System.out.println(found + " " + steps);
+---
+32 12
+
+=== switch falls through
+static String f(int n) {
+    String s = "";
+    switch (n) {
+        case 1: s += "one ";
+        case 2:
+        case 3: s += "few "; break;
+        case 10: return "ten";
+        default: s += "many ";
+        case 20: s += "end ";
+    }
+    return s + n;
+}
+main:
+System.out.println(f(1) + "|" + f(3) + "|" + f(10) + "|" + f(7) + "|" + f(20));
+---
+one few 1|few 3|ten|many end 7|end 20
+
+=== break inside a switch inside a loop
+int n = 0;
+for (int i = 0; i < 6; i++) {
+    switch (i % 3) {
+        case 0:
+            if (i == 3) break;
+            n += 1;
+            break;
+        case 1:
+            if (i == 4) continue;
+            n += 10;
+            break;
+        default:
+            n += 100;
+    }
+    n += 1000;
+}
+System.out.println(n);
+---
+5211
+
+=== switch on text and arrow cases
+static int days(String m, boolean leap) {
+    return switch (m) {
+        case "feb" -> leap ? 29 : 28;
+        case "apr", "jun", "sep", "nov" -> 30;
+        default -> {
+            int d = 30;
+            yield d + 1;
+        }
+    };
+}
+main:
+String kind = "b";
+switch (kind) { case "a" -> System.out.println("A"); case "b" -> System.out.println("B"); }
+System.out.println(days("feb", true) + days("jun", false) + days("jul", false));
+---
+B
+90
+
+=== conditional values
+static String size(int n) { return n < 10 ? "small" : n < 100 ? "medium" : "large"; }
+main:
+int[] a = {3, 0};
+int safe = a[1] == 0 ? -1 : a[0] / a[1];
+String s = null;
+String t = s == null ? "none" : s.toUpperCase();
+System.out.println(size(5) + size(50) + size(500) + safe + t + (a.length > 1 ? 'y' : 'n'));
+---
+smallmediumlarge-1noney
+
+=== real numbers as text
+double d = 100;
+float f = 1.1f;
+System.out.println(d + " " + d / 3 + " " + 1e10 + " " + 1e-5 + " " + 1.0E7 + " " + 9999999.0);
+System.out.println(f + " " + f * 3 + " " + (double) f + " " + 1.0f / 0 + " " + -0.0);
+System.out.println(0.1 + 0.2);
+---
+100.0 33.333333333333336 1.0E10 1.0E-5 1.0E7 9999999.0
+1.1 3.3000002 1.100000023841858 Infinity -0.0
+0.30000000000000004
+
+=== rounding
+System.out.println(Math.round(-2.5) + " " + Math.round(2.5) + " " + Math.round(1.4f) + " " + Math.rint(2.5));
+System.out.println(Math.floorMod(-3, 5) + " " + Math.abs(Integer.MIN_VALUE) + " " + Math.max(-0.0, 0.0) + " " + Math.sqrt(2));
+---
+-2 3 1 2.0
+2 -2147483648 0.0 1.4142135623730951
+
+=== formatted text
+System.out.println(String.format("%d|%5d|%-5d|%05d|%x|%s|%c|%b|%%", 42, 42, 42, 42, 255, "s", 'c', true));
+System.out.printf("%.2f %8.3f %,d%n", 3.14159, 2.0, 1234567);
+System.out.println(String.format("%-6s|%6s|%.1f", "ab", "cd", 0.25));
+---
+42|   42|42   |00042|ff|s|c|true|%
+3.14    2.000 1,234,567
+ab    |    cd|0.3
+
+=== string methods
+String s = "  Hello World  ";
+System.out.println("[" + s.trim() + "]" + s.length() + s.trim().substring(6) + s.contains("lo W"));
+String[] p = "a,b,,c,,".split(",");
+System.out.println(p.length + p[0] + p[3] + "x".compareTo("abc") + "abc".equals("abc") + "Ab".equalsIgnoreCase("aB"));
+System.out.println(String.join("-", "a", "b", "c") + "ab".repeat(2) + "banana".replace('a', 'o') + "a.b".indexOf(".") + "".isEmpty());
+---
+[Hello World]15Worldtrue
+4ac23truetrue
+a-b-cababbonono1true
+
+=== a string builder
+StringBuilder sb = new StringBuilder();
+for (int i = 0; i < 3; i++) sb.append(i).append(',');
+sb.append(1.5).append('x').append(true).append(2L);
+sb.setLength(sb.length() - 1);
+System.out.println(sb + "|" + sb.length() + "|" + sb.reverse().toString());
+---
+0,1,2,1.5xtrue|14|eurtx5.1,2,1,0
+
+=== arrays
+int[] a = new int[5];
+for (int i = 0; i < a.length; i++) a[i] = i * i;
+int[][] g = new int[2][3];
+g[1][2] = 7;
+int[] c = a.clone();
+c[0] = 9;
+long total = 0;
+for (int v : a) total += v;
+String[] names = new String[2];
+names[0] = "x";
+System.out.println(total + " " + g[1][2] + g[0].length + " " + a[0] + c[0] + " " + names[0] + names[1]);
+System.out.println(java.util.Arrays.toString(a));
+---
+30 73 09 xnull
+[0, 1, 4, 9, 16]
+
+=== null flows and text
+static String name(int n) { return n > 0 ? "n" + n : null; }
+main:
+String a = name(1), b = name(0);
+System.out.println(a + b + (b == null) + (a != null && a.length() == 2));
+---
+n1nulltruetrue
+
+=== a null receiver stops the program
+static String none() { return null; }
+main:
+System.out.println("before");
+System.out.println(none().length());
+---
+before
+!stops
+
+=== constructors
+static class Point {
+    final int x, y;
+    String label = "p";
+    Point(int x, int y) { this.x = x; this.y = y; }
+    Point(int v) { this(v, v); label = "d" + v; }
+    Point() { this(0); }
+    int dist(Point o) { return Math.abs(x - o.x) + Math.abs(y - o.y); }
+    @Override public String toString() { return label + "(" + x + "," + y + ")"; }
+}
+main:
+Point a = new Point(1, 2), b = new Point(5), c = new Point();
+System.out.println(a + " " + b + " " + c + " " + a.dist(b));
+---
+p(1,2) d5(5,5) d0(0,0) 7
+
+=== a constructor that calls a method
+static abstract class Base {
+    String log = "";
+    Base() { log += "base "; init(); }
+    abstract void init();
+}
+static class Derived extends Base {
+    int n = 7;
+    String s = "set";
+    Derived() { super(); log += "derived " + n; }
+    void init() { log += "init " + n + s + " "; }
+}
+main:
+System.out.println(new Derived().log);
+---
+base init 0null derived 7
+
+=== inheritance and dispatch
+interface Shape { double area(); default String info() { return name() + " " + area(); } String name(); }
+static abstract class Named implements Shape {
+    private final String name;
+    Named(String name) { this.name = name; }
+    public String name() { return name; }
+}
+static class Square extends Named {
+    final double side;
+    Square(double side) { this("square", side); }
+    Square(String n, double side) { super(n); this.side = side; }
+    public double area() { return side * side; }
+}
+static class Cube extends Square {
+    Cube(double side) { super("cube", side); }
+    @Override public double area() { return 6 * super.area(); }
+    @Override public String info() { return "3d " + super.info(); }
+}
+main:
+Shape[] all = {new Square(1.5), new Cube(2)};
+for (Shape s : all) System.out.println(s.info());
+Shape s = all[1];
+if (s instanceof Square q && q.side == 2) System.out.println("side " + q.side + (s instanceof Cube));
+---
+square 2.25
+3d cube 24.0
+side 2.0true
+
+=== overloads
+static String f(int a) { return "int"; }
+static String f(long a) { return "long"; }
+static String f(double a) { return "double"; }
+static String f(String a) { return "text"; }
+static String f(Object a) { return "object"; }
+static String f(int a, int... rest) { return "many" + rest.length; }
+main:
+byte b = 1;
+System.out.println(f(b) + f(1L) + f(1f) + f("s") + f(1, 2, 3) + f('c'));
+---
+!J0201
+
+=== overloads of primitives and text
+static String f(int a) { return "int"; }
+static String f(long a) { return "long"; }
+static String f(double a) { return "double"; }
+static String f(String a) { return "text"; }
+static String f(int a, int... rest) { return "many" + rest.length; }
+main:
+byte b = 1;
+System.out.println(f(b) + f(1L) + f(1f) + f("s") + f(1, 2, 3) + f('c'));
+---
+intlongdoubletextmany2int
+
+=== static state
+static class Counter {
+    static int made = 0;
+    static final int LIMIT = 3;
+    static final int[] TABLE = {5, 6, 7};
+    final int id;
+    Counter() { id = ++made; }
+    static int left() { return LIMIT - made; }
+}
+main:
+new Counter(); new Counter();
+System.out.println(Counter.made + " " + Counter.left() + " " + new Counter().id + " " + Counter.TABLE[1]);
+Counter.TABLE[1]++;
+System.out.println(Counter.TABLE[1] + Counter.made);
+---
+2 1 3 6
+10
+
+=== linked nodes with null
+static class Node { int v; Node next; Node(int v, Node next) { this.v = v; this.next = next; } }
+static Node reverse(Node n) {
+    Node done = null;
+    while (n != null) { Node rest = n.next; n.next = done; done = n; n = rest; }
+    return done;
+}
+main:
+Node head = null;
+for (int i = 0; i < 4; i++) head = new Node(i, head);
+String s = "";
+for (Node n = reverse(head); n != null; n = n.next) s += n.v;
+System.out.println(s);
+---
+0123
+
+=== generic classes and methods
+static class Stack<T> {
+    private Object unused;
+    private T[] items;
+    private int size;
+    Stack(T[] room) { items = room; }
+    void push(T t) { items[size++] = t; }
+    T pop() { T t = items[--size]; items[size] = null; return t; }
+    boolean isEmpty() { return size == 0; }
+}
+static <T> T last(Stack<T> s) { T x = null; while (!s.isEmpty()) x = s.pop(); return x; }
+main:
+Stack<String> s = new Stack<>(new String[4]);
+s.push("a"); s.push("b"); s.push("c");
+System.out.println(s.pop() + last(s) + last(s));
+---
+!J0201
+
+=== generic pair and stack
+static class Pair<A, B> {
+    final A first; final B second;
+    Pair(A a, B b) { first = a; second = b; }
+    A first() { return first; }
+    <C> Pair<A, C> with(C c) { return new Pair<>(first, c); }
+}
+static class Stack<T> {
+    private T[] items;
+    private int size;
+    Stack(T[] room) { items = room; }
+    void push(T t) { items[size++] = t; }
+    T pop() { T t = items[--size]; items[size] = null; return t; }
+    boolean isEmpty() { return size == 0; }
+}
+static <T> T last(Stack<T> s) { T x = null; while (!s.isEmpty()) x = s.pop(); return x; }
+main:
+Stack<String> s = new Stack<>(new String[4]);
+s.push("a"); s.push("b"); s.push("c");
+System.out.println(s.pop() + last(s) + last(s));
+Pair<String, Integer> p = new Pair<>("k", 5);
+System.out.println(p.first() + (p.second + 1) + p.with(2.5).second);
+---
+canull
+k62.5
+
+=== lambdas
+interface Op { int apply(int a, int b); }
+static int fold(int[] xs, int start, Op op) { int r = start; for (int x : xs) r = op.apply(r, x); return r; }
+static int twice(int x) { return 2 * x; }
+main:
+int[] xs = {1, 2, 3, 4};
+int k = 10;
+Op weird = (a, b) -> { int t = a * k; return t + b; };
+System.out.println(fold(xs, 0, (a, b) -> a + b) + " " + fold(xs, 0, weird) + " " + fold(xs, 5, Math::max));
+java.util.function.Function<Integer, Integer> g = x -> x + 1;
+java.util.function.IntUnaryOperator h = Main::twice;
+java.util.function.Supplier<String> t = () -> "s" + k;
+System.out.println(g.apply(4) + h.applyAsInt(4) + t.get());
+---
+10 1234 5
+13s10
+
+=== lists
+java.util.List<Integer> l = new java.util.ArrayList<>();
+for (int i = 5; i > 0; i--) l.add(i * 10);
+l.remove(1);
+l.remove(Integer.valueOf(10));
+l.add(0, 7);
+int sum = 0;
+for (int v : l) sum += v;
+System.out.println(l + " " + sum + " " + l.contains(30) + l.indexOf(20) + l.get(2) + l.set(0, 8) + l.size());
+java.util.Collections.sort(l);
+System.out.println(l);
+l.sort((a, b) -> b - a);
+System.out.println(l);
+---
+[7, 50, 30, 20] 107 true33074
+[8, 20, 30, 50]
+[50, 30, 20, 8]
+
+=== a hash map in Java's order
+java.util.Map<String, Integer> m = new java.util.HashMap<>();
+for (String w : "one two three four two one two".split(" ")) m.put(w, m.getOrDefault(w, 0) + 1);
+System.out.println(m);
+int total = 0;
+for (java.util.Map.Entry<String, Integer> e : m.entrySet()) total = total * 10 + e.getValue();
+Integer none = m.get("zero");
+System.out.println(total + " " + (none == null) + " " + m.get("two") + m.containsKey("four") + m.size());
+for (String k : m.keySet()) System.out.print(k + ";");
+System.out.println();
+---
+{four=1, one=2, two=3, three=1}
+1231 true 3true4
+four;one;two;three;
+
+=== map values that may be missing
+java.util.Map<String, Integer> m = new java.util.HashMap<>();
+Integer old = m.put("a", 1);
+Integer now = m.put("a", 2);
+int sum = now + m.get("a");
+System.out.println(old + " " + now + " " + sum + " " + m.remove("zz"));
+java.util.Map<Integer, String> n = new java.util.HashMap<>();
+n.put(3, "c");
+String c = n.get(3), d = n.get(4);
+System.out.println(c + d + (d != null ? d.length() : -1));
+---
+null 1 3 null
+cnull-1
+
+=== sets and queues
+java.util.Set<Integer> s = new java.util.HashSet<>();
+for (int x : new int[]{33, 1, 17, 5, 1}) System.out.print(s.add(x) + " ");
+System.out.println(s + " " + s.contains(17));
+java.util.Deque<Integer> q = new java.util.ArrayDeque<>();
+q.push(1); q.push(2); q.addLast(3);
+System.out.println(q.pop() + "" + q.peekLast() + q.pollFirst() + q.size() + q.poll() + q.poll());
+java.util.PriorityQueue<Integer> h = new java.util.PriorityQueue<>();
+for (int x : new int[]{4, 1, 3}) h.add(x);
+System.out.println(h.poll() + "" + h.poll() + h.poll() + h.poll());
+---
+true true true true false [33, 1, 17, 5] true
+23113null
+134null
+
+=== enums
+enum Color { RED, GREEN, BLUE; Color next() { return values()[(ordinal() + 1) % values().length]; } }
+static int code(Color c) {
+    switch (c) { case RED: return 1; case GREEN: return 2; default: return 3; }
+}
+main:
+Color c = Color.BLUE;
+System.out.println(c + " " + c.next() + " " + code(c.next()) + (c == Color.BLUE) + (c != Color.RED) + c.ordinal());
+for (Color x : Color.values()) System.out.print(x.name().charAt(0));
+System.out.println(Color.valueOf("GREEN").compareTo(Color.RED));
+---
+BLUE RED 1truetrue2
+RGB1
+
+=== enums with fields
+enum Planet {
+    EARTH(5.976e24, 6.37814e6), MARS(6.421e23, 3.3972e6);
+    private final double mass, radius;
+    Planet(double mass, double radius) { this.mass = mass; this.radius = radius; }
+    double density() { return mass / (radius * radius * radius); }
+    boolean heavy() { return this == EARTH; }
+}
+main:
+for (Planet p : Planet.values()) System.out.println(p + " " + p.mass + " " + p.heavy() + " " + (p.density() > 0));
+---
+EARTH 5.976E24 true true
+MARS 6.421E23 false true
+
+=== records
+record Vec(int x, int y) {
+    Vec { if (x < 0) x = 0; }
+    Vec plus(Vec o) { return new Vec(x + o.x, y + o.y()); }
+    static Vec zero() { return new Vec(0, 0); }
+}
+main:
+Vec a = new Vec(1, 2), b = new Vec(-5, 3);
+System.out.println(a.plus(b) + " " + a.equals(new Vec(1, 2)) + (a == new Vec(1, 2)) + " " + a.hashCode() + Vec.zero());
+java.util.Map<Vec, String> m = new java.util.HashMap<>();
+m.put(a, "found");
+System.out.println(m.get(new Vec(1, 2)) + m.get(b));
+---
+Vec[x=1, y=5] truefalse 33Vec[x=0, y=0]
+foundnull
+
+=== equals and hashCode
+static class Key {
+    final String s; final int n;
+    Key(String s, int n) { this.s = s; this.n = n; }
+    @Override public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof Key)) return false;
+        Key k = (Key) o;
+        return n == k.n && s.equals(k.s);
+    }
+    @Override public int hashCode() { return 31 * s.hashCode() + n; }
+}
+main:
+java.util.Set<Key> set = new java.util.HashSet<>();
+set.add(new Key("a", 1)); set.add(new Key("a", 1)); set.add(new Key("b", 1));
+System.out.println(set.size() + " " + new Key("a", 1).equals(new Key("a", 1)) + new Key("a", 1).equals(null) + new Key("a", 2).hashCode());
+---
+2 truefalse3009
+
+=== the random generator
+java.util.Random r = new java.util.Random(42);
+System.out.println(r.nextInt() + " " + r.nextInt() + " " + new java.util.Random(42).nextInt(10) + " " + new java.util.Random(0).nextDouble());
+---
+-1170105035 234785527 0 0.730967787376657
+
+=== an uncaught exception
+static int check(int n) { if (n < 0) throw new IllegalArgumentException("negative: " + n); return n; }
+main:
+System.out.println(check(3));
+System.out.println(check(-3));
+---
+3
+!stops
+
+=== dividing by zero stops
+int z = 0;
+System.out.println("a");
+System.out.println(1 / z);
+---
+a
+!stops
+
+=== names that Qxide reserves
+static int t(int let) { return let + 1; }
+static int reset() { return 5; }
+main:
+int fn = 1, loop = 2, match = 3, len = 4;
+int[] use = {fn, loop};
+System.out.println(t(fn) + reset() + loop + match + len + use.length);
+---
+18
+
+=== braces and escapes
+System.out.println("{}" + "{x}" + "\t|\"\\" + "\u0041" + 'q' + '\'' + '\\');
+---
+{}{x}	|"\Aq'\
+
+=== variables of the same name in turn
+int s = 0;
+for (int i = 0; i < 3; i++) s += i;
+for (long i = 5; i > 0; i -= 2) s += i;
+{ int k = 1; s += k; }
+{ String k = "k"; s += k.length(); }
+System.out.println(s);
+---
+14
+
+=== assignments as values
+int a, b, c;
+a = b = c = 4;
+int[] x = new int[3];
+int i = 0;
+x[i] = i = 2;
+int n = 0, line;
+while ((line = n * n) < 20) n++;
+System.out.println(a + b + c + " " + x[0] + x[2] + i + " " + line + n);
+---
+12 202 255
+
+=== strings in a switch and a nested ternary with side effects
+int[] c = {0};
+int v = c[0]++ == 0 ? c[0]++ * 10 : c[0]--;
+int w = c[0] > 5 ? c[0]++ : c[0] > 1 ? c[0] += 5 : 0;
+System.out.println(v + " " + w + " " + c[0]);
+---
+10 7 7
+
+=== integers that are compared as objects
+Integer a = 1000, b = 1000;
+System.out.println(a == b);
+---
+!J0401
+
+=== strings that are compared as objects
+String a = "x", b = "xy".substring(0, 1);
+System.out.println(a == b);
+---
+!J0401
+
+=== a try block is not ported
+try { System.out.println(1); } catch (RuntimeException e) { System.out.println(2); }
+---
+!J0201
+
+=== an unknown library call is not ported
+System.out.println(Runtime.getRuntime().availableProcessors());
+---
+!J0301

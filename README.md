@@ -9,7 +9,7 @@
 
 [Korean](README.ko.md) · [qxide.dev](https://qxide.dev)
 
-Qxide is a programming language for classical and quantum computers with Java/C-style syntax and compile-time qubit safety that compiles quantum code to OpenQASM 3.
+Qxide (pronounced "Q-oxide") is a programming language for classical and quantum computers with Java/C-style syntax and compile-time qubit safety that compiles quantum code to OpenQASM 3.
 
 The `qxide` command-line tool simulates `.qx` programs with built-in state-vector and stabilizer simulators (`qxide run`), checks them (`qxide check`), and exports them to OpenQASM 3 (`qxide qasm`). The same `qxide` crate can also be used directly as a Rust library. Version 0.9.0 is still an early experiment. It adds general-purpose features for the classical part of a program (`while`, arrays, structs, enums and `match`, generics, `Result`/`Option` with `?`, interfaces, collections, command-line arguments and `std.io`), the `build`, `test`, `doc` and `bench` commands, and ships the Cranelift JIT (`--engine jit`) in the prebuilt binaries; both the language and APIs may still change.
 
@@ -140,6 +140,9 @@ note: qubit consumed here
 
 - Types: `int` (64-bit), `double`, `boolean`, `Qubit`, `QReg`, `Bit`, `BitReg`, and `final` declarations
 - Gates and operations: `h`, `x`, `z`, `s`, `sdg`, `t`, `tdg`, `rx`, `ry`, `rz`, `cx`, `ccx`, `reset`, `measure`, `discard`
+- Standard gates under their OpenQASM and Qiskit names (`y`, `cz`, `swap`, `cp`, `u`, `rzz`, `ecr` and more, 53 in all), with angles after the qubits: `cp(a, b, PI / 4)`
+- `adjoint f(q);` and `control(c) f(q);` for every function that only applies gates (see `examples/qx/fourier.qx`)
+- OpenQASM: `qxide qasm program.qx` writes OpenQASM 3, `qxide qasm circuit.qasm` reads OpenQASM 2 or 3 and writes it back; `--optimize` removes two-qubit gates that are not needed
 - Control flow: `if` on a measured `Bit` lowers to a classical feed-forward branch in OpenQASM 3
 - Register output: `r.toBinary()` and `r.asInt()`
 - Qubit functions: parameters borrowed by default or moved with `consume`, `Qubit`/`QReg` return values, and gate-only calls inside `if` on a measured `Bit` (see `examples/qx/functions.qx`, `examples/qx/teleport_fn.qx`)
@@ -249,9 +252,8 @@ The library also provides registers, mid-circuit measurement with `if_one`/`if_z
 
 ## Status
 
-- `.qx` programs currently run in a tree-walking interpreter.
-- A typed IR and native code generation (Cranelift first, LLVM optional) are planned; no performance claims are made before benchmarks exist.
-- Submitting jobs to physical quantum hardware is not implemented yet.
+- `.qx` programs run in a tree-walking interpreter by default. `--engine ir` runs them on a typed IR, and `--engine jit` compiles the classical part to native code with Cranelift. The prebuilt binaries include the JIT; a build from source needs `--features jit`. An LLVM backend has not been started.
+- `qxide run --backend ibm:<device>` submits a circuit to IBM Quantum. It has only been tested against a local stand-in server, so look at the circuit with `--dry-run` first.
 - See [ROADMAP.md](ROADMAP.md) (Korean) and [docs/design/qx-language.md](docs/design/qx-language.md) for current plans and design details.
 
 ## Links

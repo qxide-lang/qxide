@@ -74,6 +74,10 @@ test("declarations, keywords, types and calls", () => {
   assert.equal(scopeOf(src, "PI"), "constant.language.pi.qx");
   assert.equal(scopeOf(src, "2.5e1"), "constant.numeric.float.qx");
   assert.equal(scopeOf(src, "measure"), "support.function.builtin.qx");
+  assert.equal(scopeOf("    xx_plus_yy(a, b, t, f);", "xx_plus_yy"), "support.function.builtin.qx");
+  assert.equal(scopeOf("    adjoint turn(q);", "adjoint"), "keyword.other.modifier.qx");
+  assert.equal(scopeOf("    control(c, d[0]) turn(q);", "control"), "keyword.other.modifier.qx");
+  assert.equal(scopeOf("    int control = 1;", " control "), "source.qx");
   assert.equal(scopeOf(src, " done"), "comment.line.double-slash.qx");
   assert.equal(scopeOf(src, "boolean"), "storage.type.primitive.qx");
   assert.equal(scopeOf(src, "true"), "constant.language.boolean.qx");
@@ -104,6 +108,10 @@ test("declarations, keywords, types and calls", () => {
   assert.equal(scopeOf(shapes, "this"), "variable.language.this.qx");
   assert.equal(scopeOf(shapes, "T"), "entity.name.type.parameter.qx");
   assert.equal(scopeOf("interface Ordered<T> { int compare(T o); }", "Ordered"), "entity.name.type.qx");
+  const above = "interface Solid extends Shape, Sized {\n  default int f() { return 1; }\n}";
+  assert.equal(scopeOf(above, "extends"), "keyword.other.extends.qx");
+  assert.equal(scopeOf(above, "default"), "storage.modifier.default.qx");
+  assert.equal(scopeOf("int default = 1;", " default "), "source.qx");
   assert.equal(scopeOf("int interface = 1;", " interface "), "source.qx");
   assert.equal(scopeOf('extern "m" double cos(double x);', "extern"), "storage.modifier.extern.qx");
   assert.equal(scopeOf("int extern = 1;", " extern "), "source.qx");

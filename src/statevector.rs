@@ -1,5 +1,6 @@
 // Dense state-vector backend: 2^n complex amplitudes.
 
+use crate::gates::MatrixOp;
 use crate::rng::SplitMix64;
 use crate::{Gate, Op};
 
@@ -98,6 +99,7 @@ fn exec(ops: &[Op], state: &mut [C], bits: &mut [bool], rng: &mut SplitMix64) {
                     }
                 }
             }
+            Op::Matrix(m) => apply(m, state),
             &Op::Measure { qubit, bit } => {
                 bits[bit] = collapse(state, qubit, rng);
             }
@@ -117,6 +119,36 @@ fn exec(ops: &[Op], state: &mut [C], bits: &mut [bool], rng: &mut SplitMix64) {
                     exec(body, state, bits, rng);
                 }
             }
+        }
+    }
+}
+
+// The plain way for any gate with a matrix: the 2^n amplitudes that differ only in the n target
+// bits are gathered, multiplied by the matrix and written back.
+fn apply(op: &MatrixOp, state: &mut [C]) {
+    let m = op.base.matrix();
+    let on: usize = op.controls.iter().map(|&q| 1 << q).sum();
+    let targets: usize = op.targets.iter().map(|&q| 1 << q).sum();
+    // The state index bits of each matrix index.
+    let spread: Vec<usize> = (0..1usize << op.targets.len())
+        .map(|k| {
+            let bits = op.targets.iter().enumerate();
+            bits.map(|(j, &q)| ((k >> j) & 1) << q).sum()
+        })
+        .collect();
+    let mut old = vec![C::ZERO; spread.len()];
+    for i in 0..state.len() {
+        if i & targets != 0 || i & on != on {
+            continue;
+        }
+        for (a, s) in old.iter_mut().zip(&spread) {
+            *a = state[i | s];
+        }
+        for (row, s) in m.chunks(old.len()).zip(&spread) {
+            state[i | s] = row
+                .iter()
+                .zip(&old)
+                .fold(C::ZERO, |sum, (&x, &a)| sum + x * a);
         }
     }
 }
@@ -143,15 +175,15 @@ fn collapse(state: &mut [C], q: usize, rng: &mut SplitMix64) -> bool {
     one
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct C {
     pub(crate) re: f64,
     pub(crate) im: f64,
 }
 
 impl C {
-    const ZERO: C = C { re: 0.0, im: 0.0 };
-    const ONE: C = C { re: 1.0, im: 0.0 };
+    pub(crate) const ZERO: C = C { re: 0.0, im: 0.0 };
+    pub(crate) const ONE: C = C { re: 1.0, im: 0.0 };
     fn scale(self, k: f64) -> C {
         C {
             re: self.re * k,
@@ -162,7 +194,7 @@ impl C {
         self.re * self.re + self.im * self.im
     }
     // e^{iφ}
-    fn cis(phi: f64) -> C {
+    pub(crate) fn cis(phi: f64) -> C {
         let (im, re) = phi.sin_cos();
         C { re, im }
     }

@@ -1,10 +1,18 @@
-# Rust versions of the Qxide comparison benchmarks (bench/compare/qx): same algorithms, std only.
-# A workspace of its own, so it is not part of the qxide build.
+# Rust versions of the Qxide comparison benchmarks (bench/compare/qx): same algorithms, and the
+# allocator of the `qxide` command (src/lib.rs). A workspace of its own, so it is not part of the
+# qxide build.
 [package]
 name = "qxide-compare"
 version = "0.0.0"
 edition = "2021"
 publish = false
+
+[features]
+# The system allocator instead of mimalloc.
+system = []
+
+[dependencies]
+mimalloc = "0.1.52"
 
 [workspace]
 

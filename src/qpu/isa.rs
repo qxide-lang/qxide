@@ -1,12 +1,12 @@
-//! Rewrites the OpenQASM 3 that `Circuit::to_qasm` prints into an ISA circuit for one device:
-//! only the device's native gates, on physical qubits (`$n`) that the device couples.
+//! Rewrites a circuit into an ISA circuit for one device: only the device's native gates, on
+//! physical qubits (`$n`) that the device couples.
 //!
-//! The input is our own emitter's subset (see `parse`), never arbitrary OpenQASM. The output is
-//! exact up to a global phase: `rz`/`sx`/`x` for one-qubit gates, `cz`, `ecr` or `cx` for two.
-//! SWAPs move qubits next to each other; inside an `if` they are undone before the block ends,
-//! so the qubit layout never depends on a measured bit.
+//! `Circuit::compile` places and moves the qubits and leaves `cx` and one-qubit gates. This module
+//! turns those into `rz`/`sx`/`x` and the device's own `cz`, `ecr` or `cx`, in the direction in
+//! which it is calibrated. It reads them from the OpenQASM that `Circuit::to_qasm` prints (see
+//! `parse`), never from arbitrary OpenQASM.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::fmt::Write as _;
 
@@ -36,14 +36,14 @@ pub enum G1 {
     Rx(f64),
     Ry(f64),
     Rz(f64),
+    U(f64, f64, f64),
 }
 
-/// One operation of the logical circuit (`q[i]` and `c[k]` indices).
+/// One operation of a circuit in OpenQASM (`q[i]` and `c[k]` indices).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     G1(G1, usize),
     Cx(usize, usize),
-    Ccx(usize, usize, usize),
     Measure {
         qubit: usize,
         bit: usize,
@@ -110,7 +110,8 @@ pub struct Isa {
     pub final_layout: Vec<usize>,
 }
 
-/// Parses the subset of OpenQASM 3 that `Circuit::to_qasm` prints.
+/// Parses the subset of OpenQASM 3 that `Circuit::to_qasm` prints for a circuit that
+/// `Circuit::optimize` or `Circuit::compile` made.
 pub fn parse(src: &str) -> Result<Logical, String> {
     let mut lines = src.lines().map(str::trim).filter(|l| !l.is_empty());
     let mut header = |want: &str| match lines.next() {
@@ -174,11 +175,13 @@ pub fn parse(src: &str) -> Result<Logical, String> {
             } else if let Some(r) = rest.strip_prefix("reset ") {
                 current.push(Op::Reset(q(r)?));
             } else {
-                let (gate, args) = rest.split_once(' ').ok_or("bad operation")?;
+                // The angles of a gate have spaces between them too.
+                let end = rest.find(')').map_or(0, |i| i + 1);
+                let space = rest[end..].find(' ').ok_or("bad operation")?;
+                let (gate, args) = rest.split_at(end + space);
                 let args: Vec<&str> = args.split(',').collect();
                 let op = match (gate, args.as_slice()) {
                     ("cx", [a, b]) => Op::Cx(q(a)?, q(b)?),
-                    ("ccx", [a, b, t]) => Op::Ccx(q(a)?, q(b)?, q(t)?),
                     (g, [a]) => Op::G1(gate1(g)?, q(a)?),
                     _ => return Err(format!("bad operation `{line}`")),
                 };
@@ -209,11 +212,13 @@ fn number(s: &str) -> Result<usize, String> {
 fn gate1(g: &str) -> Result<G1, String> {
     if let Some((name, angle)) = g.strip_suffix(')').and_then(|g| g.split_once('(')) {
         // `{:?}` of an `f64` parses back to the same value.
-        let a: f64 = angle.parse().map_err(|_| format!("bad angle `{angle}`"))?;
-        return match name {
-            "rx" => Ok(G1::Rx(a)),
-            "ry" => Ok(G1::Ry(a)),
-            "rz" => Ok(G1::Rz(a)),
+        let angles: Result<Vec<f64>, _> = angle.split(',').map(|a| a.trim().parse()).collect();
+        let angles = angles.map_err(|_| format!("bad angle `{angle}`"))?;
+        return match (name, angles.as_slice()) {
+            ("rx", &[a]) => Ok(G1::Rx(a)),
+            ("ry", &[a]) => Ok(G1::Ry(a)),
+            ("rz", &[a]) => Ok(G1::Rz(a)),
+            ("u3", &[a, b, c]) => Ok(G1::U(a, b, c)),
             _ => Err(format!("unknown gate `{g}`")),
         };
     }
@@ -229,8 +234,19 @@ fn gate1(g: &str) -> Result<G1, String> {
     })
 }
 
-/// Lowers `c` to the native gates and coupling of `dev`.
-pub fn lower(c: &Logical, dev: &Device) -> Result<Isa, String> {
+/// Lowers `circuit` to the native gates and coupling of `dev`.
+pub fn lower(circuit: &qxide::Circuit, dev: &Device) -> Result<Isa, String> {
+    let qubits = circuit.num_qubits();
+    if qubits > dev.qubits {
+        return Err(msg::device_too_small(&dev.name, qubits, dev.qubits));
+    }
+    let pairs = dev.coupling.iter().copied();
+    let pairs = pairs.filter(|&(a, b)| a < dev.qubits && b < dev.qubits && a != b);
+    let directed: HashSet<(usize, usize)> = pairs.collect();
+    let compiled = circuit
+        .compile(&qxide::Device::new(dev.qubits, directed.iter().copied()))
+        .map_err(|_| msg::not_connected(&dev.name, qubits))?;
+    let c = parse(&compiled.circuit.to_qasm()).map_err(|e| format!("internal error: {e}"))?;
     let has = |name: &str| dev.basis.iter().any(|b| b == name);
     let two = if has("cz") {
         TwoQ::Cz
@@ -262,43 +278,17 @@ pub fn lower(c: &Logical, dev: &Device) -> Result<Isa, String> {
             return Err(msg::unsupported_instruction(&dev.name, name));
         }
     }
-    if c.qubits > dev.qubits {
-        return Err(msg::device_too_small(&dev.name, c.qubits, dev.qubits));
-    }
-    let mut adj = vec![Vec::new(); dev.qubits];
-    let mut directed = HashSet::new();
-    for &(a, b) in &dev.coupling {
-        if a >= dev.qubits || b >= dev.qubits || a == b {
-            continue;
-        }
-        directed.insert((a, b));
-        if !adj[a].contains(&b) {
-            adj[a].push(b);
-            adj[b].push(a);
-        }
-    }
-    let layout =
-        initial_layout(&adj, c.qubits).ok_or_else(|| msg::not_connected(&dev.name, c.qubits))?;
-    let mut log = vec![None; dev.qubits];
-    for (l, &p) in layout.iter().enumerate() {
-        log[p] = Some(l);
-    }
-    let mut lw = Lower {
+    let lower = Lower {
         two,
         directed,
-        adj,
-        phys: layout.clone(),
-        log,
         has_x: has("x"),
     };
-    let mut ops = Vec::new();
-    lw.block(&c.ops, &mut ops);
     Ok(Isa {
         bits: c.bits,
         two,
-        ops: simplify(ops),
-        layout,
-        final_layout: lw.phys,
+        ops: lower.block(&c.ops),
+        layout: compiled.start,
+        final_layout: compiled.end,
     })
 }
 
@@ -317,10 +307,6 @@ impl Used {
             match op {
                 Op::G1(..) => self.one = true,
                 Op::Cx(..) => self.two = true,
-                Op::Ccx(..) => {
-                    self.one = true;
-                    self.two = true;
-                }
                 Op::Measure { .. } => self.measure = true,
                 Op::Reset(_) => self.reset = true,
                 Op::If { body, .. } => {
@@ -332,266 +318,200 @@ impl Used {
     }
 }
 
-// The first `n` qubits in breadth-first order from the lowest qubit whose connected component
-// holds at least `n` qubits, so the program starts on a connected patch.
-fn initial_layout(adj: &[Vec<usize>], n: usize) -> Option<Vec<usize>> {
-    if n == 0 {
-        return Some(Vec::new());
+/// A one-qubit gate up to a phase: the quaternion (w, x, y, z) stands for w - i(xX + yY + zZ).
+#[derive(Clone, Copy)]
+struct Turn([f64; 4]);
+
+impl Turn {
+    const NONE: Turn = Turn([1.0, 0.0, 0.0, 0.0]);
+
+    fn x(a: f64) -> Turn {
+        let (s, c) = (a / 2.0).sin_cos();
+        Turn([c, s, 0.0, 0.0])
     }
-    let mut seen = vec![false; adj.len()];
-    for start in 0..adj.len() {
-        if seen[start] {
-            continue;
-        }
-        let mut order = Vec::new();
-        let mut queue = VecDeque::from([start]);
-        seen[start] = true;
-        while let Some(p) = queue.pop_front() {
-            order.push(p);
-            let mut next = adj[p].clone();
-            next.sort_unstable();
-            for q in next {
-                if !seen[q] {
-                    seen[q] = true;
-                    queue.push_back(q);
-                }
-            }
-        }
-        if order.len() >= n {
-            order.truncate(n);
-            return Some(order);
+
+    fn y(a: f64) -> Turn {
+        let (s, c) = (a / 2.0).sin_cos();
+        Turn([c, 0.0, s, 0.0])
+    }
+
+    fn z(a: f64) -> Turn {
+        let (s, c) = (a / 2.0).sin_cos();
+        Turn([c, 0.0, 0.0, s])
+    }
+
+    fn h() -> Turn {
+        let k = std::f64::consts::FRAC_1_SQRT_2;
+        Turn([0.0, k, 0.0, k])
+    }
+
+    fn of(g: G1) -> Turn {
+        match g {
+            G1::H => Turn::h(),
+            G1::X => Turn::x(PI),
+            G1::Z => Turn::z(PI),
+            G1::S => Turn::z(FRAC_PI_2),
+            G1::Sdg => Turn::z(-FRAC_PI_2),
+            G1::T => Turn::z(FRAC_PI_4),
+            G1::Tdg => Turn::z(-FRAC_PI_4),
+            G1::Rx(a) => Turn::x(a),
+            G1::Ry(a) => Turn::y(a),
+            G1::Rz(a) => Turn::z(a),
+            G1::U(theta, phi, lambda) => Turn::z(lambda).then(Turn::y(theta)).then(Turn::z(phi)),
         }
     }
-    None
+
+    fn then(self, next: Turn) -> Turn {
+        let ([a, b, c, d], [w, x, y, z]) = (self.0, next.0);
+        Turn([
+            w * a - x * b - y * c - z * d,
+            w * b + x * a + y * d - z * c,
+            w * c - x * d + y * a + z * b,
+            w * d + x * c - y * b + z * a,
+        ])
+    }
 }
 
 struct Lower {
     two: TwoQ,
     directed: HashSet<(usize, usize)>,
-    adj: Vec<Vec<usize>>,
-    // Logical to physical, and physical to logical.
-    phys: Vec<usize>,
-    log: Vec<Option<usize>>,
     has_x: bool,
 }
 
+// One-qubit gates that still have to be written, by qubit.
+type Waiting = BTreeMap<usize, Turn>;
+
 impl Lower {
-    fn block(&mut self, ops: &[Op], out: &mut Vec<Native>) {
+    fn block(&self, ops: &[Op]) -> Vec<Native> {
+        let mut out = Vec::new();
+        let mut waiting = Waiting::new();
         for op in ops {
             match *op {
-                Op::G1(g, q) => self.gate1(g, self.phys[q], out),
-                Op::Cx(a, b) => self.cx_logical(a, b, out, &mut Vec::new()),
-                Op::Ccx(a, b, t) => self.ccx(a, b, t, out),
-                Op::Measure { qubit, bit } => out.push(Native::Measure {
-                    qubit: self.phys[qubit],
-                    bit,
-                }),
-                Op::Reset(q) => out.push(Native::Reset(self.phys[q])),
+                Op::G1(g, q) => add(&mut waiting, q, Turn::of(g)),
+                Op::Cx(a, b) => self.cx(a, b, &mut waiting, &mut out),
+                Op::Measure { qubit, bit } => {
+                    // A phase before a measurement changes nothing.
+                    self.write(qubit, &mut waiting, &mut out);
+                    waiting.remove(&qubit);
+                    out.push(Native::Measure { qubit, bit });
+                }
+                Op::Reset(q) => {
+                    waiting.remove(&q);
+                    out.push(Native::Reset(q));
+                }
                 Op::If {
                     bit,
                     value,
                     ref body,
                 } => {
-                    let mut inner = Vec::new();
-                    let mut swaps = Vec::new();
-                    self.body(body, &mut inner, &mut swaps);
-                    // Undo the block's SWAPs inside it, so the layout after the `if` is the same
-                    // whichever way the bit came out.
-                    for &(p, q) in swaps.iter().rev() {
-                        self.swap(p, q, &mut inner);
+                    let body = self.block(body);
+                    for q in touched(&body) {
+                        self.write_all(q, &mut waiting, &mut out);
                     }
-                    out.push(Native::If {
-                        bit,
-                        value,
-                        body: inner,
-                    });
+                    out.push(Native::If { bit, value, body });
                 }
             }
         }
-    }
-
-    // A block inside an `if`: like `block`, recording every SWAP.
-    fn body(&mut self, ops: &[Op], out: &mut Vec<Native>, swaps: &mut Vec<(usize, usize)>) {
-        for op in ops {
-            match *op {
-                Op::Cx(a, b) => self.cx_logical(a, b, out, swaps),
-                Op::Ccx(a, b, t) => {
-                    let mut sub = Vec::new();
-                    self.ccx_into(a, b, t, out, &mut sub);
-                    swaps.extend(sub);
-                }
-                _ => self.block(std::slice::from_ref(op), out),
-            }
+        while let Some((&q, _)) = waiting.first_key_value() {
+            self.write_all(q, &mut waiting, &mut out);
         }
+        out
     }
 
-    fn ccx(&mut self, a: usize, b: usize, t: usize, out: &mut Vec<Native>) {
-        self.ccx_into(a, b, t, out, &mut Vec::new());
-    }
-
-    // Toffoli as six CNOTs with H, T and T† (Nielsen and Chuang, figure 4.9).
-    fn ccx_into(
-        &mut self,
-        a: usize,
-        b: usize,
-        t: usize,
-        out: &mut Vec<Native>,
-        swaps: &mut Vec<(usize, usize)>,
-    ) {
-        let one = |s: &mut Self, g: G1, q: usize, out: &mut Vec<Native>| s.gate1(g, s.phys[q], out);
-        one(self, G1::H, t, out);
-        self.cx_logical(b, t, out, swaps);
-        one(self, G1::Tdg, t, out);
-        self.cx_logical(a, t, out, swaps);
-        one(self, G1::T, t, out);
-        self.cx_logical(b, t, out, swaps);
-        one(self, G1::Tdg, t, out);
-        self.cx_logical(a, t, out, swaps);
-        one(self, G1::T, b, out);
-        one(self, G1::T, t, out);
-        one(self, G1::H, t, out);
-        self.cx_logical(a, b, out, swaps);
-        one(self, G1::T, a, out);
-        one(self, G1::Tdg, b, out);
-        self.cx_logical(a, b, out, swaps);
-    }
-
-    // CNOT between logical qubits: SWAP `a` along a shortest path until it is next to `b`.
-    fn cx_logical(
-        &mut self,
-        a: usize,
-        b: usize,
-        out: &mut Vec<Native>,
-        swaps: &mut Vec<(usize, usize)>,
-    ) {
-        let path = self.path(self.phys[a], self.phys[b]);
-        for w in path.windows(2).take(path.len().saturating_sub(2)) {
-            self.swap(w[0], w[1], out);
-            swaps.push((w[0], w[1]));
-        }
-        self.cx(self.phys[a], self.phys[b], out);
-    }
-
-    // Shortest path from `from` to `to` in the coupling graph, both ends included.
-    fn path(&self, from: usize, to: usize) -> Vec<usize> {
-        let mut prev = vec![usize::MAX; self.adj.len()];
-        prev[from] = from;
-        let mut queue = VecDeque::from([from]);
-        while let Some(p) = queue.pop_front() {
-            if p == to {
-                break;
-            }
-            let mut next = self.adj[p].clone();
-            next.sort_unstable();
-            for q in next {
-                if prev[q] == usize::MAX {
-                    prev[q] = p;
-                    queue.push_back(q);
-                }
-            }
-        }
-        // `initial_layout` keeps every logical qubit in one connected component.
-        assert_ne!(
-            prev[to],
-            usize::MAX,
-            "qubits {from} and {to} are not connected"
-        );
-        let mut path = vec![to];
-        while *path.last().unwrap() != from {
-            path.push(prev[*path.last().unwrap()]);
-        }
-        path.reverse();
-        path
-    }
-
-    fn swap(&mut self, p: usize, q: usize, out: &mut Vec<Native>) {
-        self.cx(p, q, out);
-        self.cx(q, p, out);
-        self.cx(p, q, out);
-        let (lp, lq) = (self.log[p], self.log[q]);
-        self.log[p] = lq;
-        self.log[q] = lp;
-        if let Some(l) = lp {
-            self.phys[l] = q;
-        }
-        if let Some(l) = lq {
-            self.phys[l] = p;
-        }
-    }
-
-    // CNOT between adjacent physical qubits.
-    fn cx(&mut self, c: usize, t: usize, out: &mut Vec<Native>) {
-        let forward = match self.two {
-            TwoQ::Cz => true,
-            _ => self.directed.contains(&(c, t)),
-        };
-        if !forward {
-            // H⊗H · CX(t, c) · H⊗H = CX(c, t)
-            self.gate1(G1::H, c, out);
-            self.gate1(G1::H, t, out);
-            self.cx(t, c, out);
-            self.gate1(G1::H, c, out);
-            self.gate1(G1::H, t, out);
+    // CNOT between coupled qubits.
+    fn cx(&self, c: usize, t: usize, waiting: &mut Waiting, out: &mut Vec<Native>) {
+        if self.two == TwoQ::Cz {
+            add(waiting, t, Turn::h());
+            // What is left after writing is an `rz`, which moves through a `cz`.
+            self.write(c, waiting, out);
+            self.write(t, waiting, out);
+            out.push(Native::Two(c, t));
+            add(waiting, t, Turn::h());
             return;
         }
-        match self.two {
-            TwoQ::Cz => {
-                self.gate1(G1::H, t, out);
-                out.push(Native::Two(c, t));
-                self.gate1(G1::H, t, out);
+        if !self.directed.contains(&(c, t)) {
+            // H⊗H · CX(t, c) · H⊗H = CX(c, t)
+            for q in [c, t] {
+                add(waiting, q, Turn::h());
             }
+            self.forward(t, c, waiting, out);
+            for q in [c, t] {
+                add(waiting, q, Turn::h());
+            }
+            return;
+        }
+        self.forward(c, t, waiting, out);
+    }
+
+    // CNOT in the direction of the device.
+    fn forward(&self, c: usize, t: usize, waiting: &mut Waiting, out: &mut Vec<Native>) {
+        if self.two == TwoQ::Ecr {
             // ECR = X₀ · CX · (S₀ ⊗ SX₁) up to phase, so CX = X₀ · ECR · (S₀† ⊗ SX₁†).
-            TwoQ::Ecr => {
-                out.push(Native::Rz(-FRAC_PI_2, c));
-                self.x(t, out);
-                out.push(Native::Sx(t));
-                out.push(Native::Two(c, t));
-                self.x(c, out);
-            }
-            TwoQ::Cx => out.push(Native::Two(c, t)),
-        }
-    }
-
-    fn x(&self, p: usize, out: &mut Vec<Native>) {
-        if self.has_x {
-            out.push(Native::X(p));
+            add(waiting, c, Turn::z(-FRAC_PI_2));
+            add(waiting, t, Turn::x(-FRAC_PI_2));
+            self.write_all(c, waiting, out);
         } else {
-            out.push(Native::Sx(p));
-            out.push(Native::Sx(p));
+            self.write(c, waiting, out);
+        }
+        self.write_all(t, waiting, out);
+        out.push(Native::Two(c, t));
+        if self.two == TwoQ::Ecr {
+            add(waiting, c, Turn::x(PI));
         }
     }
 
-    // One-qubit gates as `rz`/`sx`/`x`, exact up to a global phase.
-    fn gate1(&self, g: G1, p: usize, out: &mut Vec<Native>) {
-        let rz = |a: f64, out: &mut Vec<Native>| out.push(Native::Rz(a, p));
-        match g {
-            G1::H => {
-                rz(FRAC_PI_2, out);
-                out.push(Native::Sx(p));
-                rz(FRAC_PI_2, out);
+    // Writes the gate waiting on `p`, except for an `rz` at its end, which keeps waiting.
+    fn write(&self, p: usize, waiting: &mut Waiting, out: &mut Vec<Native>) {
+        let Some(Turn([w, x, y, z])) = waiting.remove(&p) else {
+            return;
+        };
+        // RZ(φ) · RY(θ) · RZ(λ)
+        let theta = 2.0 * x.hypot(y).atan2(w.hypot(z));
+        let (sum, difference) = (2.0 * z.atan2(w), 2.0 * (-x).atan2(y));
+        let near = |a: f64| (theta - a).abs() < 1e-10;
+        let rest = if near(0.0) {
+            sum
+        } else if near(PI) {
+            if self.has_x {
+                out.push(Native::X(p));
+            } else {
+                out.extend([Native::Sx(p), Native::Sx(p)]);
             }
-            G1::X => self.x(p, out),
-            G1::Z => rz(PI, out),
-            G1::S => rz(FRAC_PI_2, out),
-            G1::Sdg => rz(-FRAC_PI_2, out),
-            G1::T => rz(FRAC_PI_4, out),
-            G1::Tdg => rz(-FRAC_PI_4, out),
-            G1::Rz(a) => rz(a, out),
-            // RX(θ) = H · RZ(θ) · H
-            G1::Rx(a) => {
-                rz(FRAC_PI_2, out);
+            difference - PI
+        } else {
+            let (phi, lambda) = ((sum + difference) / 2.0, (sum - difference) / 2.0);
+            if near(FRAC_PI_2) {
+                rz(lambda - FRAC_PI_2, p, out);
                 out.push(Native::Sx(p));
-                rz(a + PI, out);
+                phi + FRAC_PI_2
+            } else {
+                rz(lambda, p, out);
                 out.push(Native::Sx(p));
-                rz(FRAC_PI_2, out);
+                rz(theta + PI, p, out);
+                out.push(Native::Sx(p));
+                phi + PI
             }
-            // RY(θ) = S · RX(θ) · S†
-            G1::Ry(a) => {
-                rz(-FRAC_PI_2, out);
-                self.gate1(G1::Rx(a), p, out);
-                rz(FRAC_PI_2, out);
-            }
+        };
+        waiting.insert(p, Turn::z(rest));
+    }
+
+    fn write_all(&self, p: usize, waiting: &mut Waiting, out: &mut Vec<Native>) {
+        self.write(p, waiting, out);
+        if let Some(Turn([w, _, _, z])) = waiting.remove(&p) {
+            rz(2.0 * z.atan2(w), p, out);
         }
+    }
+}
+
+fn add(waiting: &mut Waiting, q: usize, next: Turn) {
+    let turn = waiting.entry(q).or_insert(Turn::NONE);
+    *turn = turn.then(next);
+}
+
+fn rz(a: f64, p: usize, out: &mut Vec<Native>) {
+    let a = angle(a);
+    if a.abs() > 1e-12 {
+        out.push(Native::Rz(a, p));
     }
 }
 
@@ -605,58 +525,17 @@ fn angle(a: f64) -> f64 {
     }
 }
 
-// Merges runs of `rz` on the same qubit (nothing else on that qubit in between) and drops
-// rotations by zero. `if` blocks end every run.
-fn simplify(ops: Vec<Native>) -> Vec<Native> {
-    let mut out: Vec<Native> = Vec::with_capacity(ops.len());
-    // Index in `out` of the last operation on each qubit, if it is an `rz`.
-    let mut last_rz: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+fn touched(ops: &[Native]) -> Vec<usize> {
+    let mut all = Vec::new();
     for op in ops {
         match op {
-            Native::Rz(a, p) => {
-                if let Some(&i) = last_rz.get(&p) {
-                    if let Native::Rz(b, _) = &mut out[i] {
-                        *b += a;
-                        continue;
-                    }
-                }
-                last_rz.insert(p, out.len());
-                out.push(Native::Rz(a, p));
-            }
-            Native::If { bit, value, body } => {
-                last_rz.clear();
-                out.push(Native::If {
-                    bit,
-                    value,
-                    body: simplify(body),
-                });
-            }
-            other => {
-                for p in touched(&other) {
-                    last_rz.remove(&p);
-                }
-                out.push(other);
-            }
+            Native::Rz(_, p) | Native::Sx(p) | Native::X(p) | Native::Reset(p) => all.push(*p),
+            Native::Measure { qubit, .. } => all.push(*qubit),
+            Native::Two(a, b) => all.extend([*a, *b]),
+            Native::If { body, .. } => all.extend(touched(body)),
         }
     }
-    out.into_iter()
-        .filter_map(|op| match op {
-            Native::Rz(a, p) => {
-                let a = angle(a);
-                (a != 0.0).then_some(Native::Rz(a, p))
-            }
-            other => Some(other),
-        })
-        .collect()
-}
-
-fn touched(op: &Native) -> Vec<usize> {
-    match *op {
-        Native::Rz(_, p) | Native::Sx(p) | Native::X(p) | Native::Reset(p) => vec![p],
-        Native::Measure { qubit, .. } => vec![qubit],
-        Native::Two(a, b) => vec![a, b],
-        Native::If { .. } => Vec::new(),
-    }
+    all
 }
 
 /// The ISA circuit as OpenQASM 3, in the form `qiskit.qasm3.dumps` prints for ISA circuits.

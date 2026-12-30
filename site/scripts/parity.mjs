@@ -1,5 +1,6 @@
 // Runs every examples/qx program (plus error cases) through the built playground module and the
-// release `qxide` binary, and fails unless stdout, stderr and the exit code are identical.
+// release `qxide` binary, and fails unless stdout, stderr and the exit code are identical (except
+// for the call depth limit that Q0405 names).
 // Usage: npm run test:parity (builds the wasm module first).
 import {spawnSync} from 'node:child_process';
 import {mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
@@ -37,6 +38,8 @@ const failures = [];
 function same(cmd, path, shots = 1, seed = 0) {
   const want = runCli(cmd, path, shots, seed);
   const got = runWasm(cmd, path, shots, seed);
+  // Calls nest 200 deep in the playground and 10,000 deep on the command line.
+  want.stderr = want.stderr.replace('the limit of 10000\n', 'the limit of 200\n');
   checked++;
   if (got.exit !== want.exit || got.stdout !== want.stdout || got.stderr !== want.stderr) {
     failures.push({cmd, path, shots, seed, want, got});

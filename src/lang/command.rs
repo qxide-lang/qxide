@@ -301,7 +301,7 @@ fn json_f64(out: &mut String, v: f64) {
 }
 
 fn ty_allowed(t: Ty) -> bool {
-    matches!(t, Ty::Int | Ty::Double | Ty::Boolean | Ty::String)
+    t.is_numeric() || matches!(t, Ty::Boolean | Ty::String)
 }
 
 /// Links and checks the command module (a library: no `main` needed).
@@ -472,7 +472,19 @@ fn convert(param: &str, cmd: &str, ty: Ty, arg: &JsArg) -> Result<Value, CallErr
             msg::arg_type(param, cmd, ty.name(), arg.describe()),
         )
     };
+    // The narrow numbers of the 2026 edition: an integer out of range is a wrong argument.
+    let range = match ty {
+        Ty::I32 => i64::from(i32::MIN)..=i64::from(i32::MAX),
+        Ty::I16 => i64::from(i16::MIN)..=i64::from(i16::MAX),
+        Ty::I8 => i64::from(i8::MIN)..=i64::from(i8::MAX),
+        Ty::F32 => {
+            let v = convert(param, cmd, Ty::Double, arg).map_err(|_| bad())?;
+            return Ok(super::machine::coerce(v, Ty::F32));
+        }
+        _ => i64::MIN..=i64::MAX,
+    };
     Ok(match (ty, arg) {
+        (Ty::I32 | Ty::I16 | Ty::I8, JsArg::Int(n)) if range.contains(n) => Value::Int(*n),
         (Ty::Int, JsArg::Int(n)) if (-JS_SAFE..=JS_SAFE).contains(n) => Value::Int(*n),
         // A BigInt or a large integer, sent as a decimal string.
         (Ty::Int, JsArg::Str(s)) => Value::Int(s.trim().parse().map_err(|_| bad())?),

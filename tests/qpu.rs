@@ -184,6 +184,18 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+// How many `cz` act on neighbors of the fake device, which is a line. Others are an error.
+fn coupled_pairs(qasm: &str) -> usize {
+    let pairs = qasm.lines().filter_map(|l| l.trim().strip_prefix("cz $"));
+    let distance = |pair: &str| {
+        let (a, b) = pair.strip_suffix(';').unwrap().split_once(", $").unwrap();
+        a.parse::<usize>().unwrap().abs_diff(b.parse().unwrap())
+    };
+    pairs
+        .inspect(|p| assert_eq!(distance(p), 1, "{qasm}"))
+        .count()
+}
+
 #[test]
 fn a_job_runs_end_to_end_against_the_fake_service() {
     let fake = ibm(fixture("results_bell.json"), "Completed");
@@ -262,9 +274,9 @@ fn a_job_runs_end_to_end_against_the_fake_service() {
         qasm.starts_with("OPENQASM 3.0;\ninclude \"stdgates.inc\";\nbit[2] c;\n"),
         "{qasm}"
     );
-    assert!(qasm.contains("cz $0, $1;"), "{qasm}");
+    assert_eq!(coupled_pairs(qasm), 1, "{qasm}");
     assert!(
-        qasm.contains("c[0] = measure $0;\nc[1] = measure $1;"),
+        qasm.contains("c[0] = measure $") && qasm.contains("c[1] = measure $"),
         "{qasm}"
     );
     assert!(
@@ -390,7 +402,7 @@ fn dry_run_sends_nothing_and_reads_no_credentials() {
     let out = qxide(&args, Some(&fake), None);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
-    assert!(stdout.contains("cz $0, $1;"), "{stdout}");
+    assert_eq!(coupled_pairs(&stdout), 1, "{stdout}");
     assert!(!stdout.contains("qubit["), "{stdout}");
     assert!(fake.requests().is_empty());
 

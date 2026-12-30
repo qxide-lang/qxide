@@ -1,0 +1,290 @@
+// A Java-style NBT reader and writer in the 2026 edition: big-endian `byte[]` data, named tags,
+// nested compounds and lists. `copy` reads a tag, writes it again and reports its values, so the
+// output must equal the input byte for byte. Written from the public description of the format.
+// The object tree (`CompoundTag` holding a map of tags) needs classes, the next stage.
+import std.math;
+
+final int END = 0;
+final int BYTE = 1;
+final int SHORT = 2;
+final int INT = 3;
+final int LONG = 4;
+final int FLOAT = 5;
+final int DOUBLE = 6;
+final int BYTE_ARRAY = 7;
+final int STRING = 8;
+final int LIST = 9;
+final int COMPOUND = 10;
+final int INT_ARRAY = 11;
+final int LONG_ARRAY = 12;
+// Printable ASCII from the space on; the language has no `char` yet.
+final String ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~";
+
+interface TagVisitor {
+    void visit(String path, String value);
+}
+
+class ByteReader {
+    byte[] data;
+    int at;
+
+    byte readByte() {
+        this.at += 1;
+        return this.data[this.at - 1];
+    }
+
+    short readShort() {
+        int high = this.readByte() << 8;
+        return (short) (high | this.readByte() & 0xFF);
+    }
+
+    int readInt() {
+        int high = this.readShort() << 16;
+        return high | this.readShort() & 0xFFFF;
+    }
+
+    long readLong() {
+        long high = (long) this.readInt() << 32;
+        return high | this.readInt() & 0xFFFFFFFFL;
+    }
+
+    float readFloat() {
+        return (float) math.intBitsToFloat(this.readInt());
+    }
+
+    double readDouble() {
+        return math.longBitsToDouble(this.readLong());
+    }
+
+    String readUTF() {
+        int n = this.readShort() & 0xFFFF;
+        String s = "";
+        for i in 0..n {
+            s += ASCII.charAt(this.readByte() - 32);
+        }
+        return s;
+    }
+}
+
+class ByteWriter {
+    byte[] data;
+    int size;
+
+    void writeByte(int v) {
+        if this.size == len(this.data) {
+            byte[] bigger = new byte[this.size * 2 + 16];
+            for i in 0..this.size {
+                bigger[i] = this.data[i];
+            }
+            this.data = bigger;
+        }
+        this.data[this.size] = (byte) v;
+        this.size += 1;
+    }
+
+    byte[] bytes() {
+        byte[] out = new byte[this.size];
+        for i in 0..this.size {
+            out[i] = this.data[i];
+        }
+        return out;
+    }
+
+    void writeShort(int v) {
+        this.writeByte(v >> 8);
+        this.writeByte(v);
+    }
+
+    void writeInt(int v) {
+        this.writeShort(v >>> 16);
+        this.writeShort(v);
+    }
+
+    void writeLong(long v) {
+        this.writeInt((int) (v >>> 32));
+        this.writeInt((int) v);
+    }
+
+    void writeFloat(float v) {
+        this.writeInt((int) math.floatToIntBits(v));
+    }
+
+    void writeDouble(double v) {
+        this.writeLong(math.doubleToLongBits(v));
+    }
+
+    void writeUTF(String s) {
+        this.writeShort(s.length());
+        for c in s.chars() {
+            this.writeByte(ASCII.indexOf(c) + 32);
+        }
+    }
+}
+
+// Copies a `byte[]`, `int[]` or `long[]` payload.
+void copyArray(ByteReader r, ByteWriter w, int type, String path, TagVisitor to) {
+    int n = r.readInt();
+    w.writeInt(n);
+    long sum = 0;
+    for i in 0..n {
+        long v = 0;
+        if type == BYTE_ARRAY {
+            v = r.readByte();
+            w.writeByte((int) v);
+        } else if type == INT_ARRAY {
+            v = r.readInt();
+            w.writeInt((int) v);
+        } else {
+            v = r.readLong();
+            w.writeLong(v);
+        }
+        sum += v;
+    }
+    to.visit(path, n + " elements, sum " + sum);
+}
+
+// Copies the payload of one tag of type `type`.
+void copy(ByteReader r, ByteWriter w, int type, String path, TagVisitor to) {
+    match type {
+        1 => {
+            byte v = r.readByte();
+            w.writeByte(v);
+            to.visit(path, v + "b");
+        }
+        2 => {
+            short v = r.readShort();
+            w.writeShort(v);
+            to.visit(path, v + "s");
+        }
+        3 => {
+            int v = r.readInt();
+            w.writeInt(v);
+            to.visit(path, v + "");
+        }
+        4 => {
+            long v = r.readLong();
+            w.writeLong(v);
+            to.visit(path, v + "L");
+        }
+        5 => {
+            float v = r.readFloat();
+            w.writeFloat(v);
+            to.visit(path, v + "f");
+        }
+        6 => {
+            double v = r.readDouble();
+            w.writeDouble(v);
+            to.visit(path, v + "d");
+        }
+        8 => {
+            String v = r.readUTF();
+            w.writeUTF(v);
+            to.visit(path, v);
+        }
+        9 => {
+            int element = r.readByte();
+            int n = r.readInt();
+            w.writeByte(element);
+            w.writeInt(n);
+            for i in 0..n {
+                copy(r, w, element, path + "[" + i + "]", to);
+            }
+        }
+        10 => {
+            int child = r.readByte();
+            while child != END {
+                String name = r.readUTF();
+                w.writeByte(child);
+                w.writeUTF(name);
+                copy(r, w, child, path + "." + name, to);
+                child = r.readByte();
+            }
+            w.writeByte(END);
+        }
+        7 => {
+            copyArray(r, w, type, path, to);
+        }
+        11 => {
+            copyArray(r, w, type, path, to);
+        }
+        12 => {
+            copyArray(r, w, type, path, to);
+        }
+        _ => {
+            to.visit(path, "unknown tag " + type);
+        }
+    }
+}
+
+byte[] parseHex(String text) {
+    String[] parts = text.splitWhitespace();
+    byte[] out = new byte[len(parts)];
+    for i in 0..len(parts) {
+        int high = "0123456789ABCDEF".indexOf(parts[i].charAt(0));
+        out[i] = (byte) (high << 4 | "0123456789ABCDEF".indexOf(parts[i].charAt(1)));
+    }
+    return out;
+}
+
+void roundTrip(byte[] data) {
+    ByteReader r = new ByteReader(data, 0);
+    ByteWriter w = new ByteWriter(new byte[0], 0);
+    int[] seen = new int[1];
+    int type = r.readByte();
+    String name = r.readUTF();
+    w.writeByte(type);
+    w.writeUTF(name);
+    copy(r, w, type, name, (path, value) -> {
+        seen[0] += 1;
+        println("{} = {}", path, value);
+    });
+    boolean same = w.size == len(data);
+    for i in 0..w.size {
+        same = same && w.data[i] == data[i];
+    }
+    println("{} values, {} bytes, same {}", seen[0], w.size, same);
+}
+
+void main() {
+    // The example of the format's description.
+    roundTrip(parseHex("0A 00 0B 68 65 6C 6C 6F 20 77 6F 72 6C 64 08 00 04 6E 61 6D 65 00 09 42 61 6E 61 6E 72 61 6D 61 00"));
+
+    ByteWriter w = new ByteWriter(new byte[0], 0);
+    w.writeByte(COMPOUND);
+    w.writeUTF("Level");
+    w.writeByte(LONG);
+    w.writeUTF("longTest");
+    w.writeLong(9223372036854775807L);
+    w.writeByte(SHORT);
+    w.writeUTF("shortTest");
+    w.writeShort(32767);
+    w.writeByte(FLOAT);
+    w.writeUTF("floatTest");
+    w.writeFloat(0.49823147f);
+    w.writeByte(DOUBLE);
+    w.writeUTF("doubleTest");
+    w.writeDouble(0.4931287132182315);
+    w.writeByte(BYTE);
+    w.writeUTF("negative");
+    w.writeByte(-128);
+    w.writeByte(BYTE_ARRAY);
+    w.writeUTF("bytes");
+    w.writeInt(1000);
+    for n in 0..1000 {
+        w.writeByte((n * n * 255 + n * 7) % 100);
+    }
+    w.writeByte(LONG_ARRAY);
+    w.writeUTF("heights");
+    w.writeInt(2);
+    w.writeLong(-1L);
+    w.writeLong(4294967296L);
+    w.writeByte(LIST);
+    w.writeUTF("Pos");
+    w.writeByte(DOUBLE);
+    w.writeInt(3);
+    w.writeDouble(-0.5);
+    w.writeDouble(64.0);
+    w.writeDouble(1e300);
+    w.writeByte(END);
+    roundTrip(w.bytes());
+}

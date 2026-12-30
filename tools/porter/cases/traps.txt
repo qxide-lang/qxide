@@ -1,0 +1,235 @@
+=== a block with its own names
+main:
+int total = 0;
+{ int x = 1; total += x; }
+{ String x = "ab"; total += x.length(); }
+for (int i = 0, j = 10; i < j; i++, j -= 2) total += j;
+System.out.println(total);
+for (int i = 10; i > 0; i -= 3) System.out.print(i + " ");
+System.out.println();
+int i = 100;
+while (i-- > 97) System.out.print(i + ",");
+System.out.println(i);
+---
+31
+10 7 4 1 
+99,98,97,96
+=== the end of a counted loop changes
+main:
+int n = 3;
+for (int i = 0; i < n; i++) { if (i == 1 && n == 3) n = 5; System.out.print(i); }
+System.out.println();
+for (int i = 0; i < 6; i++) { if (i == 2) i += 2; System.out.print(i); }
+System.out.println();
+int[] a = new int[2];
+for (int i = 0; i < a.length; i++) { if (i == 1 && a.length < 4) a = new int[4]; a[i] = i; }
+System.out.println(a.length + a[3]);
+List<Integer> l = new ArrayList<>();
+l.add(1);
+for (int i = 0; i < l.size(); i++) if (l.size() < 5) l.add(i * 2);
+System.out.println(l);
+for (int i = 0; i <= n; i++) { n--; System.out.print(i); }
+System.out.println();
+for (int i = 2; i < 2; i++) System.out.print("never");
+for (long k = 5_000_000_000L; k < 5_000_000_002L; k++) System.out.print(k + ";");
+System.out.println();
+---
+01234
+0145
+7
+[1, 0, 2, 4, 6]
+012
+5000000000;5000000001;
+=== jumps out of nested loops
+static String find(int[][] g, int want) {
+    String path = "";
+    rows:
+    for (int r = 0; r < g.length; r++) {
+        int c = 0;
+        while (c < g[r].length) {
+            if (g[r][c] < 0) { c++; continue; }
+            if (g[r][c] == 0) continue rows;
+            if (g[r][c] == want) { path += "found " + r + c; break rows; }
+            path += g[r][c] + " ";
+            c++;
+        }
+        path += "| ";
+    }
+    return path;
+}
+main:
+int[][] g = {{1, -1, 2}, {3, 0, 4}, {5, 6}, {9, 7, 8}};
+System.out.println(find(g, 7));
+System.out.println(find(g, 100));
+int k = 0;
+a:
+do {
+    k++;
+    b:
+    for (;;) {
+        do {
+            if (k == 2) break b;
+            if (k == 4) break a;
+            continue a;
+        } while (true);
+    }
+    k++;
+    System.out.print("k" + k + " ");
+} while (k < 10);
+System.out.println(k);
+---
+1 2 | 3 5 6 | 9 found 31
+1 2 | 3 5 6 | 9 7 8 | 
+k3 4
+=== switch as a value
+static int days(int month, boolean leap) {
+    return switch (month) {
+        case 4, 6, 9, 11 -> 30;
+        case 2 -> { if (leap) yield 29; yield 28; }
+        default -> 31;
+    };
+}
+enum Kind { RED, GREEN, BLUE }
+static String word(Kind k) { return switch (k) { case RED -> "r"; case GREEN -> "g"; case BLUE -> "b"; }; }
+main:
+int sum = 0;
+for (int m = 1; m <= 12; m++) sum += days(m, m % 2 == 0);
+System.out.println(sum);
+String s = "";
+for (Kind k : Kind.values()) s += word(k) + k.ordinal();
+System.out.println(s);
+String cmd = "stop";
+switch (cmd) { case "go" -> System.out.println("going"); case "stop" -> System.out.println("stopping"); default -> System.out.println("?"); }
+int code = switch (cmd) { case "go": yield 1; case "stop": { int t = 40; yield t + 2; } default: yield 0; };
+System.out.println(code + (switch (code) { case 42 -> "!"; default -> "?"; }));
+char c = 'x';
+switch (c) { case 'x': case 'y': System.out.println("xy"); break; case 'z': System.out.println("z"); }
+---
+366
+r0g1b2
+stopping
+42!
+xy
+=== nested classes and interfaces with defaults
+interface Animal { String sound(); default String twice() { return sound() + sound(); } default int legs() { return 4; } }
+static class Dog implements Animal { public String sound() { return "wuf"; } }
+static class Bird implements Animal { public String sound() { return "tweet"; } public int legs() { return 2; } }
+static class Puppy extends Dog { @Override public String sound() { return super.sound() + "!"; } public String twice() { return "2x" + super.twice(); } }
+static abstract class Base { protected int n; Base(int n) { this.n = n; } abstract int calc(); int run() { return calc() + n; } }
+static class Double2 extends Base { Double2(int n) { super(n * 2); } int calc() { return n * 10; } }
+static class Triple extends Double2 { int calls; Triple() { super(3); } @Override int calc() { calls++; return super.calc() + 1; } }
+main:
+List<Animal> all = new ArrayList<>();
+all.add(new Dog()); all.add(new Bird()); all.add(new Puppy());
+int legs = 0;
+for (Animal a : all) { System.out.print(a.twice() + " "); legs += a.legs(); }
+System.out.println(legs);
+Triple t = new Triple();
+Base b = t;
+System.out.println(b.run() + b.run() + " " + t.calls);
+System.out.println(b instanceof Double2 && !(all.get(1) instanceof Dog));
+if (all.get(2) instanceof Dog d) System.out.println(d.sound());
+---
+wufwuf tweettweet 2xwuf!wuf! 10
+134 2
+true
+wuf!
+=== generic methods and bounded types
+interface Shape { double area(); }
+record Sq(double s) implements Shape { public double area() { return s * s; } }
+static <T> void swap(T[] a, int i, int j) { T t = a[i]; a[i] = a[j]; a[j] = t; }
+static <T> T last(List<T> l) { return l.get(l.size() - 1); }
+static class Pair<A, B> { final A a; final B b; Pair(A a, B b) { this.a = a; this.b = b; } Pair<B, A> flip() { return new Pair<>(b, a); } }
+static <A, B> Pair<A, B> pair(A a, B b) { return new Pair<>(a, b); }
+main:
+String[] s = {"a", "b", "c"};
+swap(s, 0, 2);
+System.out.println(s[0] + s[1] + s[2]);
+Integer[] n = {1, 2};
+swap(n, 0, 1);
+System.out.println(n[0] - n[1]);
+System.out.println(last(Arrays.asList(4, 5, 6)) + last(List.of("x", "y")));
+Pair<Integer, String> p = pair(7, "seven");
+System.out.println(p.flip().a + p.flip().flip().a + p.b);
+List<Shape> shapes = List.of(new Sq(2), new Sq(1.5));
+double sum = 0;
+for (Shape x : shapes) sum += x.area();
+System.out.println(sum + " " + shapes.get(0));
+---
+cba
+1
+6y
+seven7seven
+6.25 Sq[s=2.0]
+=== static state in several classes
+static class Ids { private static int next = 100; static final int STEP = 5; static int take() { next += STEP; return next; } }
+static class Log { static final List<String> LINES = new ArrayList<>(); static void add(String s) { LINES.add(Ids.take() + s); } }
+static class Thing { static int count; final int id = Ids.take(); Thing() { count++; Log.add("t" + id); } static Thing make() { return new Thing(); } }
+static final int[] TABLE = new int[4];
+static { for (int i = 0; i < TABLE.length; i++) TABLE[i] = i * i + Ids.STEP; }
+main:
+Thing a = new Thing(), b = Thing.make();
+System.out.println(a.id + " " + b.id + " " + Thing.count + " " + Log.LINES);
+System.out.println(TABLE[3] + Main.TABLE[0]);
+Runnable r = () -> Log.add("r");
+r.run();
+System.out.println(Log.LINES.size() + Log.LINES.get(2));
+---
+105 115 2 [110t105, 120t115]
+19
+3125r
+=== text built from parts
+main:
+StringBuilder sb = new StringBuilder("abc");
+sb.append(1).append('x').append(2.5).append(true).append((String) null).append(3L).append(1.5f);
+System.out.println(sb);
+sb.setLength(5);
+sb.insert(0, "<").insert(1, 9).reverse();
+System.out.println(sb + " " + sb.length() + sb.charAt(1));
+sb.setCharAt(0, 'Q');
+sb.deleteCharAt(1).delete(0, 2);
+System.out.println(sb.toString().toUpperCase() + sb.indexOf("a"));
+String s = "";
+for (char c = 'a'; c <= 'e'; c++) s += c;
+s += 1 + 2;
+s += 'z';
+s = 1 + 2 + s + 1 + 2;
+System.out.println(s);
+char[] buf = new char[3];
+buf[0] = 'h'; buf[1] = (char) (buf[0] + 1); buf[2] = '!';
+System.out.println(new String(buf) + String.valueOf(buf, 1, 2) + buf.length + (int) buf[1]);
+System.out.println(String.format("%5d|%-5s|%05.1f|%x|%c|%b|%,d|%s%%", 42, "ab", 3.14159, 255, 'c', true, 1234567, null));
+System.out.println("tab\tquote\"back\\slash{brace}" + '\'' + "\u0041");
+---
+abc1x2.5truenull31.5
+x1cba9< 71
+BA9<1
+3abcde3z12
+hi!i!3105
+   42|ab   |003.1|ff|c|true|1,234,567|null%
+tab	quote"back\slash{brace}'A
+=== program stops
+static int depth(int n) { if (n == 0) throw new IllegalStateException("bottom " + n); return depth(n - 1) + 1; }
+main:
+System.out.println("before");
+System.out.println(depth(3));
+---
+before
+!stops
+=== an index that is too large
+main:
+int[] a = new int[2];
+System.out.println(a[1]);
+a[2] = 1;
+System.out.println("after");
+---
+0
+!stops
+=== integer division by zero
+main:
+int zero = 0;
+System.out.println(5.0 / zero);
+System.out.println(5 / zero);
+---
+Infinity
+!stops

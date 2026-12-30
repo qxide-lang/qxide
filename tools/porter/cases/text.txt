@@ -1,0 +1,157 @@
+=== a builder at its edges
+main:
+StringBuilder sb = new StringBuilder("abcdef");
+sb.delete(4, 100);
+System.out.println(sb + " " + sb.length());
+sb.delete(2, 2).delete(4, 9);
+System.out.println(sb);
+sb.setLength(6);
+System.out.println(sb.length() + " " + (int) sb.charAt(5) + " " + sb.toString().equals("abcd\0\0"));
+sb.setLength(2);
+sb.insert(2, "zz").insert(4, 'q').append("");
+System.out.println(sb);
+sb.insert(6, "no");
+---
+abcd 4
+abcd
+6 0 true
+abzzq
+!stops
+=== a builder that deletes from behind its end
+main:
+StringBuilder sb = new StringBuilder("abc");
+System.out.println(sb.delete(3, 5));
+sb.delete(4, 5);
+---
+abc
+!stops
+=== a builder that deletes backwards
+main:
+StringBuilder sb = new StringBuilder("abc");
+System.out.println(sb.length());
+sb.delete(2, 1);
+System.out.println(sb);
+---
+3
+!stops
+=== a builder that is cut to a negative length
+main:
+StringBuilder sb = new StringBuilder("abc");
+System.out.println(sb.length());
+sb.setLength(-1);
+System.out.println(sb);
+---
+3
+!stops
+=== a builder that sets a character after its end
+main:
+StringBuilder sb = new StringBuilder("abc");
+sb.setCharAt(2, 'x');
+System.out.println(sb);
+sb.setCharAt(3, 'y');
+System.out.println(sb);
+---
+abx
+!stops
+=== a builder without the character to delete
+main:
+StringBuilder sb = new StringBuilder();
+System.out.println(sb.length() + "|" + sb + "|" + sb.isEmpty() + sb.reverse());
+sb.deleteCharAt(0);
+System.out.println(sb);
+---
+0||true
+!stops
+=== a part of a text that ends before it starts
+main:
+String s = "hello";
+System.out.println(s.substring(5) + "|" + s.substring(2, 2) + "|" + s.substring(0, 5));
+System.out.println(s.substring(3, 2));
+---
+||hello
+!stops
+=== logic that binds less than a comparison
+main:
+boolean f = true, g = false;
+int a = 1, b = 2;
+System.out.println((f & a == b) + " " + (f | a == b) + " " + (f ^ a < b) + " " + (g | f & a + 1 == b) + " " + (a << 1 == b & f));
+---
+false true false true true
+=== strip and trim
+main:
+String s = " \u0001a\u0001 ";
+System.out.println(s.trim().length() + " " + s.strip().length() + " " + s.isBlank() + " " + " \t\n\u001f".isBlank() + " " + "\u0001".isBlank());
+String w = "\u3000\u2003b\u3000";
+System.out.println(w.trim().length() + " " + w.strip().length() + " " + "\u3000".isBlank() + " " + "\u00a0".isBlank());
+System.out.println(w.stripLeading().length() + " " + w.stripTrailing().length());
+---
+1 3 false true false
+4 1 true false
+2 3
+=== whitespace of all kinds
+main:
+char[] cs = {' ', '\t', '\u000b', '\u001c', '\u0085', '\u00a0', '\u1680', '\u2007', '\u2028', '\u202f', '\u205f', '\u3000'};
+for (char c : cs) System.out.print(Character.isWhitespace(c) ? "1" : "0");
+System.out.println(".");
+---
+111100101011.
+=== Korean letters
+main:
+String s = "가a1 힣中";
+for (int i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    System.out.print((Character.isLetter(c) ? "L" : "-") + (Character.isDigit(c) ? "D" : "-") + (Character.isUpperCase(c) ? "U" : "-") + Character.toUpperCase(c) + " ");
+}
+System.out.println(s.toUpperCase() + s.hashCode());
+---
+L--가 L--A -D-1 ---  L--힣 L--中 가A1 힣中-2028804838
+=== the class of a character that the table does not have
+main:
+System.out.println(Character.isLetter('a'));
+System.out.println(Character.isLetter('\u00e9'));
+---
+true
+!stops
+=== texts that differ in case
+main:
+System.out.println("HeLLo".equalsIgnoreCase("hEllO") + " " + "a".equalsIgnoreCase("ab") + " " + "\u03a3".equalsIgnoreCase("\u03c2") + " " + "A\u03a3".equalsIgnoreCase("a\u03c3"));
+System.out.println("\u00df".equalsIgnoreCase("ss") + " " + "\u0130".equalsIgnoreCase("i") + " " + "\u017f".equalsIgnoreCase("S") + " " + "\u00c9".equalsIgnoreCase("\u00e9"));
+System.out.println("\u0390".equalsIgnoreCase("\u1fd3") + " " + "\u00df".equalsIgnoreCase("\u1e9e") + " " + "\u0131".equalsIgnoreCase("I"));
+---
+true false true true
+false true true true
+false true true
+=== numbers that are read from a text
+main:
+System.out.println(Integer.parseInt("+7") + Integer.parseInt("-0") + Integer.parseInt("007") + " " + Integer.parseInt("-2147483648") + " " + Integer.parseInt("zz", 36));
+System.out.println(Long.parseLong("-9223372036854775808") + " " + Boolean.parseBoolean("TRUE") + " " + Boolean.parseBoolean("yes"));
+System.out.println(Integer.parseInt(" 42 "));
+---
+14 -2147483648 1295
+-9223372036854775808 true false
+!stops
+=== a number that is too large
+main:
+System.out.println(Integer.parseInt("2147483647"));
+System.out.println(Integer.parseInt("2147483648"));
+---
+2147483647
+!stops
+=== numbers of both widths in a format
+main:
+System.out.println(String.format("%.2f %.1f %.2f %.0f %.0f %.0f", 1.005f, 0.25f, 1.005, 0.5, 1.5, 2.5));
+System.out.println(String.format("%.2f %.3f %.1f %f", -0.001, 1e10, -0.0, 1.0f / 3));
+---
+1.00 0.3 1.01 1 2 3
+-0.00 10000000000.000 -0.0 0.333333
+=== pieces of a text
+main:
+System.out.println(Arrays.toString("a.b..c..".split("\\.")) + Arrays.toString("a|b".split("\\|")) + Arrays.toString("".split(",")) + Arrays.toString("abc".split("")));
+System.out.println(Arrays.toString(",a,,b".split(",")) + Arrays.toString("a, b".split(", ")) + "x,y,,".split(",").length + " " + ",".split(",").length + " " + "".split("").length);
+System.out.println(Arrays.toString(" a \t b\n".split("\\s+")) + Arrays.toString("a  b".split("\\s+")) + " ".split("\\s+").length + "".split("\\s+").length);
+System.out.println(Arrays.toString("a,b,,".split(",", -1)) + Arrays.toString("a,b,c".split(",", 2)) + Arrays.toString("a,b,,".split(",", 0)));
+---
+[a, b, , c][a, b][][a, b, c]
+[, a, , b][a, b]2 0 1
+[, a, b][a, b]01
+[a, b, , ][a, b,c][a, b]

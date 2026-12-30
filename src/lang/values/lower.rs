@@ -202,6 +202,9 @@ impl Lower<'_, '_> {
         let name = self.fresh("Ref");
         let span = Span::default();
         self.new_structs.push(StructDecl {
+            value: false,
+            parent: None,
+            class: false,
             name: ident(&name, span),
             params: Vec::new(),
             implements: Vec::new(),
@@ -269,6 +272,7 @@ impl Lower<'_, '_> {
                         index: i(),
                         op: None,
                         value,
+                        index_first: false,
                         span,
                     };
                     (init, x(), put)
@@ -332,6 +336,8 @@ impl Lower<'_, '_> {
             body: Block { stmts, close: span },
             method: None,
             mutating: None,
+            modern: false,
+            constant: false,
         });
         name
     }
@@ -379,6 +385,12 @@ impl Lower<'_, '_> {
                     *e = field(inner, CELL_FIELD);
                 }
             }
+            // Value semantics does not take programs of the 2026 edition.
+            ExprKind::Lambda { .. }
+            | ExprKind::Null
+            | ExprKind::NonNull { .. }
+            | ExprKind::Is { .. }
+            | ExprKind::Copy { .. } => {}
             ExprKind::Inout { expr } => {
                 let mut inner = std::mem::replace(expr.as_mut(), int(0, e.span));
                 self.expr(&mut inner, h);
@@ -552,6 +564,7 @@ impl Lower<'_, '_> {
                 index: *index,
                 op: None,
                 value: back,
+                index_first: false,
                 span,
             },
             // `values::check` admits only places as `inout` arguments.
@@ -579,6 +592,8 @@ impl Lower<'_, '_> {
     fn stmt(&mut self, mut s: Stmt) -> Vec<Stmt> {
         let mut h = Hoist::default();
         match &mut s {
+            // Value semantics does not take programs of the 2026 edition.
+            Stmt::Checked(b) => self.block(b),
             Stmt::Decl { name, init, .. } => {
                 let view = is_loop_collection(&name.name)
                     || matches!(&init.kind, ExprKind::Index { base, .. }

@@ -1,5 +1,68 @@
 use super::*;
 
+// Circuits of the gates that can be written by hand in these tests.
+#[derive(Debug, Clone, PartialEq)]
+enum Gate {
+    G1(G1, usize),
+    Cx(usize, usize),
+    Ccx(usize, usize, usize),
+    Measure {
+        qubit: usize,
+        bit: usize,
+    },
+    Reset(usize),
+    If {
+        bit: usize,
+        value: bool,
+        body: Vec<Gate>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Program {
+    qubits: usize,
+    bits: usize,
+    ops: Vec<Gate>,
+}
+
+fn write(ops: &[Gate], s: &mut String) {
+    for op in ops {
+        let _ = match op {
+            Gate::G1(g, q) => {
+                let name = match *g {
+                    G1::U(a, b, c) => format!("u3({a:?}, {b:?}, {c:?})"),
+                    G1::Rx(a) => format!("rx({a:?})"),
+                    G1::Ry(a) => format!("ry({a:?})"),
+                    G1::Rz(a) => format!("rz({a:?})"),
+                    plain => format!("{plain:?}").to_lowercase(),
+                };
+                writeln!(s, "{name} q[{q}];")
+            }
+            Gate::Cx(a, b) => writeln!(s, "cx q[{a}], q[{b}];"),
+            Gate::Ccx(a, b, t) => writeln!(s, "ccx q[{a}], q[{b}], q[{t}];"),
+            Gate::Measure { qubit, bit } => writeln!(s, "c[{bit}] = measure q[{qubit}];"),
+            Gate::Reset(q) => writeln!(s, "reset q[{q}];"),
+            Gate::If { bit, value, body } => {
+                let _ = writeln!(s, "if (c[{bit}] == {value}) {{");
+                write(body, s);
+                writeln!(s, "}}")
+            }
+        };
+    }
+}
+
+fn lower(c: &Program, dev: &Device) -> Result<Isa, String> {
+    let mut s = format!(
+        "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[{}] q;\n",
+        c.qubits
+    );
+    if c.bits > 0 {
+        let _ = writeln!(s, "bit[{}] c;", c.bits);
+    }
+    write(&c.ops, &mut s);
+    super::lower(&qxide::Circuit::from_qasm(&s).unwrap(), dev)
+}
+
 // A small dense simulator (bit `q` of a basis index is qubit `q`) that runs both the logical and
 // the ISA circuit, so every rewrite is checked as a unitary up to one global phase.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +156,11 @@ fn s_gate() -> M2 {
     diag(ONE, I)
 }
 
+fn product(a: M2, b: M2) -> M2 {
+    let at = |i: usize, j: usize| a[i][0] * b[0][j] + a[i][1] * b[1][j];
+    [[at(0, 0), at(0, 1)], [at(1, 0), at(1, 1)]]
+}
+
 fn g1(g: G1) -> M2 {
     use std::f64::consts::FRAC_PI_4;
     match g {
@@ -106,16 +174,17 @@ fn g1(g: G1) -> M2 {
         G1::Rx(a) => rx(a),
         G1::Ry(a) => ry(a),
         G1::Rz(a) => rz(a),
+        G1::U(a, b, c) => product(rz(b), product(ry(a), rz(c))),
     }
 }
 
-fn run_logical(s: &mut [C], ops: &[Op], bits: &[bool]) {
+fn run_logical(s: &mut [C], ops: &[Gate], bits: &[bool]) {
     for op in ops {
         match *op {
-            Op::G1(g, q) => apply1(s, q, g1(g)),
-            Op::Cx(c, t) => controlled(s, &[c], t, x()),
-            Op::Ccx(a, b, t) => controlled(s, &[a, b], t, x()),
-            Op::If {
+            Gate::G1(g, q) => apply1(s, q, g1(g)),
+            Gate::Cx(c, t) => controlled(s, &[c], t, x()),
+            Gate::Ccx(a, b, t) => controlled(s, &[a, b], t, x()),
+            Gate::If {
                 bit,
                 value,
                 ref body,
@@ -124,7 +193,7 @@ fn run_logical(s: &mut [C], ops: &[Op], bits: &[bool]) {
                     run_logical(s, body, bits);
                 }
             }
-            Op::Measure { .. } | Op::Reset(_) => panic!("unitary circuits only"),
+            Gate::Measure { .. } | Gate::Reset(_) => panic!("unitary circuits only"),
         }
     }
 }
@@ -172,7 +241,7 @@ fn scatter(x: usize, layout: &[usize]) -> usize {
 
 // Every logical basis state, run through both circuits, must give the same state up to one
 // global phase shared by all inputs (so the whole unitary matches).
-fn assert_equivalent(c: &Logical, isa: &Isa, dev: &Device, bits: &[bool]) {
+fn assert_equivalent(c: &Program, isa: &Isa, dev: &Device, bits: &[bool]) {
     let n = c.qubits;
     let mut phase: Option<C> = None;
     for input in 0..1usize << n {
@@ -259,24 +328,24 @@ impl Rng {
     }
 }
 
-fn random_ops(rng: &mut Rng, n: usize, len: usize, bits: usize, depth: usize) -> Vec<Op> {
+fn random_ops(rng: &mut Rng, n: usize, len: usize, bits: usize, depth: usize) -> Vec<Gate> {
     let mut ops = Vec::new();
     for _ in 0..len {
         let q = rng.below(n);
         let op = match rng.below(if depth < 2 && bits > 0 { 14 } else { 13 }) {
-            0 => Op::G1(G1::H, q),
-            1 => Op::G1(G1::X, q),
-            2 => Op::G1(G1::Z, q),
-            3 => Op::G1(G1::S, q),
-            4 => Op::G1(G1::Sdg, q),
-            5 => Op::G1(G1::T, q),
-            6 => Op::G1(G1::Tdg, q),
-            7 => Op::G1(G1::Rx(rng.angle()), q),
-            8 => Op::G1(G1::Ry(rng.angle()), q),
-            9 => Op::G1(G1::Rz(rng.angle()), q),
+            0 => Gate::G1(G1::H, q),
+            1 => Gate::G1(G1::X, q),
+            2 => Gate::G1(G1::Z, q),
+            3 => Gate::G1(G1::S, q),
+            4 => Gate::G1(G1::Sdg, q),
+            5 => Gate::G1(G1::T, q),
+            6 => Gate::G1(G1::Tdg, q),
+            7 => Gate::G1(G1::Rx(rng.angle()), q),
+            8 => Gate::G1(G1::Ry(rng.angle()), q),
+            9 => Gate::G1(G1::Rz(rng.angle()), q),
             10 | 11 if n >= 2 => {
                 let t = (q + 1 + rng.below(n - 1)) % n;
-                Op::Cx(q, t)
+                Gate::Cx(q, t)
             }
             12 if n >= 3 => {
                 let b = (q + 1 + rng.below(n - 1)) % n;
@@ -284,17 +353,17 @@ fn random_ops(rng: &mut Rng, n: usize, len: usize, bits: usize, depth: usize) ->
                 while t == q || t == b {
                     t = rng.below(n);
                 }
-                Op::Ccx(q, b, t)
+                Gate::Ccx(q, b, t)
             }
             13 => {
                 let (bit, value, len) = (rng.below(bits), rng.below(2) == 1, 1 + rng.below(6));
-                Op::If {
+                Gate::If {
                     bit,
                     value,
                     body: random_ops(rng, n, len, bits, depth + 1),
                 }
             }
-            _ => Op::G1(G1::H, q),
+            _ => Gate::G1(G1::H, q),
         };
         ops.push(op);
     }
@@ -307,7 +376,7 @@ fn random_circuits_are_equivalent_on_every_device() {
     for dev in devices() {
         for n in 1..=dev.qubits {
             for _ in 0..12 {
-                let c = Logical {
+                let c = Program {
                     qubits: n,
                     bits: 0,
                     ops: random_ops(&mut rng, n, 25, 0, 0),
@@ -325,7 +394,7 @@ fn branches_restore_the_layout_whichever_way_the_bit_goes() {
     for dev in devices() {
         let n = dev.qubits;
         for _ in 0..12 {
-            let c = Logical {
+            let c = Program {
                 qubits: n,
                 bits: 2,
                 ops: random_ops(&mut rng, n, 20, 2, 0),
@@ -342,7 +411,7 @@ fn branches_restore_the_layout_whichever_way_the_bit_goes() {
 fn native_gates_respect_basis_and_coupling() {
     let mut rng = Rng(7);
     for dev in devices() {
-        let c = Logical {
+        let c = Program {
             qubits: dev.qubits,
             bits: 1,
             ops: random_ops(&mut rng, dev.qubits, 60, 1, 0),
@@ -384,7 +453,7 @@ fn parses_what_the_library_prints() {
     c.rx(&mut b, -0.0);
     c.ry(&mut t, 1e300);
     c.sdg(&mut a);
-    c.ccx(&mut a, &mut b, &mut t);
+    c.cx(&mut a, &mut t);
     let m = c.measure(a);
     c.if_zero(m, |c| {
         c.cx(&mut b, &mut t);
@@ -403,7 +472,7 @@ fn parses_what_the_library_prints() {
             Op::G1(G1::Rx(-0.0), 1),
             Op::G1(G1::Ry(1e300), 2),
             Op::G1(G1::Sdg, 0),
-            Op::Ccx(0, 1, 2),
+            Op::Cx(0, 2),
             Op::Measure { qubit: 0, bit: 0 },
             Op::If {
                 bit: 0,
@@ -416,51 +485,88 @@ fn parses_what_the_library_prints() {
         ]
     );
     assert!(
-        parse("OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nu3(1,2,3) q[0];\n").is_err()
+        parse("OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\ncu(1,2,3,4) q[0];\n")
+            .is_err()
     );
     assert!(parse("OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nh q[1];\n").is_err());
 }
 
 #[test]
+fn every_standard_gate_can_run_on_every_device() {
+    for dev in devices() {
+        for gate in qxide::StandardGate::all() {
+            let n = gate.num_qubits();
+            if n > dev.qubits {
+                continue;
+            }
+            let mut c = qxide::Circuit::new();
+            let mut q: Vec<_> = (0..n).map(|_| c.qubit()).collect();
+            let angles: Vec<f64> = (0..gate.num_angles()).map(|k| 0.3 + k as f64).collect();
+            c.standard_gate(gate, &mut q.iter_mut().collect::<Vec<_>>(), &angles);
+            let isa = super::lower(&c, &dev).unwrap();
+            check_native(&isa.ops, &dev, isa.two != TwoQ::Cz);
+            // The gate once more in the plain gates that `run_logical` knows.
+            let plain = parse(&c.optimize().to_qasm()).unwrap();
+            let ops = plain.ops.into_iter().map(|op| match op {
+                Op::G1(g, q) => Gate::G1(g, q),
+                Op::Cx(a, b) => Gate::Cx(a, b),
+                other => panic!("{other:?} in a gate"),
+            });
+            let plain = Program {
+                qubits: n,
+                bits: 0,
+                ops: ops.collect(),
+            };
+            assert_equivalent(&plain, &isa, &dev, &[]);
+        }
+    }
+}
+
+#[test]
 fn measurements_and_resets_follow_the_layout() {
     let dev = &devices()[0];
-    // q0 and q4 start at the two ends of the line, so the CNOT moves q0 next to q4.
-    let c = Logical {
+    // Three qubits that all meet do not fit on a line, so one of them has to move.
+    let c = Program {
         qubits: 5,
         bits: 2,
         ops: vec![
-            Op::Cx(0, 4),
-            Op::Measure { qubit: 0, bit: 0 },
-            Op::Reset(0),
-            Op::Measure { qubit: 4, bit: 1 },
+            Gate::Cx(0, 4),
+            Gate::G1(G1::H, 4),
+            Gate::Cx(4, 2),
+            Gate::G1(G1::H, 2),
+            Gate::Cx(2, 0),
+            Gate::Measure { qubit: 0, bit: 0 },
+            Gate::Reset(0),
+            Gate::Measure { qubit: 4, bit: 1 },
         ],
     };
     let isa = lower(&c, dev).unwrap();
-    let tail: Vec<&Native> = isa.ops.iter().rev().take(3).collect();
-    assert_eq!(
-        tail,
-        vec![
-            &Native::Measure {
-                qubit: isa.final_layout[4],
-                bit: 1
-            },
-            &Native::Reset(isa.final_layout[0]),
-            &Native::Measure {
-                qubit: isa.final_layout[0],
-                bit: 0
-            },
-        ]
-    );
+    // Measurements of different qubits may come in any order, but a reset stays after its own.
+    let [first, last] = [isa.final_layout[0], isa.final_layout[4]];
+    let position = |op: &Native| isa.ops.iter().position(|x| x == op);
+    let measured = position(&Native::Measure {
+        qubit: first,
+        bit: 0,
+    });
+    assert!(measured.is_some() && measured < position(&Native::Reset(first)));
+    let other = Native::Measure {
+        qubit: last,
+        bit: 1,
+    };
+    assert!(position(&other).is_some());
+    let count = |f: fn(&Native) -> bool| isa.ops.iter().filter(|op| f(op)).count();
+    assert_eq!(count(|op| matches!(op, Native::Measure { .. })), 2);
+    assert_eq!(count(|op| matches!(op, Native::Reset(_))), 1);
     assert_ne!(isa.layout, isa.final_layout);
 }
 
 #[test]
 fn devices_that_cannot_run_the_circuit_are_refused() {
     let line = devices()[0].clone();
-    let five = Logical {
+    let five = Program {
         qubits: 5,
         bits: 0,
-        ops: vec![Op::Cx(0, 1)],
+        ops: vec![Gate::Cx(0, 1)],
     };
     let small = Device {
         qubits: 4,
@@ -472,7 +578,7 @@ fn devices_that_cannot_run_the_circuit_are_refused() {
         coupling: both_ways(&[(0, 1), (2, 3)]),
         ..line.clone()
     };
-    let three = Logical {
+    let three = Program {
         qubits: 3,
         bits: 0,
         ops: vec![],
@@ -487,21 +593,21 @@ fn devices_that_cannot_run_the_circuit_are_refused() {
         instructions: Some(vec!["measure".into()]),
         ..line.clone()
     };
-    let reset = Logical {
+    let reset = Program {
         qubits: 1,
         bits: 0,
-        ops: vec![Op::Reset(0)],
+        ops: vec![Gate::Reset(0)],
     };
     assert!(lower(&reset, &static_only).is_err());
-    let branch = Logical {
+    let branch = Program {
         qubits: 1,
         bits: 1,
         ops: vec![
-            Op::Measure { qubit: 0, bit: 0 },
-            Op::If {
+            Gate::Measure { qubit: 0, bit: 0 },
+            Gate::If {
                 bit: 0,
                 value: true,
-                body: vec![Op::G1(G1::X, 0)],
+                body: vec![Gate::G1(G1::X, 0)],
             },
         ],
     };
@@ -512,15 +618,15 @@ fn devices_that_cannot_run_the_circuit_are_refused() {
 #[test]
 fn ecr_definition_is_emitted_only_when_used() {
     let dev = &devices()[1];
-    let cx = Logical {
+    let cx = Program {
         qubits: 2,
         bits: 0,
-        ops: vec![Op::Cx(0, 1)],
+        ops: vec![Gate::Cx(0, 1)],
     };
-    let one = Logical {
+    let one = Program {
         qubits: 1,
         bits: 0,
-        ops: vec![Op::G1(G1::H, 0)],
+        ops: vec![Gate::G1(G1::H, 0)],
     };
     assert!(to_qasm(&lower(&cx, dev).unwrap()).contains("gate ecr"));
     assert!(!to_qasm(&lower(&one, dev).unwrap()).contains("gate ecr"));

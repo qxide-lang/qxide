@@ -1,4 +1,5 @@
 // Same algorithm as bench/compare/qx/matmul.qx: flat `Vec<f64>`, i-k-j order, indexed access.
+use qxide_compare as _;
 use std::hint::black_box;
 use std::time::Instant;
 

@@ -14,18 +14,92 @@ The headline metric is **Rust %** = `(Rust kernel time / Qxide kernel time) × 1
 | `binarytrees` | Complete binary trees (depth 4 to 14, step 2, plus one long-lived tree), node count | Allocation and recursion (Qxide recursive `enum`, Rust `Box`) |
 | `matmul` | 400 × 400 dense multiply on flat `double[]` / `Vec<f64>`, i-k-j order | Indexed array loads and stores |
 | `strings` | 200,000 pseudo-random words joined, split and counted in a map; sum of `count × length + 1` per distinct word | String building, `split`, `Map` versus `HashMap` |
+| `noise` | Four octaves of 3-D value noise on a 64 × 64 × 64 grid | Wrapping integer hashes, small function calls, `double` arithmetic |
+| `entities` | 2,000 entities of three kinds behind one interface, 5,000 ticks | Interface calls, `List` reads, field updates |
+| `palette` | 400 chunk sections of 4,096 blocks packed as 4-bit palette indices | `Map` lookups, shifts and masks, short-lived arrays |
 
 ## How to run
 
 ```sh
 cargo build --release --features jit
 cargo build --release --manifest-path bench/compare/rust/Cargo.toml
-python scripts/perf/rust_compare.py --reps 5 --ir-reps 3 [--values]
+python scripts/perf/rust_compare.py --reps 5 --ir-reps 3 [--values] [--no-budget] [--affinity 0xFFFF] [--base OLD_QXIDE]
 ```
 
 - The benchmark sources are `bench/compare/qx/*.qx` and `bench/compare/rust/src/bin/*.rs`. Each program times only its kernel (`std.time.monotonicMillis` at 1 ms resolution in Qxide; `Instant` in Rust) and prints `result=... ms=...`. Timing and printing stay in `main`, which the JIT leaves to the interpreter, so the kernel functions are the ones compiled (the `ir / jit` column confirms they are, at about 1.4–3.7x).
-- `scripts/perf/rust_compare.py` interleaves Rust, Qxide `jit` and Qxide `ir` runs and checks that all results agree.
+- `scripts/perf/rust_compare.py` interleaves Rust, Qxide `jit` and Qxide `ir` runs and checks that all results agree. It also reports the CPU load during the run. `--affinity` pins every program to the given CPUs, and `--base` times an older qxide build in the same rounds.
 - `tests/cli.rs` (`rust_comparison_programs_match_the_rust_results`) checks the Qxide programs on `ast`, `ir` and `jit` against the Rust results at small sizes.
+
+## After the JIT slow-path work (2026-12-22)
+
+qxide `3a264a0` against v0.9.0 (`7aafc34`), timed in the same 5 interleaved rounds and pinned to the performance cores. Another job was using the machine: CPU load averaged 22 % (maximum 33 %), so repeat this on an idle machine before quoting it. Median kernel times in ms; Rust % is for the new build.
+
+| Benchmark | Rust | v0.9.0 | now | Rust % | v0.9.0 `--no-budget` | now `--no-budget` | Rust % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `nbody` | 25.3 | 488 | 209 | 12.1 % | 360 | 98 | 25.8 % |
+| `binarytrees` | 200.9 | 1271 | 311 | 64.6 % | 1248 | 279 | 72.0 % |
+| `matmul` | 12.1 | 175 | 145 | 8.3 % | 95 | 79 | 15.3 % |
+| `strings` | 21.1 | 372 | 223 | 9.5 % | 365 | 228 | 9.3 % |
+| `noise` | 15.1 | 2079 | 92 | 16.4 % | 2046 | 38 | 39.7 % |
+| `entities` | 17.9 | 1210 | 715 | 2.5 % | 1158 | 685 | 2.6 % |
+| `palette` | 16.1 | 186 | 164 | 9.8 % | 184 | 153 | 10.5 % |
+
+All results matched. The Rust `matmul` varied by ±37 % in this run, so its percentage is rough; in the quieter reference run below Rust took 9.8 ms, which would make it about 12 %.
+
+- The Rust programs use the Windows system allocator, and qxide now uses mimalloc. The same Rust programs with mimalloc take 48 ms for `binarytrees` and 10.8 ms for `strings` (median of 5), and against those qxide without a budget reaches about 17 % and 5 %. Use these figures when judging how far the JIT is from Rust.
+- mimalloc adds about 0.7 ms to every start of the `qxide` command (`--version`: 6.5 ms before, 7.2 ms after, 150 alternating runs; a build without the feature takes 6.5 ms). Programs that finish in under 10 ms are therefore about 5 to 10 % slower. No other program in `bench/qx` got slower by more than that.
+- `entities` is the slowest case left. Its `List` reads and interface values still go through Rust helpers.
+
+## v0.9.0 reference (2026-12-22)
+
+Use this table as the reference for later work. qxide `7aafc34`, rustc 1.99.1, Windows 11, Intel i9-14900HX, processes pinned to the performance cores (affinity mask `0xFFFF`), 7 interleaved rounds. The machine was in normal use: total CPU load averaged 20 % (maximum 32 %) over the run. Kernel times in ms, median (min-max):
+
+| Benchmark | Rust | Qxide jit | Rust % | jit `--no-budget` | Rust % | jit, value semantics | Rust % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `nbody` | 23.8 (23.5-26.5) | 497 (491-503) | 4.80 % | 357 (345-375) | 6.68 % | 637 (614-678) | 3.74 % |
+| `binarytrees` | 192.9 (188.8-249.7) | 1198 (1155-1203) | 16.10 % | 1184 (1152-1250) | 16.29 % | 1191 (1149-1208) | 16.20 % |
+| `matmul` | 9.8 (9.1-10.6) | 159 (154-175) | 6.15 % | 88 (84-92) | 11.11 % | 155 (150-178) | 6.31 % |
+| `strings` | 19.5 (18.9-20.6) | 341 (334-374) | 5.71 % | 340 (329-350) | 5.72 % | 352 (343-356) | 5.53 % |
+
+All results matched. The `ir` engine was timed only in the unpinned run below.
+
+Pin the processes when measuring on a hybrid CPU. The Rust `nbody` takes about 24 ms on a performance core and 67-73 ms on an efficiency core of this machine, and Windows had put an unpinned run of the same binaries on the slow cores (5 rounds, load average 13 %, maximum 47 %):
+
+| Benchmark | Rust ms | Qxide jit ms | Rust % | Qxide ir ms (1 run) |
+| --- | --- | --- | --- | --- |
+| `nbody` | 67.1 | 871 | 7.70 % | 26599 |
+| `binarytrees` | 371.9 | 2162 | 17.20 % | 3995 |
+| `matmul` | 18.6 | 378 | 4.92 % | 27165 |
+| `strings` | 35.6 | 612 | 5.82 % | 790 |
+
+The Rust % differs too (`nbody` 7.70 % against 4.80 %), so the unpinned numbers here and in the November sections below cannot be compared with the reference table.
+
+## Where the time goes in v0.9.0 (2026-12-22)
+
+Throwaway builds, not committed, pinned as above, `--no-budget`, median of 5. Every variant gave the same results as the unchanged build.
+
+| Benchmark | Change in the build | ms |
+| --- | --- | --- |
+| `nbody` | none | 365 |
+| | struct elements and field addresses read inline instead of through `qx_elem_ref` and `qx_fields` | 229 |
+| | also moves a register into a slot at its last use (one count up and down less) | 191 |
+| | also no null test on field addresses and no `qx_heap` slow path behind it; the bounds check of the element read stays (unsafe, upper bound) | 105 |
+| `nbody`, one `double[]` per field | none | 149 |
+| | no bounds checks and no slow path behind them (unsafe, upper bound) | 44 |
+| `binarytrees` | none | 1185 |
+| | mimalloc instead of the system allocator | 934 |
+| | enum tag and payload read inline, `NewEnum` through its own helper instead of `qx_heap`, moves at last use | 465 |
+| | both | 282 |
+| `matmul` | none | 87 |
+| | no `int` overflow checks | 70 |
+| | also no bounds checks and no slow path behind them (unsafe, upper bound) | 50 |
+| `strings` | none | 343 |
+| | mimalloc instead of the system allocator | 218 |
+| | a cheaper `Map` hash | 349 |
+
+Sampling the same build with every switch off (debug symbols on; its times are within about 3 % of the release build) puts 46 % of `strings` and 28 % of `binarytrees` in the system allocator, and 51 % and 67 % in Rust helpers (`qx_heap`, `heap_inst` and the `Value` conversions around them); native code is 2 % and 5 %. In `nbody` 40 % is in helpers, mostly `qx_fields` and `qx_elem_ref`.
+
+The slow path that every access carries is the largest remaining cost of `nbody` once the helper calls are gone. The builds above remove it together with the test in front of it, so they do not show what a bounds check alone costs, and they do not contradict the November finding that it costs little. One November conclusion does change: closing the `nbody` gap was said to need structs stored inline in the array; about half of the time went away without changing the representation.
 
 ## Baseline (2026-11-24)
 

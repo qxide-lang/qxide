@@ -133,6 +133,10 @@ public int powInt(int base, int exponent) { return 0; }
 public int wrappingAdd(int a, int b) { return 0; }
 public int wrappingSub(int a, int b) { return 0; }
 public int wrappingMul(int a, int b) { return 0; }
+public int doubleToLongBits(double x) { return 0; }
+public double longBitsToDouble(int bits) { return 0.0; }
+public int floatToIntBits(double x) { return 0; }
+public double intBitsToFloat(int bits) { return 0.0; }
 ",
     ),
     (
@@ -158,6 +162,21 @@ pub const PACKAGE: &str = "std";
 /// handle shares its `value`, which anyone holding a handle may change.
 pub const SHARED_PRELUDE: &str = "struct Shared<T> {
     T value;
+}
+";
+
+/// `fill(n, i -> new Body(i))` in the 2026 edition: an array whose
+/// elements a function makes, for types without a default value.
+pub const CLASSES_PRELUDE: &str = "interface FillFunction<T> {
+    T at(int index);
+}
+
+<T> T[] fill(int n, FillFunction<T> make) {
+    List<T> items = new List();
+    for i in 0..n {
+        items.add(make.at(i));
+    }
+    return items.toArray();
 }
 ";
 
@@ -740,11 +759,18 @@ impl Host for NativeStd {
 /// fallback. `std.log` is discarded.
 pub struct NoEffects {
     pub what: &'static str,
+    /// The arguments of `main(String[] args)`: the circuit may depend on them.
+    pub args: Vec<String>,
 }
 
 impl Host for NoEffects {
-    fn call(&mut self, module: &str, function: &str, _args: Vec<HostValue>) -> StdResult {
+    fn call(&mut self, module: &str, function: &str, args: Vec<HostValue>) -> StdResult {
         match (module, function) {
+            ("process", "arg_count") => Ok(HostValue::Int(self.args.len() as i64)),
+            ("process", "arg") => Ok(usize::try_from(int_arg(&args, 0))
+                .ok()
+                .and_then(|i| self.args.get(i))
+                .map_or(HostValue::Unit, |a| HostValue::Str(a.clone()))),
             ("log", _) => Ok(HostValue::Unit),
             ("time", "currentTimeMillis") => Ok(HostValue::Int(now_millis())),
             ("time", "nowIso") => Ok(HostValue::Str(iso_utc(now_millis()))),

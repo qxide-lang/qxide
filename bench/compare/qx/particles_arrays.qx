@@ -1,0 +1,51 @@
+// particles.qx with one `double[]` per number instead of an array of `struct` values.
+// Usage: qxide run particles_arrays.qx --edition 2026 --engine jit --trusted -- STEPS
+import std.time;
+
+void step(double[] x, double[] y, double[] z, double[] vx, double[] vy, double[] vz, double dt) {
+    int n = len(x);
+    for i in 0..n {
+        vy[i] -= 9.8 * dt;
+        x[i] += vx[i] * dt;
+        y[i] += vy[i] * dt;
+        z[i] += vz[i] * dt;
+        if y[i] < 0.0 {
+            y[i] = -y[i];
+            vy[i] = -vy[i];
+        }
+    }
+}
+
+double simulate(int steps) {
+    int n = 20000;
+    double[] x = new double[n];
+    double[] y = new double[n];
+    double[] z = new double[n];
+    double[] vx = new double[n];
+    double[] vy = new double[n];
+    double[] vz = new double[n];
+    for i in 0..n {
+        x[i] = i * 0.5;
+        y[i] = 10.0 + i % 7;
+        z[i] = i * 0.25;
+        vx[i] = 1.0;
+        vy[i] = i % 5 * 0.5;
+        vz[i] = -1.0;
+    }
+    for s in 0..steps {
+        step(x, y, z, vx, vy, vz, 0.001);
+    }
+    double sum = 0.0;
+    for i in 0..n {
+        sum += x[i] + y[i] + z[i];
+    }
+    return sum;
+}
+
+void main(String[] args) {
+    int steps = args[0].parseInt();
+    long t0 = time.monotonicMillis();
+    double sum = simulate(steps);
+    long t1 = time.monotonicMillis();
+    println("result={} ms={}", sum, t1 - t0);
+}

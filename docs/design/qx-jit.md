@@ -25,7 +25,10 @@
 
 구현과 연동에 관여하는 주요 파일과 인터페이스는 다음과 같다.
 
-- `src/lang/jit/mod.rs`: 컴파일 대상 분류, Cranelift 코드 생성, 런타임 헬퍼를 정의한다.
+- `src/lang/jit/mod.rs`: 네이티브 코드와 런타임이 함께 쓰는 자료구조와 런타임 헬퍼를 정의한다.
+- `src/lang/jit/checks.rs`: 컴파일 대상을 분류하고 레지스터의 쓰임을 분석한다.
+- `src/lang/jit/compile.rs`: `Jit`을 정의한다. 함수를 컴파일하고 실행한다.
+- `src/lang/jit/gen.rs`, `values.rs`, `calls.rs`: Cranelift 코드를 생성한다. 차례로 명령과 산술, 원소와 필드, 호출과 스텝 검사를 맡는다.
 - `src/lang/jit/tests.rs`: JIT 전용 단위 테스트를 포함한다.
 - `src/lang/ir/exec.rs`: `Native` 트레이트와 `ir::exec::run_with`를 제공한다.
 - `src/lang/engine.rs`: `Engine::Jit`과 `engine::run_lowered`를 정의한다.
@@ -63,7 +66,7 @@ Cranelift가 지원하지 않는 머신에서는 `Jit::new`가 JIT 인스턴스�
 ## IR 인터프리터와의 동일성
 
 - **스텝 예산과 취소 폴링**: 모든 IR `charge`는 인라인 검사로 변환된다. 갱신된 스텝 수가 다음 취소 폴링 시점 미만이고 한도 이내이면 그 자리에서 바로 누적한다. 그렇지 않으면 `qx_charge`가 `Machine::charge_all`로 해당 `charge`의 세부 항목을 재생한다. 이로써 `Q0413` 발생 위치와 호스트에 취소 여부를 질의하는 시점이 IR 인터프리터와 동일하게 유지된다.
-- **네이티브 함수 간 호출**: `Machine::enter_call`과 동일한 순서와 시점으로 동작한다. 호출 스팬에 1스텝을 과금하고, 호출 깊이 한도(`Q0405`, 깊이 200)를 검사한 뒤 피호출 함수를 실행하며, 반환 시 깊이를 되돌린다. 컴파일 대상 함수는 큐비트를 인자로 받지 않으므로 인자 별칭(aliasing) 검사는 필요하지 않다.
+- **네이티브 함수 간 호출**: `Machine::enter_call`과 동일한 순서와 시점으로 동작한다. 호출 스팬에 1스텝을 과금하고, 호출 깊이 한도(`Q0405`, `stack::max_depth`)를 검사한 뒤 피호출 함수를 실행하며, 반환 시 깊이를 되돌린다. 프레임이 큰 함수는 시작할 때 남은 스택도 한 번 본다(`Ctx::floor`). 스택이 모자라면 그 함수의 호출은 모두 `Q0405`가 된다. 컴파일 대상 함수는 큐비트를 인자로 받지 않으므로 인자 별칭(aliasing) 검사는 필요하지 않다.
 - **런타임 오류**: `+`, `-`, `*`의 오버플로(오버플로 검사 명령 사용), `int.MIN`에 대한 단항 `-`, 0으로 나누기 및 나머지 연산(`Q0402`, 오버플로보다 먼저 검사), `int.MIN / -1`(`Q0401`)을 모두 검사한다. `int.MIN % -1`은 Java와 동일하게 `0`을 반환하도록 구현했으며, 하드웨어 트랩을 피하기 위해 제수를 치환한다. 각 오류 지점은 인터프리터와 동일한 오류 코드, 스팬, 메시지를 담은 진단을 컴파일 시점에 미리 준비하며, `trap` 및 함수 끝 도달(fall-off) 종결자도 동일하게 처리한다.
 - **`double` 연산**: Rust와 동일한 IEEE 754 규칙을 따른다. `NaN`과의 비교는 Rust와 동일하게 동작한다(`!=`만 참이고 나머지는 거짓이다). `(int)` 캐스트는 Rust의 `as`와 동일하게 포화 변환을 수행하며 `NaN`을 `0`으로 변환한다(`fcvt_to_sint_sat`).
 - **컴파일 시간 과금**: 컴파일에 소요된 시간은 검사기와 하강 과정과 마찬가지로 스텝 예산에 과금되지 않는다.
@@ -118,7 +121,7 @@ Cranelift가 지원하지 않는 머신에서는 `Jit::new`가 JIT 인스턴스�
 
 ## `std.math` 네이티브 호출 (로드맵 3c 1부, 2026-11-23)
 
-- 다른 조건을 모두 만족하면 `std.math`(예: `math.sqrt`, `math.sin`, `math.powInt`)를 호출하는 함수도 이제 컴파일된다. 이전에는 어떤 `std` 호출이든 포함되면 함수가 IR 인터프리터에 남았다. 다른 `std` 모듈(`std.log`, `std.fs`, `std.json` 등) 호출은 여전히 함수를 인터프리터에 남긴다.
+- 다른 조건을 모두 만족하면 `std.math`(예: `math.sqrt`, `math.sin`, `math.powInt`)를 호출하는 함수도 이제 컴파일된다. 이전에는 어떤 `std` 호출이든 포함되면 함수가 IR 인터프리터에 남았다. 다른 `std` 모듈(`std.log`, `std.fs`, `std.json` 등) 호출과 `println`은 `qx_heap`을 통해 인터프리터의 코드로 실행하며, 그 문장이 든 함수는 컴파일된다(2026-12-23).
 - 네이티브 코드는 단일 헬퍼 `qx_math(ctx, site, a, b)`를 호출한다. 최대 두 개의 인자를 64비트 워드(`int`, `double` 비트, 하위 바이트의 `boolean`)로 전달하며, 헬퍼는 인터프리터가 사용하는 것과 동일한 `pure::math` 함수를 실행하고 결과를 `ctx.ret`에 기록한다. 따라서 결과(`NaN`, 무한대, `-0.0`, 플랫폼 수학 라이브러리)와 오류(`powInt`, `absInt`의 `Q0401` 오버플로)가 동일하다. `Machine::std_call`과 마찬가지로 `std.math` 호출은 자체적으로 스텝을 과금하지 않으므로 스텝 위치도 일치한다.
 - 테스트는 `src/lang/jit/tests.rs`의 `std_math_calls_compile`(컴파일 대상 함수 판별, 오버플로 오류, `ast`·`ir`과의 결과 비교, 5스텝 간격의 스텝 한도)과 `benchmark_programs_agree`가 검증하는 새 벤치마크 `bench/qx/math.qx`로 이루어진다.
 - 측정 결과(Windows x86-64, 릴리스 빌드, `bench_suite`, 5회 실행 최솟값, 정교화(elaboration) 시간)는 `bench/qx/math.qx` 기준 `ast` 355.2 ms, `ir` 307.0 ms, `jit` 116.9 ms다. 이 변경 전에는 해당 벤치마크의 함수들이 `--engine jit`에서도 IR 인터프리터로 실행되었으므로 `ir` 수치가 이전 JIT 수치에 해당한다.
@@ -170,3 +173,21 @@ Cranelift가 지원하지 않는 머신에서는 `Jit::new`가 JIT 인스턴스�
 - 스텝 수와 한도(다음 취소 확인과 `max_steps + 1` 중 작은 값)는 레지스터에 둔다. 예산을 읽는 호출 앞과 반환 앞에서만 `ctx`에 쓰고, 그 호출 뒤에 다시 읽는다. 실패는 실행을 끝내므로 오류 경로에서는 쓰지 않는다.
 - IR 낮추기는 실패할 수 없는 명령어만 사이에 있는 과금을 하나로 합친다(`qx-ir.md`).
 - 테스트: `primitive_array_elements_run_in_native_code`, `cached_slots_reference_elements_and_native_math_agree`(모든 스텝 한도에서 세 엔진 일치, 범위 밖·넘침 오류), `reference_counts_are_updated_inline`. 측정은 `docs/perf/RUST_COMPARISON.md`. 검증은 Windows에서만 했다.
+
+## 느린 경로 없애기 (2026-12-22)
+
+- `Value`는 `#[repr(u8)]`이고 `layout.rs`가 태그와 payload의 위치를 안다. 구조체·열거형·배열 원소를 네이티브 코드가 직접 읽는다. 배치는 `Jit::new`가 실제 값으로 확인하고, 맞지 않으면 헬퍼를 부른다. `Value`의 크기는 스텝 과금에 쓰이므로 24바이트를 유지한다.
+- 한 블록에서 한 번 정의되고 한 번 쓰이는 참조는 마지막 사용에서 카운트를 넘긴다(`moved_regs`). 새 구조체와 열거형은 `qx_new`가 만들고 과금은 전과 같다.
+- `SlotCache`를 거치는 접근은 범위 검사 하나, 구조체는 블록마다 널 검사 하나만 한다. 검사에 실패하면 `qx_heap`이 오류를 만들고 함수를 나가며, 본문으로 돌아오지 않는다(`leave_unless`).
+- 과금이 켜진 저장은 한도가 가까운 드문 경로가 저장까지 따로 한다(`store_through`). 두 경로를 저장 앞에서 합치면 `matmul`이 약 8% 느려졌다.
+- `double` 원소와 필드에 `int`를 저장할 때는 네이티브 코드가 넓힌다. `std.math.wrapping*`는 명령 하나다.
+- 테스트: `values_are_read_in_place_with_the_interpreters_results`, `moved_references_balance_in_native_code`, `wrapping_arithmetic_matches_the_interpreter`. 검증은 Windows에서만 했다.
+
+## 작은 함수 펼치기 (2026-12-23)
+
+- 순환문과 직접 재귀가 없고 일하는 명령이 40개 이하인 함수는 부르는 함수 안에 복사한 뒤 컴파일한다(`src/lang/jit/inline.rs`). IR을 복사하므로 원소 접근, 슬롯 캐시, 카운트 넘기기 같은 최적화가 호출 경계를 넘어 그대로 듣는다. 한 함수에 복사하는 양은 명령 600개, 겹치는 깊이는 여섯까지다. `println`이나 `std.math` 밖의 `std` 호출이 든 함수는 복사하지 않는다.
+- 호출이 있던 자리의 앞뒤에 `Inst::Enter`와 `Inst::Leave`를 둔다. 한 스텝 과금과 깊이 한도(`Q0405`)는 `Enter`가 진짜 호출과 같은 순서로 확인한다. 함수에 들어올 때의 깊이를 한 번 읽어 두고, 복사본 안에서는 겹친 수만큼 낮춘 한도와 비교한다. `Leave`는 결과를 옮기고 복사본의 참조 슬롯을 비운다.
+- 인자가 부르는 쪽 슬롯에서 바로 읽은 값이고 양쪽 모두 그 슬롯에 다시 쓰지 않으면, 복사본은 그 슬롯을 매개변수로 함께 쓴다. 배열과 구조체를 넘길 때 카운트를 올리고 내리지 않는다.
+- 참조가 든 함수는 부르는 쪽의 참조 변수가 `MAX_SSA_REFS`를 넘지 않을 때만 복사한다. 넘으면 모든 참조가 메모리로 내려가 오히려 느려진다.
+- 인터프리터는 복사본을 보지 않는다. `ir::Module`은 그대로이고 컴파일할 때만 복사본을 만든다.
+- 테스트: `small_calls_are_copied_into_their_callers`(결과, 오류 위치, 스텝 한도, 복사본 안의 깊이 한도, 참조 카운트).

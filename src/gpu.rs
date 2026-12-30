@@ -165,7 +165,7 @@ pub(crate) fn run_prefix(ops: &[Op], n_qubits: usize) -> (Vec<C>, usize) {
                     octs,
                 );
             }
-            Op::Measure { .. } | Op::Reset(_) | Op::If { .. } => break,
+            Op::Matrix(_) | Op::Measure { .. } | Op::Reset(_) | Op::If { .. } => break,
         }
         done += 1;
     }

@@ -1,0 +1,98 @@
+=== parents and children that hold each other
+static class Entity {
+    Player owner; Zombie enemy; Room room; int id;
+    Entity(int id) { this.id = id; }
+    public String toString() { return "e" + id; }
+}
+static class Player extends Entity { int score = 5; Player(int id) { super(id); } }
+static class Zombie extends Entity { Zombie(int id, Player p) { super(id); owner = p; } }
+static class Room { Zombie guard; Player guest; Room(Zombie z) { guard = z; } }
+main:
+Player p = new Player(1);
+Zombie z = new Zombie(2, p);
+Room r = new Room(z);
+p.room = r;
+p.enemy = z;
+r.guest = p;
+Entity e = z;
+System.out.println(e.owner + " " + e.owner.score + " " + e.owner.enemy + " " + p.room.guard.owner.room.guest + " " + e.room + " " + e.enemy);
+---
+e1 5 e2 e1 null null
+=== classes that hold each other
+static class World {
+    Player player;
+    List<Player> all = new ArrayList<>();
+    String name;
+    World(String name) { this.name = name; }
+    void join(Player p) { if (player == null) player = p; p.world = this; all.add(p); }
+}
+static class Player {
+    World world;
+    Player friend;
+    int level;
+    Player(int level) { this.level = level; }
+    String where() { return world == null ? "nowhere" : world.name + world.all.size(); }
+}
+main:
+Player a = new Player(3), b = new Player(4);
+System.out.println(a.where());
+World w = new World("home");
+System.out.println(w.player == null);
+w.join(a);
+w.join(b);
+a.friend = b;
+System.out.println(b.where() + w.player.level + a.friend.world.player.friend.level);
+b.world = null;
+System.out.println(b.where() + (a.world == w) + (b.world == null));
+w.player = b;
+System.out.println(a.world.player.level);
+---
+nowhere
+true
+home234
+nowheretruetrue
+4
+=== library objects that are made late
+static class Cache {
+    private Map<String, Integer> seen;
+    private StringBuilder log;
+    int get(String k) {
+        if (seen == null) { seen = new HashMap<>(); log = new StringBuilder(); }
+        Integer old = seen.get(k);
+        if (old != null) { log.append("hit "); return old; }
+        log.append("miss ");
+        seen.put(k, k.length());
+        return k.length();
+    }
+    String log() { return log == null ? "-" : log.toString().trim(); }
+}
+static Random dice;
+static int roll() { if (dice == null) dice = new Random(7); return dice.nextInt(6) + 1; }
+main:
+Cache c = new Cache();
+System.out.println(c.log());
+System.out.println(c.get("abc") + c.get("abc") + c.get("z"));
+System.out.println(c.log());
+int r = roll();
+System.out.println(r >= 1 && r <= 6 && roll() > 0);
+---
+-
+7
+miss hit miss
+true
+=== three classes in a ring
+static class A { B b; int v = 1; }
+static class B { C c; int v = 2; }
+static class C { A a; int v = 3; }
+main:
+A a = new A();
+a.b = new B();
+a.b.c = new C();
+a.b.c.a = a;
+System.out.println(a.b.c.a.b.c.v + a.b.c.a.v);
+A x = a.b.c.a;
+x.b.c.a = null;
+System.out.println(a.b.c.a == null);
+---
+4
+true

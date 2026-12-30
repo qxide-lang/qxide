@@ -100,7 +100,9 @@ impl Circuit {
                 Op::Gate(_, q) => touched.push(q),
                 Op::Cx(c, t) => touched.extend([c, t]),
                 Op::Ccx(a, b, t) => touched.extend([a, b, t]),
-                Op::Measure { .. } | Op::Reset(_) | Op::If { .. } => unreachable!(),
+                Op::Matrix(_) | Op::Measure { .. } | Op::Reset(_) | Op::If { .. } => {
+                    unreachable!()
+                }
             }
         }
         touched.sort_unstable();
@@ -128,7 +130,7 @@ impl Circuit {
             Op::Ccx(a, b, t) => self.push_ccx(a, b, t),
             Op::Gate(g, q) => self.push_gate(g, q),
             // ReversibleCircuit only records `x`, `cx` and `ccx`.
-            Op::Measure { .. } | Op::Reset(_) | Op::If { .. } => unreachable!(),
+            Op::Matrix(_) | Op::Measure { .. } | Op::Reset(_) | Op::If { .. } => unreachable!(),
         }
     }
 }

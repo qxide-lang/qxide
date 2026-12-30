@@ -1,0 +1,46 @@
+[package]
+name = "qxide-differential"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Runs random .qx programs on every engine and compares them (see README.md)"
+
+# The cdylib is the wasm side: the same `src/lang` with the 2026 edition and classes on, which the
+# playground module cannot turn on.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["jit"]
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
+
+[dependencies]
+qxide = { path = "../..", default-features = false }
+# Same versions as the `jit` feature of the root crate; src/lang/jit is compiled into this crate.
+cranelift-codegen = { version = "0.138", optional = true }
+cranelift-frontend = { version = "0.138", optional = true }
+cranelift-jit = { version = "0.138", optional = true }
+cranelift-module = { version = "0.138", optional = true }
+cranelift-native = { version = "0.138", optional = true }
+
+# Keep this crate out of the root workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+# Checks the IR verifier too.
+[profile.checked]
+inherits = "release"
+debug-assertions = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("ffi"))'] }

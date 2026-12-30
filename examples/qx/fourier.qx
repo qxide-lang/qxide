@@ -1,0 +1,35 @@
+// Adds numbers in a quantum register with the Fourier transform (Draper's adder).
+// `adjoint` runs a function of gates backwards; `control(c)` runs it only where `c` is 1.
+void fourier(QReg r) {
+    for k in 0..len(r) {
+        int j = len(r) - 1 - k;
+        h(r[j]);
+        double angle = PI;
+        for d in 1..j + 1 {
+            angle /= 2.0;
+            cp(r[j - d], r[j], angle);
+        }
+    }
+}
+
+// r = r + n, modulo 2 to the power len(r).
+void add(QReg r, int n) {
+    fourier(r);
+    double turn = PI * n;
+    for j in 0..len(r) {
+        p(r[j], turn);
+        turn /= 2.0;
+    }
+    adjoint fourier(r);
+}
+
+void main() {
+    QReg r = qreg(4);
+    Qubit c = qubit();
+    h(c);
+    add(r, 11);
+    adjoint add(r, 2);
+    control(c) add(r, 4);
+    // 9 when the control is 0, 13 when it is 1.
+    println("{} {}", measure(c), measure(r).asInt());
+}

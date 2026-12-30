@@ -124,21 +124,25 @@ pub fn for_entry(entry: &Path) -> Result<Option<Project>> {
         }
         l
     };
-    let mut packages: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
+    let mut packages: Vec<(String, PathBuf, Vec<String>, bool)> = Vec::new();
     let order: Vec<&lock::LockedPackage> = std::iter::once(lock.root().expect("lock has a root"))
         .chain(lock.packages.iter().filter(|p| p.source != Source::Root))
         .collect();
     for p in &order {
         let pdir = package_dir(&root, p, &home)?;
+        let mut modern = root.modern;
         if p.source != Source::Root {
-            check_language(&manifest::load(&pdir)?)?;
+            let m = manifest::load(&pdir)?;
+            check_language(&m)?;
+            modern = m.modern;
         }
-        packages.push((p.name.clone(), pdir, p.dependencies.clone()));
+        packages.push((p.name.clone(), pdir, p.dependencies.clone(), modern));
     }
-    let index_of = |n: &str| packages.iter().position(|(name, _, _)| name == n);
+    let index_of = |n: &str| packages.iter().position(|(name, ..)| name == n);
     let roots = packages
         .iter()
-        .map(|(name, pdir, deps)| PackageRoot {
+        .map(|(name, pdir, deps, modern)| PackageRoot {
+            modern: *modern,
             name: import_name(name),
             src_dir: relative_to_cwd(pdir.join("src")),
             deps: deps.iter().filter_map(|d| index_of(d)).collect(),

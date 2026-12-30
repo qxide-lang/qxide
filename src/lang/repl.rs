@@ -267,7 +267,7 @@ fn is_fn_decl(input: &str) -> bool {
     // A type declaration may name types of earlier inputs (`implements Shape`), which parsing
     // this input alone does not know: its first words decide.
     match (toks.first().map(|t| &t.tok), toks.get(1).map(|t| &t.tok)) {
-        (Some(lexer::Tok::Struct | lexer::Tok::Enum), _) => return true,
+        (Some(lexer::Tok::Struct | lexer::Tok::Class | lexer::Tok::Enum), _) => return true,
         (Some(lexer::Tok::Ident(w)), Some(lexer::Tok::Ident(_))) if w == "interface" => {
             return true
         }

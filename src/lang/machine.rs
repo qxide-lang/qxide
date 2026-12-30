@@ -3,18 +3,20 @@
 // the resource budgets. Every operation takes values that are already evaluated, so the two
 // engines charge budgets, record operations and report runtime errors through the same code.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use qxide::{Circuit, Qubit};
+use qxide::{Circuit, Qubit, StandardGate};
 
-use super::ast::{BinOp, FmtPiece, Ty};
+use super::ast::{Arith, BinOp, FmtPiece, Num, Ty};
 use super::diag::{Code, Diagnostic, Span};
 use super::interp::{piece_bytes, BitsFmt, Elaborated, OpCounts, OutPiece, Usage, Value};
 use super::record::Layouts;
 use super::stdlib::{Host, HostValue, StdError, StdErrorKind};
-use super::{msg, Limits};
+use super::{msg, stack, Limits};
 
-pub const MAX_CALL_DEPTH: usize = 200;
+// On a thread whose stack is known to have room (`stack::max_depth`).
+pub const MAX_CALL_DEPTH: usize = 10_000;
 // Caps allocations so a huge `qreg(n)` fails with a diagnostic instead of aborting on OOM.
 pub const MAX_QUBITS: usize = 1 << 20;
 // How often (in budget steps) elaboration asks the host whether the call was cancelled.
@@ -22,6 +24,13 @@ const CANCEL_POLL: u64 = 4096;
 
 // `OPENQASM 3.0;`, `include`, `qubit[n] q;` and `bit[n] c;` lines.
 const QASM_HEADER_BYTES: u64 = 96;
+
+// The most text the definitions of the gates that are not in `stdgates.inc` can take.
+const QASM_DEFINITIONS_BYTES: u64 = 4096;
+// The longest angle, as `-2.2250738585072014e-308`, and the `, ` after it.
+const QASM_ANGLE_BYTES: u64 = 26;
+// More than the modifiers, name and punctuation of a line, as in `ctrl(1048576) @ inv @ rcccx`.
+const QASM_GATE_BYTES: u64 = 48;
 
 // Steps per byte of `String` text built, compared, measured or passed to or from the host. Every
 // live byte was charged when it was built, so the step budget also bounds string memory:
@@ -34,12 +43,47 @@ pub const NO_BUDGET_WORK: u64 = 1 << 36;
 
 pub type R<T> = Result<T, Diagnostic>;
 
+/// What an operation on text made, before the heap it is for keeps it (`Machine::value_of`,
+/// `Objects::object_of`).
+pub enum Made<'a> {
+    // A number, a `boolean` or nothing.
+    Plain(Value),
+    Text(Cow<'a, str>),
+    // One after the other.
+    Both(Cow<'a, str>, Cow<'a, str>),
+    // This many, already charged: a `String[]`.
+    Texts(usize, Box<dyn Iterator<Item = &'a str> + 'a>),
+    List(Vec<String>),
+    // An `Option<String>`.
+    Maybe(Option<String>),
+    // `Ok(v)` or `Err(text)` of this `Result` instance.
+    Parsed(Ty, Result<Value, String>),
+}
+
 // Java-style widening of an `int` into a `double` slot.
 pub fn coerce(v: Value, ty: Ty) -> Value {
     match (v, ty) {
         (Value::Int(n), Ty::Double) => Value::Double(n as f64),
+        (Value::Int(n), Ty::F32) => Value::Double(f64::from(n as f32)),
+        (Value::Double(v), Ty::F32) => Value::Double(f64::from(v as f32)),
+        (Value::Int(n), Ty::I32 | Ty::I16 | Ty::I8) => Value::Int(wrap(n, ty)),
         (v, _) => v,
     }
+}
+
+// The low bits of `n` as a value of the integer type `ty`.
+fn wrap(n: i64, ty: Ty) -> i64 {
+    match ty {
+        Ty::I32 => i64::from(n as i32),
+        Ty::I16 => i64::from(n as i16),
+        Ty::I8 => i64::from(n as i8),
+        _ => n,
+    }
+}
+
+/// The text of a `float` value, the shortest that reads back as the same `float`.
+pub fn float_text(v: f64) -> String {
+    format!("{:?}", v as f32)
 }
 
 pub fn internal(at: Span) -> Diagnostic {
@@ -54,9 +98,42 @@ enum Rec {
     Gate { name: usize, arg: usize, rows: u64 },
     Cx,
     Ccx,
+    // Any other gate.
+    Std(StandardGate),
     Measure,
     Reset,
     If,
+}
+
+// Tableau passes of a gate; those that are not Clifford never run there.
+fn tableau_passes(g: StandardGate) -> u64 {
+    match g.name() {
+        "y" | "dcx" => 2,
+        "sx" | "cz" | "swap" => 3,
+        "sxdg" | "cy" => 5,
+        "iswap" => 6,
+        "ecr" => 7,
+        _ => 0,
+    }
+}
+
+/// The qubits taken out of the pool while a controlled call runs (`Machine::open_region`).
+pub struct Region {
+    controls: Vec<(usize, Qubit)>,
+    // `ops` when it began.
+    ops: u64,
+}
+
+impl Region {
+    /// Records `body` inverted, or under the controls of the region.
+    pub fn record(&self, c: &mut Circuit, adjoint: bool, body: impl FnOnce(&mut Circuit)) {
+        if adjoint {
+            c.adjoint(body);
+        } else {
+            let by: Vec<&Qubit> = self.controls.iter().map(|(_, q)| q).collect();
+            c.control(&by, body);
+        }
+    }
 }
 
 fn std_error(e: StdError, span: Span) -> Diagnostic {
@@ -170,6 +247,9 @@ pub struct Machine<'h> {
     output: Vec<OutPiece>,
     measured: Vec<qxide::Bit>,
     depth: usize,
+    // `stack::max_depth` and `stack::floor` of the thread.
+    max_depth: usize,
+    floor: usize,
     // Mirrors Circuit's slot reuse: `measure` frees a slot, the next `qubit()` takes it.
     slots: usize,
     free_slots: usize,
@@ -183,6 +263,10 @@ pub struct Machine<'h> {
     // `if` blocks on measured bits that enclose the operations being recorded, across calls.
     cond_depth: usize,
     peak_cond_depth: usize,
+    // The controls of the open regions, which the gates inside cannot use.
+    controlling: Vec<usize>,
+    // Whether `qasm_bytes` counts the gate definitions yet.
+    defines: bool,
 }
 
 impl<'h> Machine<'h> {
@@ -200,6 +284,8 @@ impl<'h> Machine<'h> {
             output: Vec::new(),
             measured: Vec::new(),
             depth: 0,
+            max_depth: stack::max_depth(),
+            floor: stack::floor(),
             slots: 0,
             free_slots: 0,
             limits: *limits,
@@ -210,11 +296,41 @@ impl<'h> Machine<'h> {
             counts: OpCounts::default(),
             cond_depth: 0,
             peak_cond_depth: 0,
+            controlling: Vec::new(),
+            defines: false,
         }
+    }
+
+    /// `(T) v`: a number, or an object that must be a `T` (`Q0424`) or `null`.
+    pub fn cast(&self, ty: Ty, v: Value, at: Span) -> R<Value> {
+        if !matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_)) {
+            return cast(ty, v, at);
+        }
+        let found = super::interp::dyn_type(&v);
+        self.cast_from(found, ty, v, at)
+    }
+
+    /// `cast` of a value whose type, if it is an object, is `found`.
+    pub fn cast_from(&self, found: Option<Ty>, ty: Ty, v: Value, at: Span) -> R<Value> {
+        if !matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Iface(_)) {
+            return cast(ty, v, at);
+        }
+        if matches!(v, Value::Unit) || found.is_some_and(|t| self.layouts.is_type(t, ty)) {
+            return Ok(v);
+        }
+        let found = found.map_or("null", Ty::name);
+        let text = msg::wrong_object(found, ty.name());
+        Err(Diagnostic::new(Code::WrongObject, at, text))
     }
 
     pub fn layouts(&self) -> Rc<Layouts> {
         self.layouts.clone()
+    }
+
+    /// Keeps what the program printed before the run-time error `d` for `take_unfinished`.
+    pub fn stopped(&mut self, d: Diagnostic) -> Diagnostic {
+        super::keep_unfinished(&self.output);
+        d
     }
 
     pub fn finish(self, circuit: Circuit) -> Elaborated {
@@ -248,7 +364,13 @@ impl<'h> Machine<'h> {
         self.next_poll = next_poll;
     }
 
-    /// Calls in progress, for native code that checks `MAX_CALL_DEPTH` itself.
+    /// The lowest address at which a call may begin, for native code.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub fn floor(&self) -> usize {
+        self.floor
+    }
+
+    /// Calls in progress, for native code that checks the limit itself.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub fn depth(&self) -> usize {
         self.depth
@@ -345,29 +467,73 @@ impl<'h> Machine<'h> {
         Ok(Value::Str(text.into()))
     }
 
-    // `String` `+` (either side a `String`), `==` and `!=`, charged by the text they touch.
+    // `text_binary` on the values of the reference counted heap.
     pub fn str_binary(&mut self, op: BinOp, l: Value, r: Value, at: Span) -> R<Value> {
+        let made = self.text_binary(op, concat_text(&l, at)?, concat_text(&r, at)?, at)?;
+        self.value_of(made, at)
+    }
+
+    /// `String` `+` (either side a `String`), `==` and `!=`, charged by the text they touch.
+    pub fn text_binary<'a>(
+        &mut self,
+        op: BinOp,
+        a: Cow<'a, str>,
+        b: Cow<'a, str>,
+        at: Span,
+    ) -> R<Made<'a>> {
         match op {
             BinOp::Add => {
-                let (a, b) = (concat_text(&l, at)?, concat_text(&r, at)?);
                 self.charge_text(a.len() + b.len(), at)?;
-                let mut text = String::with_capacity(a.len() + b.len());
-                text.push_str(&a);
-                text.push_str(&b);
-                Ok(Value::Str(text.into()))
+                Ok(Made::Both(a, b))
             }
             BinOp::Eq | BinOp::Ne => {
-                let (Value::Str(a), Value::Str(b)) = (&l, &r) else {
-                    return Err(internal(at));
-                };
                 self.charge_text(a.len().min(b.len()), at)?;
-                Ok(Value::Bool((a == b) == (op == BinOp::Eq)))
+                Ok(Made::Plain(Value::Bool((a == b) == (op == BinOp::Eq))))
             }
             _ => Err(internal(at)),
         }
     }
 
-    // Counts one circuit operation before it is recorded, with an upper bound of its QASM line.
+    /// `made` as a value of the reference counted heap.
+    pub fn value_of(&mut self, made: Made, span: Span) -> R<Value> {
+        let text = |s: &str| Value::Str(Rc::from(s));
+        Ok(match made {
+            Made::Plain(v) => v,
+            Made::Text(s) => text(&s),
+            Made::Both(a, b) => {
+                let mut s = String::with_capacity(a.len() + b.len());
+                s.push_str(&a);
+                s.push_str(&b);
+                text(&s)
+            }
+            Made::Texts(_, parts) => self.texts(parts),
+            Made::List(parts) => self.texts(parts.iter()),
+            Made::Maybe(s) => {
+                let (ty, tag) = self.text_option(s.is_some(), span)?;
+                let s = s.map(|s| text(&s));
+                self.new_enum(ty, tag, s.into_iter().collect(), span)?
+            }
+            Made::Parsed(ty, v) => {
+                let tag = self.parsed_tag(ty, v.is_ok(), span)?;
+                let v = v.unwrap_or_else(|e| text(&e));
+                self.new_enum(ty, tag, vec![v], span)?
+            }
+        })
+    }
+
+    /// `Option<String>` and the tag of its `Some` or `None`.
+    pub fn text_option(&self, some: bool, span: Span) -> R<(Ty, u32)> {
+        let ty = Ty::instance(Ty::enum_named("Option"), &[Ty::String]);
+        let tag = self.layouts.variant(ty, if some { "Some" } else { "None" });
+        Ok((ty, tag.ok_or_else(|| internal(span))?.0))
+    }
+
+    /// The tag of `Ok` or `Err` of the `Result` instance `ty`.
+    pub fn parsed_tag(&self, ty: Ty, ok: bool, span: Span) -> R<u32> {
+        let tag = self.layouts.variant(ty, if ok { "Ok" } else { "Err" });
+        Ok(tag.ok_or_else(|| internal(span))?.0)
+    }
+
     fn record(&mut self, op: Rec, at: Span) -> R<()> {
         self.ops += 1;
         if self.ops > self.limits.max_ops {
@@ -396,6 +562,18 @@ impl<'h> Machine<'h> {
             Rec::Ccx => {
                 self.counts.sim_ops += 1;
                 19 + 3 * q
+            }
+            Rec::Std(g) => {
+                // A matrix on n qubits does 2^(n-1) times the work of one on a single qubit.
+                self.counts.sim_ops += 1 << g.num_qubits().saturating_sub(1);
+                self.counts.row_passes += tableau_passes(g);
+                if !self.defines {
+                    self.defines = true;
+                    self.qasm_bytes = self.qasm_bytes.saturating_add(QASM_DEFINITIONS_BYTES);
+                }
+                // `u2` is written as `u3`, so a gate can have more angles than it was given.
+                let angles = if g.num_angles() > 0 { 4 } else { 0 };
+                QASM_GATE_BYTES + angles * QASM_ANGLE_BYTES + g.num_qubits() as u64 * (5 + q)
             }
             Rec::Measure => {
                 self.counts.sim_ops += 1;
@@ -428,15 +606,15 @@ impl<'h> Machine<'h> {
         Ok(())
     }
 
-    /// Starts a call: one step, then the call-depth limit (`Q0405`).
+    /// Starts a call: one step, then the call-depth limit and the end of the stack (`Q0405`).
     pub fn enter_call(&mut self, at: Span) -> R<()> {
         self.charge(1, at)?;
-        if self.depth >= MAX_CALL_DEPTH {
-            return Err(Diagnostic::new(
-                Code::RecursionLimit,
-                at,
-                msg::recursion_limit(MAX_CALL_DEPTH),
-            ));
+        if self.depth >= self.max_depth {
+            let text = msg::recursion_limit(self.max_depth);
+            return Err(Diagnostic::new(Code::RecursionLimit, at, text));
+        }
+        if stack::here() < self.floor {
+            return Err(Diagnostic::new(Code::RecursionLimit, at, msg::stack_full()));
         }
         self.depth += 1;
         Ok(())
@@ -527,6 +705,90 @@ impl<'h> Machine<'h> {
         Ok(Value::Unit)
     }
 
+    /// `cz(a, b)`, `cp(a, b, t)`: any gate that has no function of its own here.
+    pub fn std_gate(
+        &mut self,
+        c: &mut Circuit,
+        g: StandardGate,
+        idx: &[usize],
+        angles: &[(Value, Span)],
+        span: Span,
+    ) -> R<Value> {
+        let mut thetas = Vec::with_capacity(angles.len());
+        for (v, at) in angles {
+            let theta = match coerce(v.clone(), Ty::Double) {
+                Value::Double(v) => v,
+                _ => return Err(internal(*at)),
+            };
+            if !theta.is_finite() {
+                let text = msg::non_finite_angle(g.name(), theta);
+                return Err(Diagnostic::new(Code::NonFiniteAngle, *at, text));
+            }
+            thetas.push(theta);
+        }
+        self.record(Rec::Std(g), span)?;
+        if (1..idx.len()).any(|i| idx[..i].contains(&idx[i])) {
+            let text = msg::duplicate_qubit(g.name());
+            return Err(Diagnostic::new(Code::DuplicateQubit, span, text));
+        }
+        // Out of the pool and back: `qubits` borrows a fixed number of them.
+        let mut held = Vec::with_capacity(idx.len());
+        for &i in idx {
+            held.push(self.take(i, span)?);
+        }
+        c.standard_gate(g, &mut held.iter_mut().collect::<Vec<_>>(), &thetas);
+        for (&i, q) in idx.iter().zip(held) {
+            self.pool[i] = Some(q);
+        }
+        Ok(Value::Unit)
+    }
+
+    /// Begins the call of `adjoint f(q)` or `control(c) f(q)`, whose arguments are evaluated:
+    /// takes the controls (qubits and registers) away from the gates inside.
+    pub fn open_region(&mut self, controls: &[Value], span: Span) -> R<Region> {
+        let mut taken = Vec::new();
+        for v in controls {
+            let idx: Rc<[usize]> = match v {
+                Value::Qubit(i) => Rc::from([*i]),
+                Value::QReg(r) => r.clone(),
+                _ => return Err(internal(span)),
+            };
+            self.charge(idx.len() as u64, span)?;
+            for &i in idx.iter() {
+                let q = self.take(i, span)?;
+                self.controlling.push(i);
+                taken.push((i, q));
+            }
+        }
+        Ok(Region {
+            controls: taken,
+            ops: self.ops,
+        })
+    }
+
+    /// After the call, before its operations are changed: charges that work, which every level of
+    /// nested regions does again, and adds what the operations grow by to the estimates.
+    pub fn charge_region(&mut self, r: &Region, span: Span) -> R<()> {
+        let (ops, k) = (self.ops - r.ops, r.controls.len() as u64);
+        // Each operation gets `k` more qubit indices of 8 bytes.
+        let each = 1 + k * 8 * STR_BYTE_STEPS;
+        self.charge_work(ops.saturating_mul(each), span)?;
+        let line = QASM_GATE_BYTES + k * (5 + digits(self.slots));
+        let more = ops.saturating_mul(line);
+        self.qasm_bytes = self.qasm_bytes.saturating_add(more);
+        // At most `y` as `cy`, or `s` as `sdg`.
+        self.counts.row_passes += 3 * ops;
+        Ok(())
+    }
+
+    pub fn close_region(&mut self, r: Region) {
+        self.controlling
+            .truncate(self.controlling.len() - r.controls.len());
+        for (i, q) in r.controls {
+            self.pool[i] = Some(q);
+        }
+    }
+
     pub fn measure(&mut self, c: &mut Circuit, v: Value, span: Span) -> R<Value> {
         match v {
             Value::Qubit(i) => {
@@ -580,21 +842,21 @@ impl<'h> Machine<'h> {
     }
 
     pub fn print(&mut self, pieces: &[FmtPiece], values: Vec<Value>, span: Span) -> R<Value> {
-        let mut values = values.into_iter();
+        let mut values = values.iter();
+        self.print_with(pieces, &mut || out_piece(values.next(), span), span)
+    }
+
+    /// `println`, with `next` giving what fills the next hole.
+    pub fn print_with(
+        &mut self,
+        pieces: &[FmtPiece],
+        next: &mut dyn FnMut() -> R<OutPiece>,
+        span: Span,
+    ) -> R<Value> {
         for p in pieces {
             let piece = match p {
                 FmtPiece::Lit(s) => OutPiece::Text(s.clone()),
-                FmtPiece::Hole => match values.next() {
-                    Some(Value::Int(n)) => OutPiece::Text(n.to_string()),
-                    Some(Value::Double(v)) => OutPiece::Text(format!("{v:?}")),
-                    Some(Value::Bool(b)) => OutPiece::Text(b.to_string()),
-                    // `emit` charges the copy to the output budget.
-                    Some(Value::Str(s)) => OutPiece::Text(s.to_string()),
-                    Some(Value::Bit(b)) => OutPiece::Bit(b),
-                    Some(Value::Bits(v)) => OutPiece::Bits(v, BitsFmt::Array),
-                    Some(Value::ShotView(v, fmt)) => OutPiece::Bits(v, fmt),
-                    _ => return Err(internal(span)),
-                },
+                FmtPiece::Hole => next()?,
             };
             self.emit(piece, span)?;
         }
@@ -688,20 +950,24 @@ impl<'h> Machine<'h> {
             .into_iter()
             .map(|v| host_value(v, span))
             .collect::<R<Vec<HostValue>>>()?;
+        let made = self.std_host(module, function, vals, span)?;
+        self.value_of(made, span)
+    }
+
+    /// A std function that takes no `Json`.
+    pub fn std_host(
+        &mut self,
+        module: &str,
+        function: &str,
+        vals: Vec<HostValue>,
+        span: Span,
+    ) -> R<Made<'static>> {
         // Pure modules run here, never through the host.
         let result = if module == "path" {
-            let out = super::pure::path(function, &vals, span)?;
-            if let HostValue::Str(s) = &out {
-                self.charge_text(s.len(), span)?;
-            }
-            return Ok(match out {
-                HostValue::Str(s) => Value::Str(s.into()),
-                HostValue::Bool(b) => Value::Bool(b),
-                _ => return Err(internal(span)),
-            });
+            super::pure::path(function, &vals, span).map(Ok)?
         } else if module == "test" {
             super::pure::assertion(function, &vals, span)?;
-            return Ok(Value::Unit);
+            Ok(HostValue::Unit)
         } else if super::pure::is_pure_module(module) {
             Ok(super::pure::math(function, &vals, span)?)
         } else {
@@ -719,43 +985,32 @@ impl<'h> Machine<'h> {
                 Ok(HostValue::Unit) => None,
                 Ok(HostValue::Str(s)) => {
                     self.charge_text(s.len(), span)?;
-                    Some(Value::Str(s.into()))
+                    Some(s)
                 }
                 Ok(_) => return Err(internal(span)),
                 Err(e) => return Err(std_error(e, span)),
             };
-            return self.option_string(some, span);
+            return Ok(Made::Maybe(some));
         }
-        match result {
-            Ok(HostValue::Unit) => Ok(Value::Unit),
-            Ok(HostValue::Int(n)) => Ok(Value::Int(n)),
-            Ok(HostValue::Double(v)) => Ok(Value::Double(v)),
-            Ok(HostValue::Bool(b)) => Ok(Value::Bool(b)),
+        Ok(match result {
+            Ok(HostValue::Unit) => Made::Plain(Value::Unit),
+            Ok(HostValue::Int(n)) => Made::Plain(Value::Int(n)),
+            Ok(HostValue::Double(v)) => Made::Plain(Value::Double(v)),
+            Ok(HostValue::Bool(b)) => Made::Plain(Value::Bool(b)),
             // Hosts cap what they read (16 MiB for `std.fs` and `std.http`); the program pays for
             // bringing it in like for text it builds itself.
             Ok(HostValue::Str(s)) => {
                 self.charge_text(s.len(), span)?;
-                Ok(Value::Str(s.into()))
+                Made::Text(Cow::Owned(s))
             }
             // `std.fs.list`: a new `String[]`, charged like `split`.
             Ok(HostValue::Texts(parts)) => {
                 let bytes = parts.iter().map(String::len).sum();
                 self.charge_texts(parts.len(), bytes, span)?;
-                Ok(self.texts(parts.iter()))
+                Made::List(parts)
             }
-            Err(e) => Err(std_error(e, span)),
-        }
-    }
-
-    // `Option.Some(text)` or `Option.None` of the prelude's `Option<String>`.
-    fn option_string(&mut self, v: Option<Value>, span: Span) -> R<Value> {
-        let ty = Ty::instance(Ty::enum_named("Option"), &[Ty::String]);
-        let variant = if v.is_some() { "Some" } else { "None" };
-        let (tag, _) = self
-            .layouts()
-            .variant(ty, variant)
-            .ok_or_else(|| internal(span))?;
-        self.new_enum(ty, tag, v.into_iter().collect(), span)
+            Err(e) => return Err(std_error(e, span)),
+        })
     }
 
     /// The `String[] args` of `main`: the arguments the host was given (`qxide run f.qx -- a b`),
@@ -815,7 +1070,7 @@ impl<'h> Machine<'h> {
         self.pool
             .get_mut(i)
             .and_then(Option::take)
-            .ok_or_else(|| internal(at))
+            .ok_or_else(|| missing(&self.controlling, i, at))
     }
 
     fn qubits<const N: usize>(
@@ -829,11 +1084,37 @@ impl<'h> Machine<'h> {
             .get_disjoint_mut(idx)
             .map_err(|_| Diagnostic::new(Code::DuplicateQubit, at, msg::duplicate_qubit(gate)))?;
         let mut out = Vec::with_capacity(N);
-        for s in slots {
-            out.push(s.as_mut().ok_or_else(|| internal(at))?);
+        for (s, i) in slots.into_iter().zip(idx) {
+            out.push(
+                s.as_mut()
+                    .ok_or_else(|| missing(&self.controlling, i, at))?,
+            );
         }
         out.try_into().map_err(|_| internal(at))
     }
+}
+
+// A qubit that is not in the pool: a control of an open region, or a mistake of the checker.
+fn missing(controlling: &[usize], i: usize, at: Span) -> Diagnostic {
+    if controlling.contains(&i) {
+        return Diagnostic::new(Code::DuplicateQubit, at, msg::duplicate_qubit("control"));
+    }
+    internal(at)
+}
+
+/// What `println` prints for `v`.
+pub fn out_piece(v: Option<&Value>, span: Span) -> R<OutPiece> {
+    Ok(match v {
+        Some(Value::Int(n)) => OutPiece::Text(n.to_string()),
+        Some(Value::Double(v)) => OutPiece::Text(format!("{v:?}")),
+        Some(Value::Bool(b)) => OutPiece::Text(b.to_string()),
+        // `emit` charges the copy to the output budget.
+        Some(Value::Str(s)) => OutPiece::Text(s.to_string()),
+        Some(Value::Bit(b)) => OutPiece::Bit(*b),
+        Some(Value::Bits(v)) => OutPiece::Bits(v.clone(), BitsFmt::Array),
+        Some(Value::ShotView(fmt, v)) => OutPiece::Bits(v.clone(), *fmt),
+        _ => return Err(internal(span)),
+    })
 }
 
 /// A build-time value as a std function receives it (`std_arg` without the text charge).
@@ -876,8 +1157,8 @@ pub fn method(v: Value, name: &str, span: Span) -> R<Value> {
             span,
             msg::as_int_too_wide(v.len()),
         )),
-        "asInt" => Ok(Value::ShotView(v, BitsFmt::Int)),
-        "toBinary" => Ok(Value::ShotView(v, BitsFmt::Binary)),
+        "asInt" => Ok(Value::ShotView(BitsFmt::Int, v)),
+        "toBinary" => Ok(Value::ShotView(BitsFmt::Binary, v)),
         _ => Err(internal(span)),
     }
 }
@@ -890,6 +1171,13 @@ pub fn cast(ty: Ty, v: Value, span: Span) -> R<Value> {
         (Ty::Int, Value::Double(v)) => Ok(Value::Int(v as i64)),
         (Ty::Double, Value::Int(n)) => Ok(Value::Double(n as f64)),
         (Ty::Double, Value::Double(v)) => Ok(Value::Double(v)),
+        (Ty::I32 | Ty::I16 | Ty::I8, Value::Int(n)) => Ok(Value::Int(wrap(n, ty))),
+        // Java's rule: to an `int` first, saturating, then its low bits.
+        (Ty::I32 | Ty::I16 | Ty::I8, Value::Double(v)) => {
+            Ok(Value::Int(wrap(i64::from(v as i32), ty)))
+        }
+        (Ty::F32, v @ (Value::Int(_) | Value::Double(_))) => Ok(coerce(v, ty)),
+        (Ty::String, Value::Double(v)) => Ok(Value::Str(Rc::from(float_text(v)))),
         _ => Err(internal(span)),
     }
 }
@@ -909,6 +1197,31 @@ pub fn unary(op: super::ast::UnOp, v: Value, span: Span) -> R<Value> {
     }
 }
 
+/// `==` and `!=` of references: the same object, or both `null`. Strings compare by their text.
+pub fn same(op: BinOp, l: &Value, r: &Value) -> Value {
+    let same = match (l, r) {
+        (Value::Unit, Value::Unit) => true,
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Struct(a), Value::Struct(b)) => Rc::ptr_eq(a, b),
+        (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+        (Value::Native(a), Value::Native(b)) => Rc::ptr_eq(a, b),
+        // A variant without a payload is one value, however often it is made.
+        (Value::Enum(a), Value::Enum(b)) => {
+            Rc::ptr_eq(a, b) || (a.ty == b.ty && a.tag == b.tag && a.fields.is_empty())
+        }
+        _ => false,
+    };
+    Value::Bool(same == (op == BinOp::Same))
+}
+
+/// `x!`: `null` stops the program.
+pub fn non_null(v: Value, at: Span) -> R<Value> {
+    match v {
+        Value::Unit => Err(Diagnostic::new(Code::NullValue, at, msg::null_value())),
+        v => Ok(v),
+    }
+}
+
 pub fn binary(op: BinOp, l: Value, r: Value, at: Span) -> R<Value> {
     use BinOp::*;
     Ok(match (l, r) {
@@ -920,7 +1233,9 @@ pub fn binary(op: BinOp, l: Value, r: Value, at: Span) -> R<Value> {
             And => Value::Bool(a && b),
             Or => Value::Bool(a || b),
             Eq => Value::Bool(a == b),
-            Ne => Value::Bool(a != b),
+            Ne | BitXor => Value::Bool(a != b),
+            BitAnd => Value::Bool(a & b),
+            BitOr => Value::Bool(a | b),
             _ => return Err(internal(at)),
         },
         _ => return Err(internal(at)),
@@ -961,13 +1276,61 @@ pub fn int_op(op: BinOp, a: i64, b: i64, at: Span) -> R<Value> {
                 _ => ((a as u64) >> k) as i64,
             })
         }
-        And | Or => return Err(internal(at)),
+        In(num, o) => Value::Int(int_in(num, o, (a, b), at)?),
+        And | Or | Same | NotSame => return Err(internal(at)),
     })
 }
 
+// An operation of the 2026 edition on sign-extended operands.
+fn int_in(num: Num, op: Arith, (a, b): (i64, i64), at: Span) -> R<i64> {
+    let overflow = || Diagnostic::new(Code::Overflow, at, msg::overflow());
+    let (ty, checked) = match num {
+        Num::I64 => (Ty::Int, false),
+        Num::I32 => (Ty::I32, false),
+        Num::C32 => (Ty::I32, true),
+        Num::C16 => (Ty::I16, true),
+        Num::C8 => (Ty::I8, true),
+        Num::F32 => return Err(internal(at)),
+    };
+    if matches!(op, Arith::Div | Arith::Rem) && b == 0 {
+        return Err(Diagnostic::new(Code::DivByZero, at, msg::div_by_zero()));
+    }
+    if checked {
+        let v = match op {
+            Arith::Add => a.checked_add(b),
+            Arith::Sub => a.checked_sub(b),
+            Arith::Mul => a.checked_mul(b),
+            Arith::Div => a.checked_div(b),
+            Arith::Rem => Some(a.wrapping_rem(b)),
+            Arith::And => Some(a & b),
+            Arith::Or => Some(a | b),
+            Arith::Xor => Some(a ^ b),
+            // `compound::lower` splits these from the check.
+            Arith::Shl | Arith::Shr | Arith::UShr => return Err(internal(at)),
+        };
+        return v.filter(|v| wrap(*v, ty) == *v).ok_or_else(overflow);
+    }
+    // A shift amount counts modulo the width, as in Java.
+    let k = b as u32 & if ty == Ty::Int { 63 } else { 31 };
+    let v = match op {
+        Arith::Add => a.wrapping_add(b),
+        Arith::Sub => a.wrapping_sub(b),
+        Arith::Mul => a.wrapping_mul(b),
+        Arith::Div => a.wrapping_div(b),
+        Arith::Rem => a.wrapping_rem(b),
+        Arith::Shl => a << k,
+        Arith::Shr => a >> k,
+        Arith::UShr if ty == Ty::Int => ((a as u64) >> k) as i64,
+        Arith::UShr => i64::from(a as u32 >> k),
+        Arith::And => a & b,
+        Arith::Or => a | b,
+        Arith::Xor => a ^ b,
+    };
+    Ok(wrap(v, ty))
+}
+
 // The text of a build-time value in `String` concatenation, spelled like `println` prints it.
-fn concat_text(v: &Value, at: Span) -> R<std::borrow::Cow<'_, str>> {
-    use std::borrow::Cow;
+pub fn concat_text(v: &Value, at: Span) -> R<Cow<'_, str>> {
     Ok(match v {
         Value::Int(n) => Cow::Owned(n.to_string()),
         Value::Double(v) => Cow::Owned(format!("{v:?}")),
@@ -992,6 +1355,19 @@ pub fn double_op(op: BinOp, a: f64, b: f64, at: Span) -> R<Value> {
         Le => Value::Bool(a <= b),
         Gt => Value::Bool(a > b),
         Ge => Value::Bool(a >= b),
+        // Rounding the `double` result of these operations on two `float`s once more gives the
+        // `float` result exactly.
+        In(Num::F32, o) => {
+            let v = match o {
+                Arith::Add => a + b,
+                Arith::Sub => a - b,
+                Arith::Mul => a * b,
+                Arith::Div => a / b,
+                Arith::Rem => a % b,
+                _ => return Err(internal(at)),
+            };
+            Value::Double(f64::from(v as f32))
+        }
         _ => return Err(internal(at)),
     })
 }

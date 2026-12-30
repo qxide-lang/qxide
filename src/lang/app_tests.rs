@@ -81,6 +81,51 @@ fn string_type_errors() {
 }
 
 #[test]
+fn comparisons_that_do_not_exist_name_the_operator() {
+    let error = |body: &str| {
+        let src =
+            format!("struct P {{ int x; }}\nenum C {{ Red, Blue }}\nvoid main() {{\n{body}\n}}\n");
+        let Err(Failure(text)) = super::check("t.qx", &src) else {
+            panic!("{body}")
+        };
+        assert_eq!(text.matches("error[Q0204]").count(), 1, "{text}");
+        assert_eq!(text.matches("error[").count(), 1, "{text}");
+        text
+    };
+    for (body, message, help) in [
+        (
+            "P a = new P(1); boolean b = a == a;",
+            "`==` does not work on `P`",
+            "compare the fields",
+        ),
+        (
+            "boolean b = C.Red != C.Blue;",
+            "`!=` does not work on `C`",
+            "use `match`",
+        ),
+        (
+            "Option<int> o = Option.Some(1); boolean b = o == o;",
+            "`==` does not work on `Option<int>`",
+            "use `match`",
+        ),
+        (
+            "int[] a = {1}; boolean b = a == a;",
+            "`==` does not work on `int[]`",
+            "each element",
+        ),
+        (
+            r#"boolean b = "a" <= "b";"#,
+            "`<=` does not work on `String`",
+            "only with `==` and `!=`",
+        ),
+    ] {
+        let text = error(body);
+        assert!(text.contains(message), "{text}");
+        assert!(text.contains(help), "{text}");
+    }
+}
+
+#[test]
 fn std_imports_by_module_function_and_wildcard() {
     let src = r#"
 import std.log;
@@ -887,6 +932,7 @@ fn cached_calls_reuse_the_module_until_a_source_changes() {
             name: "app".into(),
             src_dir: PathBuf::from("app").join("src"),
             deps: vec![],
+            modern: false,
         }],
         entry_package: 0,
         entry_module: None,

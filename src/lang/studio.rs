@@ -91,6 +91,7 @@ pub fn call(function: &str, args: &[HostValue], cancelled: &dyn Fn() -> bool) ->
             let mut host = QasmHost {
                 inner: NoEffects {
                     what: "`qxide qasm`",
+                    args: Vec::new(),
                 },
                 cancelled,
             };
